@@ -142,7 +142,15 @@ class ThermalPrinterService {
                   child: pw.Column(
                     crossAxisAlignment: pw.CrossAxisAlignment.start,
                     children: [
-                      pw.Text('No. Nota : ${transaction.invoiceNumber}', style: pw.TextStyle(fontSize: baseFont)),
+                      pw.FittedBox(
+                        fit: pw.BoxFit.scaleDown,
+                        alignment: pw.Alignment.centerLeft,
+                        child: pw.Text(
+                          'NO: ${transaction.invoiceNumber}',
+                          maxLines: 1,
+                          style: pw.TextStyle(fontSize: baseFont, fontWeight: pw.FontWeight.bold),
+                        ),
+                      ),
                       pw.Text('Tanggal  : ${DateHelper.formatReceipt(transaction.date)}',
                           style: pw.TextStyle(fontSize: baseFont)),
                       if (config.showCashier)
@@ -159,33 +167,36 @@ class ThermalPrinterService {
                 pw.Column(
                   children: transaction.items.map((item) {
                     final qtyStr = item.qty.toStringAsFixed(item.qty.truncateToDouble() == item.qty ? 0 : 1);
+                    final isFreeBonus = item.isPromoBonus;
                     return pw.Padding(
                       padding: pw.EdgeInsets.symmetric(vertical: config.lineSpacing),
                       child: pw.Column(
                         crossAxisAlignment: pw.CrossAxisAlignment.start,
                         children: [
                           pw.Text(
-                            item.productName,
+                            isFreeBonus ? '${item.productName} [GRATIS PROMO]' : item.productName,
                             style: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: baseFont),
                           ),
                           pw.Row(
                             mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
                             children: [
                               pw.Text(
-                                config.showQty
-                                    ? (config.showUnitPrice
-                                        ? '$qtyStr ${item.unitName} x ${CurrencyHelper.format(item.unitPrice)}'
-                                        : '$qtyStr ${item.unitName}')
-                                    : '',
+                                isFreeBonus
+                                    ? '$qtyStr ${item.unitName} (GRATIS)'
+                                    : (config.showQty
+                                        ? (config.showUnitPrice
+                                            ? '$qtyStr ${item.unitName} x ${CurrencyHelper.format(item.unitPrice)}'
+                                            : '$qtyStr ${item.unitName}')
+                                        : ''),
                                 style: pw.TextStyle(fontSize: baseFont - 0.5),
                               ),
                               pw.Text(
-                                CurrencyHelper.format(item.subtotal),
+                                isFreeBonus ? 'Rp 0' : CurrencyHelper.format(item.subtotal),
                                 style: pw.TextStyle(fontSize: baseFont - 0.5, fontWeight: pw.FontWeight.bold),
                               ),
                             ],
                           ),
-                          if (config.showDiscount && item.discount > 0)
+                          if (config.showDiscount && item.discount > 0 && !isFreeBonus)
                             pw.Text(
                               '  Diskon item: -${CurrencyHelper.format(item.discount)}',
                               style: pw.TextStyle(fontSize: baseFont - 1.2, color: PdfColors.grey700),
@@ -205,15 +216,34 @@ class ThermalPrinterService {
                       pw.Text(CurrencyHelper.format(transaction.subtotal), style: pw.TextStyle(fontSize: baseFont)),
                     ],
                   ),
+                  if (transaction.promoName.isNotEmpty)
+                    pw.Row(
+                      mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                      children: [
+                        pw.Expanded(
+                          child: pw.Text(
+                            'Promo (${transaction.promoName})',
+                            style: pw.TextStyle(fontSize: baseFont - 0.5),
+                          ),
+                        ),
+                        if (transaction.promoFreeValue > 0 && transaction.discountTotal <= 0)
+                          pw.Text(
+                            'Gratis ${CurrencyHelper.format(transaction.promoFreeValue)}',
+                            style: pw.TextStyle(fontSize: baseFont - 0.5),
+                          ),
+                      ],
+                    ),
                   if (config.showDiscount && transaction.discountTotal > 0)
                     pw.Row(
                       mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
                       children: [
-                        pw.Text(
-                          transaction.promoName.isNotEmpty
-                              ? 'Diskon (${transaction.promoName})'
-                              : 'Total Diskon',
-                          style: pw.TextStyle(fontSize: baseFont),
+                        pw.Expanded(
+                          child: pw.Text(
+                            transaction.promoName.isNotEmpty
+                                ? 'Potongan (${transaction.promoName})'
+                                : 'Total Potongan',
+                            style: pw.TextStyle(fontSize: baseFont),
+                          ),
                         ),
                         pw.Text('-${CurrencyHelper.format(transaction.discountTotal)}',
                             style: pw.TextStyle(fontSize: baseFont)),
@@ -293,7 +323,8 @@ class ThermalPrinterService {
                     textAlign: pw.TextAlign.center,
                   ),
                 ],
-                if (config.returnPolicy.isNotEmpty) ...[
+                if (config.returnPolicy.trim().isNotEmpty &&
+                    !config.footerText.toLowerCase().contains('ditukar maksimal')) ...[
                   pw.SizedBox(height: 2),
                   pw.Text(
                     config.returnPolicy,

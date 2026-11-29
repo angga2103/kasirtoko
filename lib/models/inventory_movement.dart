@@ -1,5 +1,6 @@
 class MovementTypes {
   static const String saleOut = 'sale_out';
+  static const String promoOut = 'promo_out';
   static const String voidRestore = 'void_restore';
   static const String returnIn = 'return_in';
   static const String exchangeOut = 'exchange_out';
@@ -16,6 +17,8 @@ class MovementTypes {
     switch (type) {
       case saleOut:
         return 'Penjualan Keluar';
+      case promoOut:
+        return 'Keluar Promo (Gratis)';
       case voidRestore:
         return 'Void Penjualan';
       case returnIn:

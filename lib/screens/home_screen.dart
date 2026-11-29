@@ -9,6 +9,7 @@ import '../models/stock_opname.dart';
 import '../models/transaction.dart';
 import '../models/user.dart';
 import '../providers/auth_provider.dart';
+import '../providers/backup_provider.dart';
 import '../providers/cash_flow_provider.dart';
 import '../providers/debt_provider.dart';
 import '../providers/product_provider.dart';
@@ -36,6 +37,8 @@ import 'reports/daily_report_screen.dart';
 import 'returns/return_screen.dart';
 import 'scanner/barcode_scanner_screen.dart';
 import 'service/service_list_screen.dart';
+import 'settings/backup_management_screen.dart';
+import 'settings/multi_device_server_screen.dart';
 import 'settings/printer_management_screen.dart';
 import 'settings/receipt_settings_screen.dart';
 import 'settings/settings_screen.dart';
@@ -64,9 +67,13 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> _refreshAll() async {
     if (!mounted) return;
+    final auth = Provider.of<AuthProvider>(context, listen: false);
     await Future.wait([
       Provider.of<ProductProvider>(context, listen: false).loadProducts(),
-      Provider.of<CashFlowProvider>(context, listen: false).checkOpenShift(),
+      Provider.of<CashFlowProvider>(context, listen: false).checkOpenShift(
+        cashierId: auth.currentUser?.id,
+        terminalId: 'ADMIN',
+      ),
       Provider.of<DebtProvider>(context, listen: false).loadDebts(),
       Provider.of<SettingsProvider>(context, listen: false).loadSettings(),
       Provider.of<ServiceOrderProvider>(context, listen: false).loadOrders(),
@@ -152,8 +159,10 @@ class _HomeScreenState extends State<HomeScreen> {
   ) {
     showModalBottomSheet(
       context: context,
+      isScrollControlled: true,
+      constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.85),
       builder: (ctx) => SafeArea(
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.all(16),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -233,8 +242,10 @@ class _HomeScreenState extends State<HomeScreen> {
     final auth = Provider.of<AuthProvider>(context, listen: false);
     showModalBottomSheet(
       context: context,
+      isScrollControlled: true,
+      constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.85),
       builder: (ctx) => SafeArea(
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.all(16),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -464,8 +475,10 @@ class _HomeScreenState extends State<HomeScreen> {
           Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Row(
-                mainAxisSize: MainAxisSize.min,
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
@@ -475,10 +488,11 @@ class _HomeScreenState extends State<HomeScreen> {
                     ),
                     child: Text(
                       settings.businessType.label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: const TextStyle(color: Colors.white, fontSize: 10.5, fontWeight: FontWeight.w600),
                     ),
                   ),
-                  const SizedBox(width: 8),
                   InkWell(
                     onTap: () => _pushAndRefresh(const ShiftScreen()),
                     child: Container(
@@ -611,7 +625,7 @@ class _HomeScreenState extends State<HomeScreen> {
       crossAxisCount: crossCount,
       crossAxisSpacing: 10,
       mainAxisSpacing: 10,
-      childAspectRatio: AppBreakpoints.isTablet(context) ? 2.1 : 1.75,
+      mainAxisExtent: AppBreakpoints.scaledExtent(context, fixedHeight: 42, textHeight: 58),
       children: cards,
     );
   }
@@ -687,7 +701,7 @@ class _HomeScreenState extends State<HomeScreen> {
       crossAxisCount: AppBreakpoints.quickActionGridCount(context),
       crossAxisSpacing: 8,
       mainAxisSpacing: 8,
-      childAspectRatio: 0.96,
+      mainAxisExtent: AppBreakpoints.scaledExtent(context, fixedHeight: 56, textHeight: 28),
       children: actions,
     );
   }
@@ -818,8 +832,27 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
       if (auth.hasPermission(AppPermissions.manageStoreSettings))
         _ModuleItem(
+          title: 'Server LAN',
+          subtitle: 'Terminal Staff',
+          icon: Icons.wifi_tethering_rounded,
+          color: AppTheme.primaryGreen,
+          onTap: () => _pushAndRefresh(const MultiDeviceServerScreen()),
+        ),
+      if (auth.hasPermission(AppPermissions.manageStoreSettings))
+        _ModuleItem(
+          title: 'Backup Data',
+          subtitle: (context.watch<BackupProvider?>()?.hasWarning ?? false)
+              ? 'Perlu Perhatian'
+              : 'Auto .ktbak',
+          badge: (context.watch<BackupProvider?>()?.hasWarning ?? false) ? '!' : null,
+          icon: Icons.backup_rounded,
+          color: Colors.teal,
+          onTap: () => _pushAndRefresh(const BackupManagementScreen()),
+        ),
+      if (auth.hasPermission(AppPermissions.manageStoreSettings))
+        _ModuleItem(
           title: 'Pengaturan Toko',
-          subtitle: 'Profil & Backup',
+          subtitle: 'Profil & Cetak',
           icon: Icons.settings_rounded,
           color: AppTheme.darkBg,
           onTap: () => _pushAndRefresh(const SettingsScreen()),
@@ -837,10 +870,12 @@ class _HomeScreenState extends State<HomeScreen> {
         GridView.count(
           shrinkWrap: true,
           physics: const NeverScrollableScrollPhysics(),
-          crossAxisCount: AppBreakpoints.isTablet(context) ? 4 : 3,
+          crossAxisCount: AppBreakpoints.isTablet(context)
+              ? 4
+              : (MediaQuery.sizeOf(context).width < 360 ? 2 : 3),
           crossAxisSpacing: 8,
           mainAxisSpacing: 8,
-          childAspectRatio: 1.0,
+          mainAxisExtent: AppBreakpoints.scaledExtent(context, fixedHeight: 60, textHeight: 42),
           children: tiles,
         ),
       ],
@@ -910,7 +945,12 @@ class _HomeScreenState extends State<HomeScreen> {
             children: [
               Icon(Icons.history_rounded, size: 18, color: AppTheme.primaryGreen),
               SizedBox(width: 6),
-              Text('Aktivitas Terbaru', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+              Expanded(
+                child: Text(
+                  'Aktivitas Terbaru',
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+                ),
+              ),
             ],
           ),
           const Divider(height: 16),
@@ -1128,11 +1168,13 @@ class _HomeScreenState extends State<HomeScreen> {
           ],
         ),
       ),
-    ).then((_) {
-      currCtrl.dispose();
-      passCtrl.dispose();
-      confirmPassCtrl.dispose();
-      pinCtrl.dispose();
+    ).whenComplete(() {
+      Future.delayed(const Duration(milliseconds: 350), () {
+        currCtrl.dispose();
+        passCtrl.dispose();
+        confirmPassCtrl.dispose();
+        pinCtrl.dispose();
+      });
     });
   }
 }

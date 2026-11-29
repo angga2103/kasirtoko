@@ -1,0 +1,193 @@
+name: KasirToko Admin Release
+
+on:
+  push:
+    tags: [ "v*" ]
+  workflow_dispatch:
+    inputs:
+      release_notes_extra:
+        description: "Catatan perubahan tambahan untuk release notes"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Validate, Sign & Publish KasirToko Admin Release APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Release Commit
+        uses: actions/checkout@v4
+
+      - name: Set up Java JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'gradle'
+
+      - name: Accept Android SDK Licenses
+        run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Install SQLite3 for FFI Tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-0 libsqlite3-dev
+
+      - name: Pub Get
+        run: flutter pub get
+
+      - name: Static Analysis
+        run: flutter analyze --no-pub --no-fatal-infos
+
+      - name: Run Full Admin Test Suite
+        run: flutter test --no-pub -r expanded -j 1
+
+      - name: Validate Permanent Signing Secrets
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$STORE_PASS" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASS" ]; then
+            echo "::error::Permanent release signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD) are required! Refusing unsigned or debug-signed release."
+            exit 1
+          fi
+
+      - name: Build Signed Release APK & AAB
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_FILE="$RUNNER_TEMP/release-admin.jks"
+          cleanup() {
+            rm -f "$KEYSTORE_FILE" android/key.properties
+          }
+          trap cleanup EXIT
+
+          printf '%s' "$KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE_FILE"
+          cat > android/key.properties <<EOF
+          storePassword=$STORE_PASS
+          keyPassword=$KEY_PASS
+          keyAlias=$KEY_ALIAS
+          storeFile=$KEYSTORE_FILE
+          EOF
+
+          flutter build apk --release --split-per-abi --target-platform android-arm,android-arm64 --split-debug-info=build/app/outputs/symbols --android-skip-build-dependency-validation
+          flutter build apk --release --target-platform android-arm,android-arm64 --split-debug-info=build/app/outputs/symbols --android-skip-build-dependency-validation
+          flutter build appbundle --release --target-platform android-arm,android-arm64 --split-debug-info=build/app/outputs/symbols --android-skip-build-dependency-validation
+
+      - name: Verify APK Signature, Manifest & Checksums
+        id: verify_apk
+        run: |
+          set -euo pipefail
+          PUBSPEC_VER=$(grep '^version:' pubspec.yaml | awk '{print $2}' | tr -d '[:space:]')
+          VER_NAME="${PUBSPEC_VER%%+*}"
+          VER_CODE="${PUBSPEC_VER##*+}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_VER="${GITHUB_REF#refs/tags/v}"
+          else
+            TAG_VER="$VER_NAME"
+          fi
+
+          mkdir -p build/release-out
+          APK_ARM64="build/release-out/KasirToko-Admin-v${VER_NAME}-arm64-v8a-release.apk"
+          APK_ARMV7="build/release-out/KasirToko-Admin-v${VER_NAME}-armeabi-v7a-release.apk"
+          APK_UNIV="build/release-out/KasirToko-Admin-v${VER_NAME}-arm-universal-release.apk"
+          AAB_OUT="build/release-out/KasirToko-Admin-v${VER_NAME}-release.aab"
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "$APK_ARM64"
+          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk "$APK_ARMV7"
+          cp build/app/outputs/flutter-apk/app-release.apk "$APK_UNIV"
+          cp build/app/outputs/bundle/release/app-release.aab "$AAB_OUT"
+
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1)
+          AAPT2=$(find "$ANDROID_HOME/build-tools" -name "aapt2" | sort -V | tail -n 1)
+          VERIFY_TMP="$RUNNER_TEMP/release-apksigner.txt"
+          BADGING_TMP="$RUNNER_TEMP/release-badging.txt"
+          trap 'rm -f "$VERIFY_TMP" "$BADGING_TMP"' EXIT
+
+          CERT_SHA256=""
+          for APK_FILE in "$APK_ARM64" "$APK_ARMV7" "$APK_UNIV"; do
+            "$APKSIGNER" verify --verbose --print-certs "$APK_FILE" > "$VERIFY_TMP"
+            cat "$VERIFY_TMP"
+            if grep -qi "Android Debug" "$VERIFY_TMP"; then
+              echo "::error::APK $APK_FILE is signed with Android Debug certificate! Official release rejected."
+              exit 1
+            fi
+            CERT_SHA256=$( (grep -iE "^(Signer #[0-9]+|V[0-9.]+ Signer:) certificate SHA-256 digest:" "$VERIFY_TMP" || true) | head -n 1 | sed -E 's/.*certificate [Ss][Hh][Aa]-256 digest:[[:space:]]*//' | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')
+            "$AAPT2" dump badging "$APK_FILE" > "$BADGING_TMP"
+            head -n 5 "$BADGING_TMP"
+            grep -qF "name='com.kasirtoko.app.kasirtoko'" "$BADGING_TMP"
+            grep -qF "versionName='$VER_NAME'" "$BADGING_TMP"
+            grep -qF "application-label:'KasirToko Admin'" "$BADGING_TMP"
+          done
+          "$AAPT2" dump badging "$APK_UNIV" > "$BADGING_TMP"
+          grep -qF "versionCode='$VER_CODE'" "$BADGING_TMP"
+
+          (cd build/release-out && for F in *.apk *.aab; do sha256sum "$F" > "$F.sha256"; done)
+          SHA_ARM64=$(awk '{print $1}' "${APK_ARM64}.sha256")
+          SHA_ARMV7=$(awk '{print $1}' "${APK_ARMV7}.sha256")
+          SHA_UNIV=$(awk '{print $1}' "${APK_UNIV}.sha256")
+          BYTES_ARM64=$(wc -c < "$APK_ARM64")
+          BYTES_ARMV7=$(wc -c < "$APK_ARMV7")
+          BYTES_UNIV=$(wc -c < "$APK_UNIV")
+
+          cat > build/release-notes.md <<EOF
+          ## KasirToko Admin v${VER_NAME} (versionCode ${VER_CODE})
+
+          Aplikasi **POS Admin Server & Manajemen Bisnis** (\`com.kasirtoko.app.kasirtoko\`).
+
+          ### Ringkasan Rilis
+          - Branding resmi **KasirToko Admin** dengan adaptive icon, monochrome, dan aset in-app.
+          - Server LAN Multi-Device HTTPS + WSS (\`/api/v1/*\`, \`/ws/v1/terminal\`), pairing QR, otorisasi checkout server-authoritative, print queue serial, dan kontrol cash drawer.
+          - Keamanan KDF v2 PBKDF2-HMAC-SHA256 (600.000 iterasi), Android Keystore pepper/vault, HMAC-SHA256 signing, nonce anti-replay.
+          - Optimasi rilis: NDK strip simbol native, \`--split-per-abi\` (arm64-v8a / armeabi-v7a), kompresi JNI libs, tree-shaking ikon, dan R8 minify.
+          ${{ inputs.release_notes_extra }}
+
+          ### Integritas & Keamanan Distribusi
+          - **\`KasirToko-Admin-v${VER_NAME}-arm64-v8a-release.apk\`** (${BYTES_ARM64} bytes) — SHA-256: \`${SHA_ARM64}\`
+          - **\`KasirToko-Admin-v${VER_NAME}-armeabi-v7a-release.apk\`** (${BYTES_ARMV7} bytes) — SHA-256: \`${SHA_ARMV7}\`
+          - **\`KasirToko-Admin-v${VER_NAME}-arm-universal-release.apk\`** (${BYTES_UNIV} bytes) — SHA-256: \`${SHA_UNIV}\`
+          - **Signing Certificate SHA-256:** \`${CERT_SHA256}\`
+
+          ### Catatan Kompatibilitas & Update
+          - Rilis ini menggunakan **permanent RSA-4096 release signing**.
+          - Seluruh rilis berikutnya dengan permanent signing yang sama dan \`versionCode > ${VER_CODE}\` dapat di-update langsung tanpa uninstall.
+          - Jika sebelumnya terpasang APK v2.0.0–v2.2.0 yang ditandatangani dengan debug keystore CI lama, lakukan backup data/database terlebih dahulu, uninstall versi lama sekali, lalu pasang rilis permanen ini.
+          EOF
+
+          echo "ver_name=$VER_NAME" >> "$GITHUB_OUTPUT"
+          echo "tag_name=v${TAG_VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Signed Release Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: KasirToko-Admin-Release
+          path: build/release-out/
+          retention-days: 90
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: "KasirToko Admin v${{ steps.verify_apk.outputs.ver_name }}"
+          body_path: build/release-notes.md
+          files: build/release-out/*
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

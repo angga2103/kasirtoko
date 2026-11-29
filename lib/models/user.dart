@@ -39,6 +39,22 @@ class AppRoles {
         return role;
     }
   }
+
+  static int defaultMaxActiveSessions(String role) {
+    switch (role) {
+      case supervisor:
+      case admin:
+        return 2;
+      case owner:
+        return 3;
+      case cashier:
+      case warehouse:
+      case technician:
+      case delivery:
+      default:
+        return 1;
+    }
+  }
 }
 
 class AppPermissions {
@@ -57,6 +73,7 @@ class AppPermissions {
   static const String managePrinters = 'manage_printers';
   static const String manageStoreSettings = 'manage_store_settings';
   static const String manageEmployees = 'manage_employees';
+  static const String openCashDrawer = 'open_cash_drawer';
 
   static const Map<String, String> labels = {
     viewDashboard: 'Dashboard & Ringkasan',
@@ -74,6 +91,7 @@ class AppPermissions {
     managePrinters: 'Pengaturan Printer & Struk',
     manageStoreSettings: 'Pengaturan Toko & Backup',
     manageEmployees: 'Manajemen Karyawan & Hak Akses',
+    openCashDrawer: 'Buka Laci Kasir Manual',
   };
 
   static Map<String, bool> allTrue() => {
@@ -101,6 +119,7 @@ class AppPermissions {
           managePrinters: true,
           manageStoreSettings: true,
           manageEmployees: false,
+          openCashDrawer: true,
         };
       case AppRoles.supervisor:
         return {
@@ -119,6 +138,7 @@ class AppPermissions {
           managePrinters: true,
           manageStoreSettings: false,
           manageEmployees: false,
+          openCashDrawer: true,
         };
       case AppRoles.cashier:
         return {
@@ -137,6 +157,7 @@ class AppPermissions {
           managePrinters: false,
           manageStoreSettings: false,
           manageEmployees: false,
+          openCashDrawer: false,
         };
       case AppRoles.warehouse:
         return {
@@ -155,6 +176,7 @@ class AppPermissions {
           managePrinters: false,
           manageStoreSettings: false,
           manageEmployees: false,
+          openCashDrawer: false,
         };
       case AppRoles.technician:
         return {
@@ -173,6 +195,7 @@ class AppPermissions {
           managePrinters: false,
           manageStoreSettings: false,
           manageEmployees: false,
+          openCashDrawer: false,
         };
       case AppRoles.delivery:
         return {
@@ -191,6 +214,7 @@ class AppPermissions {
           managePrinters: false,
           manageStoreSettings: false,
           manageEmployees: false,
+          openCashDrawer: false,
         };
       default:
         return defaultForRole(AppRoles.cashier);
@@ -206,11 +230,17 @@ class UserModel {
   final String passwordSalt;
   final String pin; // Legacy masked field (empty for hashed users)
   final String pinHash;
+  final String pinSalt;
+  final String hashVersion;
+  final String pinLookupHash;
+  final int failedPinCount;
+  final DateTime? pinLockedUntil;
   final String role;
   final String phone;
   final String? photoPath;
   final Map<String, bool> permissions;
   final bool isActive;
+  final int? maxActiveSessions;
 
   UserModel({
     this.id,
@@ -220,11 +250,17 @@ class UserModel {
     this.passwordSalt = '',
     this.pin = '',
     this.pinHash = '',
+    this.pinSalt = '',
+    this.hashVersion = 'v2_pbkdf2_sha256',
+    this.pinLookupHash = '',
+    this.failedPinCount = 0,
+    this.pinLockedUntil,
     required this.role,
     this.phone = '',
     this.photoPath,
     Map<String, bool>? permissions,
     this.isActive = true,
+    this.maxActiveSessions,
   }) : permissions = permissions ?? AppPermissions.defaultForRole(role);
 
   bool get isOwner => role == AppRoles.owner;
@@ -237,6 +273,11 @@ class UserModel {
   bool get isDelivery => role == AppRoles.delivery;
 
   String get roleDisplay => AppRoles.displayName(role);
+
+  bool isPinLocked([DateTime? now]) {
+    if (pinLockedUntil == null) return false;
+    return (now ?? DateTime.now()).isBefore(pinLockedUntil!);
+  }
 
   bool hasPermission(String permissionKey) {
     if (isOwner) return true;
@@ -252,11 +293,17 @@ class UserModel {
       'password_salt': passwordSalt,
       'pin': pin,
       'pin_hash': pinHash,
+      'pin_salt': pinSalt,
+      'hash_version': hashVersion,
+      'pin_lookup_hash': pinLookupHash,
+      'failed_pin_count': failedPinCount,
+      'pin_locked_until': pinLockedUntil?.toIso8601String(),
       'role': role,
       'phone': phone,
       'photo_path': photoPath,
       'permissions_json': jsonEncode(permissions),
       'is_active': isActive ? 1 : 0,
+      'max_active_sessions': maxActiveSessions,
     };
   }
 
@@ -273,19 +320,36 @@ class UserModel {
       } catch (_) {}
     }
 
+    final rawHashVer = (map['hash_version'] ?? '').toString();
+    final pinHash = (map['pin_hash'] ?? '').toString();
+    final pwHash = (map['password_hash'] ?? '').toString();
+    final inferredVersion = rawHashVer.isNotEmpty
+        ? rawHashVer
+        : ((pinHash.startsWith(r'$pbkdf2-sha256$') || pwHash.startsWith(r'$pbkdf2-sha256$'))
+            ? 'v2_pbkdf2_sha256'
+            : 'legacy_v1');
+
     return UserModel(
       id: map['id'] as int?,
       name: (map['name'] ?? '').toString(),
       username: (map['username'] ?? '').toString(),
-      passwordHash: (map['password_hash'] ?? '').toString(),
+      passwordHash: pwHash,
       passwordSalt: (map['password_salt'] ?? '').toString(),
       pin: (map['pin'] ?? '').toString(),
-      pinHash: (map['pin_hash'] ?? '').toString(),
+      pinHash: pinHash,
+      pinSalt: (map['pin_salt'] ?? '').toString(),
+      hashVersion: inferredVersion,
+      pinLookupHash: (map['pin_lookup_hash'] ?? '').toString(),
+      failedPinCount: (map['failed_pin_count'] as num?)?.toInt() ?? 0,
+      pinLockedUntil: map['pin_locked_until'] != null
+          ? DateTime.tryParse(map['pin_locked_until'].toString())
+          : null,
       role: role,
       phone: (map['phone'] ?? '').toString(),
       photoPath: map['photo_path'] as String?,
       permissions: perms,
       isActive: (map['is_active'] ?? 1) == 1,
+      maxActiveSessions: (map['max_active_sessions'] as num?)?.toInt(),
     );
   }
 
@@ -297,11 +361,19 @@ class UserModel {
     String? passwordSalt,
     String? pin,
     String? pinHash,
+    String? pinSalt,
+    String? hashVersion,
+    String? pinLookupHash,
+    int? failedPinCount,
+    DateTime? pinLockedUntil,
+    bool clearPinLockedUntil = false,
     String? role,
     String? phone,
     String? photoPath,
     Map<String, bool>? permissions,
     bool? isActive,
+    int? maxActiveSessions,
+    bool clearMaxActiveSessions = false,
   }) {
     return UserModel(
       id: id ?? this.id,
@@ -311,11 +383,17 @@ class UserModel {
       passwordSalt: passwordSalt ?? this.passwordSalt,
       pin: pin ?? this.pin,
       pinHash: pinHash ?? this.pinHash,
+      pinSalt: pinSalt ?? this.pinSalt,
+      hashVersion: hashVersion ?? this.hashVersion,
+      pinLookupHash: pinLookupHash ?? this.pinLookupHash,
+      failedPinCount: failedPinCount ?? this.failedPinCount,
+      pinLockedUntil: clearPinLockedUntil ? null : (pinLockedUntil ?? this.pinLockedUntil),
       role: role ?? this.role,
       phone: phone ?? this.phone,
       photoPath: photoPath ?? this.photoPath,
       permissions: permissions ?? Map<String, bool>.from(this.permissions),
       isActive: isActive ?? this.isActive,
+      maxActiveSessions: clearMaxActiveSessions ? null : (maxActiveSessions ?? this.maxActiveSessions),
     );
   }
 }

@@ -96,7 +96,7 @@ class FakeCustomerProvider extends CustomerProvider {
       ];
 
   @override
-  Future<void> loadCustomers({String? query}) async {}
+  Future<void> loadCustomers({String? query, bool silent = false}) async {}
 }
 
 class FakeCashFlowProvider extends CashFlowProvider {
@@ -116,7 +116,11 @@ class FakeCashFlowProvider extends CashFlowProvider {
   bool get isShiftOpen => true;
 
   @override
-  Future<void> checkOpenShift() async {}
+  Future<void> checkOpenShift({
+    int? cashierId,
+    String? terminalId,
+    int? cashRegisterId,
+  }) async {}
 }
 
 class FakePrinterProvider extends PrinterProvider {

@@ -191,6 +191,9 @@ class _PaymentDialogState extends State<PaymentDialog> {
         cashierName: cashier?.name ?? 'Kasir',
         customInvoiceNumber: customInvoice,
         activeShiftId: cashFlow.currentShift?.id,
+        terminalId: cashFlow.currentShift?.terminalId ?? 'ADMIN',
+        cashRegisterId: cashFlow.currentShift?.cashRegisterId,
+        idempotencyKey: 'ADMIN-$customInvoice',
         note: _noteCtrl.text.trim(),
         storeName: settings.storeName,
         storeAddress: settings.storeAddress,
@@ -342,14 +345,69 @@ class _PaymentDialogState extends State<PaymentDialog> {
                         ),
                       ],
                     ),
-                    if (pos.cartDiscount > 0)
+                    if (pos.appliedPromos.isNotEmpty)
+                      ...pos.appliedPromos.map((ap) {
+                        final discLabel = ap.promo.promoType == 'diskon_persen'
+                            ? 'Promo: ${ap.promo.name} (${ap.percentageApplied.toStringAsFixed(ap.percentageApplied.truncateToDouble() == ap.percentageApplied ? 0 : 1)}%)'
+                            : (ap.promo.promoType == 'beli_x_gratis_y'
+                                ? 'Promo: ${ap.promo.name} (+${ap.freeItemsQty.toInt()} Gratis)'
+                                : 'Promo: ${ap.promo.name}');
+                        final valText = ap.discountAmount > 0
+                            ? '-${CurrencyHelper.format(ap.discountAmount)}'
+                            : (ap.freeItemsValue > 0
+                                ? 'Gratis ${CurrencyHelper.format(ap.freeItemsValue)}'
+                                : '-');
+                        return Padding(
+                          padding: const EdgeInsets.only(top: 2),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  discLabel,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: ap.discountAmount > 0 ? Colors.pink : AppTheme.primaryGreen,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Text(
+                                valText,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: ap.discountAmount > 0 ? Colors.pink : AppTheme.primaryGreen,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      }),
+                    if (pos.manualCartDiscount > 0)
                       Padding(
                         padding: const EdgeInsets.only(top: 2),
                         child: Row(
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
                             const Flexible(
-                              child: Text('Diskon', style: TextStyle(fontSize: 12, color: Colors.pink)),
+                              child: Text('Diskon Manual', style: TextStyle(fontSize: 12, color: Colors.pink)),
+                            ),
+                            Text('-${CurrencyHelper.format(pos.manualCartDiscount)}',
+                                style: const TextStyle(fontSize: 12, color: Colors.pink, fontWeight: FontWeight.bold)),
+                          ],
+                        ),
+                      ),
+                    if (pos.cartDiscount > 0 && pos.appliedPromos.isEmpty && pos.manualCartDiscount <= 0)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 2),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            const Flexible(
+                              child: Text('Potongan', style: TextStyle(fontSize: 12, color: Colors.pink)),
                             ),
                             Text('-${CurrencyHelper.format(pos.cartDiscount)}',
                                 style: const TextStyle(fontSize: 12, color: Colors.pink, fontWeight: FontWeight.bold)),
@@ -470,16 +528,35 @@ class _PaymentDialogState extends State<PaymentDialog> {
                 // Payment Methods
                 const Text('Metode Pembayaran:', style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold)),
                 const SizedBox(height: 8),
-                Row(
-                  children: [
-                    Expanded(child: _buildMethodButton('tunai', 'Tunai', Icons.payments_rounded)),
-                    const SizedBox(width: 6),
-                    Expanded(child: _buildMethodButton('qris', 'QRIS', Icons.qr_code_2_rounded)),
-                    const SizedBox(width: 6),
-                    Expanded(child: _buildMethodButton('transfer', 'Transfer', Icons.account_balance_rounded)),
-                    const SizedBox(width: 6),
-                    Expanded(child: _buildMethodButton('kasbon', 'Kasbon', Icons.hourglass_top_rounded)),
-                  ],
+                LayoutBuilder(
+                  builder: (context, constraints) {
+                    final textScale = AppBreakpoints.textScaleFactor(context, max: 1.5);
+                    final singleRowFits = (constraints.maxWidth - 18) / 4 >= 64 * textScale;
+                    final b1 = _buildMethodButton('tunai', 'Tunai', Icons.payments_rounded);
+                    final b2 = _buildMethodButton('qris', 'QRIS', Icons.qr_code_2_rounded);
+                    final b3 = _buildMethodButton('transfer', 'Transfer', Icons.account_balance_rounded);
+                    final b4 = _buildMethodButton('kasbon', 'Kasbon', Icons.hourglass_top_rounded);
+                    if (!singleRowFits) {
+                      return Column(
+                        children: [
+                          Row(children: [Expanded(child: b1), const SizedBox(width: 8), Expanded(child: b2)]),
+                          const SizedBox(height: 8),
+                          Row(children: [Expanded(child: b3), const SizedBox(width: 8), Expanded(child: b4)]),
+                        ],
+                      );
+                    }
+                    return Row(
+                      children: [
+                        Expanded(child: b1),
+                        const SizedBox(width: 6),
+                        Expanded(child: b2),
+                        const SizedBox(width: 6),
+                        Expanded(child: b3),
+                        const SizedBox(width: 6),
+                        Expanded(child: b4),
+                      ],
+                    );
+                  },
                 ),
                 const SizedBox(height: 14),
 
@@ -515,19 +592,17 @@ class _PaymentDialogState extends State<PaymentDialog> {
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
                     decoration: BoxDecoration(color: Colors.grey.shade100, borderRadius: BorderRadius.circular(10)),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        const Text('Kembalian:', style: TextStyle(fontWeight: FontWeight.bold)),
-                        Text(
-                          CurrencyHelper.format(change),
-                          style: TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.bold,
-                            color: _paidAmount >= netDue ? AppTheme.primaryGreen : AppTheme.accentRed,
-                          ),
+                    child: AppBreakpoints.spaceBetweenRow(
+                      const Text('Kembalian:', style: TextStyle(fontWeight: FontWeight.bold)),
+                      Text(
+                        CurrencyHelper.format(change),
+                        textAlign: TextAlign.right,
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.bold,
+                          color: _paidAmount >= netDue ? AppTheme.primaryGreen : AppTheme.accentRed,
                         ),
-                      ],
+                      ),
                     ),
                   ),
                   const SizedBox(height: 14),
@@ -643,17 +718,33 @@ class _PaymentDialogState extends State<PaymentDialog> {
                         )
                       else
                         DropdownButtonFormField<int?>(
-                          value: registeredCustomers.any((c) => c.id == _selectedCustomerId)
+                          initialValue: registeredCustomers.any((c) => c.id == _selectedCustomerId)
                               ? _selectedCustomerId
                               : null,
                           isExpanded: true,
+                          isDense: false,
+                          itemHeight: null,
                           decoration: const InputDecoration(
                             labelText: 'Pilih Pelanggan Terdaftar *',
                             prefixIcon: Icon(Icons.person_pin_rounded, size: 20),
                             filled: true,
                             fillColor: Colors.white,
+                            contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                           ),
-                          hint: const Text('Pilih pelanggan (Pelanggan Umum tidak diizinkan)'),
+                          hint: const Text('Pilih pelanggan (Pelanggan Umum tidak diizinkan)', maxLines: 1, overflow: TextOverflow.ellipsis),
+                          selectedItemBuilder: (_) => registeredCustomers
+                              .map(
+                                (c) => Align(
+                                  alignment: AlignmentDirectional.centerStart,
+                                  child: Text(
+                                    c.phone.isNotEmpty ? '${c.name} (${c.phone})' : c.name,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    softWrap: false,
+                                  ),
+                                ),
+                              )
+                              .toList(),
                           items: registeredCustomers
                               .map((c) => DropdownMenuItem<int?>(
                                     value: c.id,
@@ -682,14 +773,31 @@ class _PaymentDialogState extends State<PaymentDialog> {
               ] else ...[
                 if (registeredCustomers.isNotEmpty) ...[
                   DropdownButtonFormField<int?>(
-                    value: registeredCustomers.any((c) => c.id == _selectedCustomerId) ? _selectedCustomerId : null,
+                    initialValue: registeredCustomers.any((c) => c.id == _selectedCustomerId) ? _selectedCustomerId : null,
                     isExpanded: true,
+                    isDense: false,
+                    itemHeight: null,
                     decoration: const InputDecoration(
                       labelText: 'Pelanggan Terdaftar (Opsional)',
                       prefixIcon: Icon(Icons.people_outline_rounded, size: 20),
+                      contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                     ),
+                    selectedItemBuilder: (_) => [
+                      'Pelanggan Umum / Input Manual',
+                      ...registeredCustomers.map((c) => c.phone.isNotEmpty ? '${c.name} (${c.phone})' : c.name),
+                    ]
+                        .map(
+                          (l) => Align(
+                            alignment: AlignmentDirectional.centerStart,
+                            child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                          ),
+                        )
+                        .toList(),
                     items: [
-                      const DropdownMenuItem<int?>(value: null, child: Text('Pelanggan Umum / Input Manual')),
+                      const DropdownMenuItem<int?>(
+                        value: null,
+                        child: Text('Pelanggan Umum / Input Manual', maxLines: 1, overflow: TextOverflow.ellipsis),
+                      ),
                       ...registeredCustomers.map((c) => DropdownMenuItem<int?>(
                             value: c.id,
                             child: Text(c.phone.isNotEmpty ? '${c.name} (${c.phone})' : c.name, overflow: TextOverflow.ellipsis),
@@ -812,80 +920,133 @@ class _PaymentDialogState extends State<PaymentDialog> {
   }
 
   Future<void> _quickAddRegisteredCustomer(CustomerProvider custProv) async {
-    final nameCtrl = TextEditingController();
-    final phoneCtrl = TextEditingController();
-    final addressCtrl = TextEditingController();
-    String? errText;
-
-    await showDialog(
+    final saved = await showDialog<CustomerModel?>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (context, setDState) => AlertDialog(
-          title: const Text('Daftarkan Pelanggan Baru'),
-          content: Column(
+      barrierDismissible: false,
+      builder: (_) => _QuickAddCustomerDialog(custProv: custProv),
+    );
+    if (!mounted || saved == null) return;
+    setState(() {
+      _selectedCustomerId = saved.id;
+      _customerNameCtrl.text = saved.name;
+      _customerPhoneCtrl.text = saved.phone;
+    });
+    await _loadCustomerCredit(saved.id);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Pelanggan "${saved.name}" tersimpan dan dipilih.'),
+        backgroundColor: AppTheme.success,
+      ),
+    );
+  }
+}
+
+class _QuickAddCustomerDialog extends StatefulWidget {
+  final CustomerProvider custProv;
+
+  const _QuickAddCustomerDialog({required this.custProv});
+
+  @override
+  State<_QuickAddCustomerDialog> createState() => _QuickAddCustomerDialogState();
+}
+
+class _QuickAddCustomerDialogState extends State<_QuickAddCustomerDialog> {
+  final _nameCtrl = TextEditingController();
+  final _phoneCtrl = TextEditingController();
+  final _addressCtrl = TextEditingController();
+  bool _saving = false;
+  String? _errText;
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    _phoneCtrl.dispose();
+    _addressCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save() async {
+    if (_saving) return;
+    final cleanName = _nameCtrl.text.trim();
+    final cleanPhone = _phoneCtrl.text.trim();
+    if (cleanName.isEmpty || cleanName.toLowerCase() == 'pelanggan umum') {
+      setState(() => _errText = 'Masukkan nama pelanggan yang valid (bukan Pelanggan Umum).');
+      return;
+    }
+    if (cleanPhone.isEmpty) {
+      setState(() => _errText = 'Nomor HP/WA wajib diisi untuk pencatatan kasbon.');
+      return;
+    }
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _saving = true;
+      _errText = null;
+    });
+    try {
+      final saved = await widget.custProv.saveCustomer(
+        CustomerModel(name: cleanName, phone: cleanPhone, address: _addressCtrl.text.trim()),
+      );
+      if (!mounted) return;
+      Navigator.of(context).pop(saved);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        _errText = 'Gagal menyimpan pelanggan: ${e.toString().replaceFirst('Bad state: ', '')}';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope(
+      canPop: !_saving,
+      child: AlertDialog(
+        insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
+        title: const Text('Daftarkan Pelanggan Baru'),
+        content: AppBreakpoints.scrollableDialogContent(
+          context,
+          maxWidth: 420,
+          child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
               TextField(
-                controller: nameCtrl,
+                controller: _nameCtrl,
+                enabled: !_saving,
                 decoration: const InputDecoration(labelText: 'Nama Lengkap Pelanggan *'),
               ),
               const SizedBox(height: 8),
               TextField(
-                controller: phoneCtrl,
+                controller: _phoneCtrl,
+                enabled: !_saving,
                 keyboardType: TextInputType.phone,
                 decoration: const InputDecoration(labelText: 'No. HP / WhatsApp *'),
               ),
               const SizedBox(height: 8),
               TextField(
-                controller: addressCtrl,
+                controller: _addressCtrl,
+                enabled: !_saving,
                 decoration: const InputDecoration(labelText: 'Alamat (Opsional)'),
               ),
-              if (errText != null) ...[
+              if (_errText != null) ...[
                 const SizedBox(height: 8),
-                Text(errText!, style: const TextStyle(color: AppTheme.accentRed, fontSize: 12)),
+                Text(_errText!, style: const TextStyle(color: AppTheme.accentRed, fontSize: 12)),
               ],
             ],
           ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Batal')),
-            ElevatedButton(
-              onPressed: () async {
-                final cleanName = nameCtrl.text.trim();
-                final cleanPhone = phoneCtrl.text.trim();
-                if (cleanName.isEmpty || cleanName.toLowerCase() == 'pelanggan umum') {
-                  setDState(() => errText = 'Masukkan nama pelanggan yang valid (bukan Pelanggan Umum).');
-                  return;
-                }
-                if (cleanPhone.isEmpty) {
-                  setDState(() => errText = 'Nomor HP/WA wajib diisi untuk pencatatan kasbon.');
-                  return;
-                }
-                await custProv.saveCustomer(
-                  CustomerModel(name: cleanName, phone: cleanPhone, address: addressCtrl.text.trim()),
-                );
-                final matched = custProv.customers.lastWhere(
-                  (c) => c.name.trim().toLowerCase() == cleanName.toLowerCase(),
-                  orElse: () => CustomerModel(name: cleanName, phone: cleanPhone),
-                );
-                if (mounted) {
-                  setState(() {
-                    _selectedCustomerId = matched.id;
-                    _customerNameCtrl.text = matched.name;
-                    _customerPhoneCtrl.text = matched.phone;
-                  });
-                  await _loadCustomerCredit(matched.id);
-                }
-                if (ctx.mounted) Navigator.pop(ctx);
-              },
-              child: const Text('Simpan & Pilih'),
-            ),
-          ],
         ),
+        actions: [
+          TextButton(
+            onPressed: _saving ? null : () => Navigator.of(context).pop(null),
+            child: const Text('Batal'),
+          ),
+          ElevatedButton(
+            onPressed: _saving ? null : _save,
+            child: Text(_saving ? 'Menyimpan...' : 'Simpan & Pilih'),
+          ),
+        ],
       ),
-    ).then((_) {
-      nameCtrl.dispose();
-      phoneCtrl.dispose();
-      addressCtrl.dispose();
-    });
+    );
   }
 }

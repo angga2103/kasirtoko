@@ -5,9 +5,11 @@ import '../database/db_helper.dart';
 import '../models/product.dart';
 import '../models/product_unit.dart';
 import '../models/promo.dart';
+import '../models/promo_usage.dart';
 import '../models/receipt_config.dart';
 import '../models/transaction.dart';
 import '../models/transaction_item.dart';
+import '../services/promo_engine.dart';
 
 class HeldOrder {
   final String id;
@@ -40,7 +42,11 @@ class PosProvider extends ChangeNotifier {
   List<TransactionItemModel> _cartItems = [];
   double _manualCartDiscount = 0.0;
   PromoModel? _selectedPromo;
+  bool _promoOptOut = false;
   List<PromoModel> _activePromos = [];
+  final Map<int, String> _categoryByProductId = {};
+  final Map<int, double> _stockByProductId = {};
+  PromoEvaluationResult _promoEvaluation = const PromoEvaluationResult();
   bool _applyTax = false;
   double _taxRate = 0.0;
 
@@ -54,6 +60,15 @@ class PosProvider extends ChangeNotifier {
   final List<HeldOrder> _heldOrders = [];
 
   List<TransactionItemModel> get cartItems => _cartItems;
+  List<TransactionItemModel> get bonusCartItems => _promoEvaluation.bonusItems;
+  List<TransactionItemModel> get displayCartItems => [
+        ..._cartItems,
+        ..._promoEvaluation.bonusItems,
+      ];
+  PromoEvaluationResult get promoEvaluation => _promoEvaluation;
+  List<AppliedPromoDetail> get appliedPromos => _promoEvaluation.appliedPromos;
+  bool get promoOptOut => _promoOptOut;
+
   double get manualCartDiscount => _manualCartDiscount;
   PromoModel? get selectedPromo => _selectedPromo;
   List<PromoModel> get activePromos => _activePromos;
@@ -72,40 +87,17 @@ class PosProvider extends ChangeNotifier {
 
   bool get isEmpty => _cartItems.isEmpty;
   int get itemCount => _cartItems.length;
-  double get totalUnitsCount => _cartItems.fold(0.0, (s, e) => s + e.qty);
+  double get totalUnitsCount =>
+      displayCartItems.fold(0.0, (s, e) => s + e.qty);
 
   double get subtotal =>
       _cartItems.fold(0.0, (sum, item) => sum + item.subtotal);
 
-  double get promoDiscount {
-    final promo = _selectedPromo;
-    if (promo == null || !promo.isRunning) return 0.0;
+  double get promoDiscount => _promoEvaluation.totalCartDiscount;
 
-    if (promo.promoType == 'diskon_persen') {
-      if (subtotal < promo.minPurchase) return 0.0;
-      return subtotal * (promo.discountValue.clamp(0.0, 100.0) / 100.0);
-    } else if (promo.promoType == 'potongan_nominal') {
-      if (subtotal < promo.minPurchase) return 0.0;
-      return promo.discountValue.clamp(0.0, subtotal);
-    } else if (promo.promoType == 'beli_x_gratis_y') {
-      final buyQty = promo.buyQty ?? 0;
-      final getQty = promo.getQty ?? 0;
-      if (buyQty <= 0 || getQty <= 0) return 0.0;
-      double freeDiscount = 0.0;
-      for (final item in _cartItems) {
-        if (promo.targetProductId != null && item.productId != promo.targetProductId) {
-          continue;
-        }
-        final groupSize = buyQty + getQty;
-        final eligibleGroups = (item.qty ~/ groupSize);
-        if (eligibleGroups > 0) {
-          freeDiscount += eligibleGroups * getQty * item.unitPrice;
-        }
-      }
-      return freeDiscount;
-    }
-    return 0.0;
-  }
+  double get promoFreeValue => _promoEvaluation.totalFreeGoodsValue;
+
+  String get appliedPromoLabel => _promoEvaluation.primaryPromoLabel;
 
   double get cartDiscount {
     final combined = _manualCartDiscount + promoDiscount;
@@ -133,16 +125,56 @@ class PosProvider extends ChangeNotifier {
 
   double getCartQtyForProduct(int productId) {
     return _cartItems
-        .where((i) => i.productId == productId)
+        .where((i) => i.productId == productId && !i.isPromoBonus)
         .fold(0.0, (sum, i) => sum + i.baseStockQty);
+  }
+
+  void _trackProductMeta(ProductModel product) {
+    final id = product.id;
+    if (id == null) return;
+    _categoryByProductId[id] = product.category;
+    if (product.managesStock) {
+      _stockByProductId[id] = product.stock;
+    } else {
+      _stockByProductId.remove(id);
+    }
+  }
+
+  void syncProductCatalogMetadata(List<ProductModel> products) {
+    for (final p in products) {
+      _trackProductMeta(p);
+    }
+    _recalculatePromos();
+    notifyListeners();
+  }
+
+  void _recalculatePromos({DateTime? now}) {
+    _promoEvaluation = PromoEngine.evaluate(
+      cartItems: _cartItems,
+      availablePromos: _activePromos,
+      categoryByProductId: _categoryByProductId,
+      availableStockByProductId:
+          _stockByProductId.isEmpty ? null : _stockByProductId,
+      manualPromo: _selectedPromo,
+      promoOptOut: _promoOptOut,
+      now: now,
+    );
   }
 
   Future<void> loadPromos() async {
     final all = await DatabaseHelper.instance.getActivePromos();
     _activePromos = all.where((p) => p.isRunning).toList();
-    if (_selectedPromo != null && !_activePromos.any((p) => p.id == _selectedPromo!.id)) {
+    if (_selectedPromo != null &&
+        !_activePromos.any((p) => p.id == _selectedPromo!.id)) {
       _selectedPromo = null;
     }
+    _recalculatePromos();
+    notifyListeners();
+  }
+
+  void setPromosForTesting(List<PromoModel> promos, {DateTime? atTime}) {
+    _activePromos = List<PromoModel>.from(promos);
+    _recalculatePromos(now: atTime);
     notifyListeners();
   }
 
@@ -154,7 +186,10 @@ class PosProvider extends ChangeNotifier {
 
   void setCustomerInfo(String name, String phone, {int? customerId}) {
     final cleanName = name.trim();
-    _customerId = (cleanName.isEmpty || cleanName.toLowerCase() == 'pelanggan umum') ? null : customerId;
+    _customerId =
+        (cleanName.isEmpty || cleanName.toLowerCase() == 'pelanggan umum')
+            ? null
+            : customerId;
     _customerName = cleanName.isEmpty ? 'Pelanggan Umum' : cleanName;
     _customerPhone = phone.trim();
     notifyListeners();
@@ -180,14 +215,23 @@ class PosProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setPromoOptOut(bool optOut) {
+    _promoOptOut = optOut;
+    if (optOut) _selectedPromo = null;
+    _recalculatePromos();
+    notifyListeners();
+  }
+
   void setSelectedPromo(PromoModel? promo) {
     _selectedPromo = promo;
+    _promoOptOut = promo == null && _activePromos.isNotEmpty;
+    _recalculatePromos();
     notifyListeners();
   }
 
   double getBaseCartQtyForProduct(int productId, String baseUnit) {
     for (final i in _cartItems) {
-      if (i.productId == productId && i.unitName == baseUnit) {
+      if (i.productId == productId && i.unitName == baseUnit && !i.isPromoBonus) {
         return i.qty;
       }
     }
@@ -195,6 +239,7 @@ class PosProvider extends ChangeNotifier {
   }
 
   CartMutationResult addProduct(ProductModel product, {ProductUnitModel? selectedUnit}) {
+    _trackProductMeta(product);
     final unitName = selectedUnit != null ? selectedUnit.unitName : product.baseUnit;
     final conversion = selectedUnit != null ? selectedUnit.conversionFactor : 1.0;
 
@@ -210,7 +255,8 @@ class PosProvider extends ChangeNotifier {
       }
     }
 
-    double initialPrice = selectedUnit != null ? selectedUnit.sellingPrice : product.sellingPrice;
+    double initialPrice =
+        selectedUnit != null ? selectedUnit.sellingPrice : product.sellingPrice;
 
     final existingIndex = _cartItems.indexWhere(
       (item) => item.productId == product.id && item.unitName == unitName,
@@ -225,7 +271,8 @@ class PosProvider extends ChangeNotifier {
         updatedPrice = product.getPriceForQty(newQty);
       }
 
-      final newSubtotal = ((newQty * updatedPrice) - existing.discount).clamp(0.0, double.infinity);
+      final newSubtotal =
+          ((newQty * updatedPrice) - existing.discount).clamp(0.0, double.infinity);
 
       _cartItems[existingIndex] = TransactionItemModel(
         id: existing.id,
@@ -263,11 +310,13 @@ class PosProvider extends ChangeNotifier {
       );
     }
 
+    _recalculatePromos();
     notifyListeners();
     return CartMutationResult(success: true);
   }
 
   CartMutationResult setExactBaseQtyForProduct(ProductModel product, double newQty) {
+    _trackProductMeta(product);
     if (newQty < 0) {
       return CartMutationResult(success: false, message: 'Jumlah tidak boleh negatif.');
     }
@@ -311,6 +360,7 @@ class PosProvider extends ChangeNotifier {
           isService: product.isService,
         ),
       );
+      _recalculatePromos();
       notifyListeners();
       return CartMutationResult(success: true);
     }
@@ -318,6 +368,7 @@ class PosProvider extends ChangeNotifier {
   }
 
   CartMutationResult updateItemQty(int index, double newQty, ProductModel product) {
+    _trackProductMeta(product);
     if (index < 0 || index >= _cartItems.length) {
       return CartMutationResult(success: false, message: 'Item tidak ditemukan.');
     }
@@ -337,8 +388,8 @@ class PosProvider extends ChangeNotifier {
       }
       final requestedBaseQty = newQty * item.conversionFactor;
       if (otherUnitsBaseQty + requestedBaseQty > product.stock + 0.0001) {
-        final maxAvailableForLine =
-            ((product.stock - otherUnitsBaseQty) / item.conversionFactor).clamp(0.0, double.infinity);
+        final maxAvailableForLine = ((product.stock - otherUnitsBaseQty) / item.conversionFactor)
+            .clamp(0.0, double.infinity);
         return CartMutationResult(
           success: false,
           message:
@@ -368,6 +419,7 @@ class PosProvider extends ChangeNotifier {
       isService: item.isService,
     );
 
+    _recalculatePromos();
     notifyListeners();
     return CartMutationResult(success: true);
   }
@@ -392,6 +444,7 @@ class PosProvider extends ChangeNotifier {
       isService: item.isService,
     );
 
+    _recalculatePromos();
     notifyListeners();
   }
 
@@ -401,7 +454,9 @@ class PosProvider extends ChangeNotifier {
     if (_cartItems.isEmpty) {
       _manualCartDiscount = 0.0;
       _selectedPromo = null;
+      _promoOptOut = false;
     }
+    _recalculatePromos();
     notifyListeners();
   }
 
@@ -409,6 +464,8 @@ class PosProvider extends ChangeNotifier {
     _cartItems = [];
     _manualCartDiscount = 0.0;
     _selectedPromo = null;
+    _promoOptOut = false;
+    _promoEvaluation = const PromoEvaluationResult();
     _creditUsed = 0.0;
     _amountPaid = 0.0;
     _customerId = null;
@@ -438,12 +495,14 @@ class PosProvider extends ChangeNotifier {
   }
 
   void resumeHeldOrder(HeldOrder order) {
-    _cartItems = List.from(order.items);
+    _cartItems = List.from(order.items.where((i) => !i.isPromoBonus));
     _manualCartDiscount = order.discountTotal;
     _customerId = order.customerId;
     _customerName = order.customerName;
     _customerPhone = order.customerPhone;
+    _promoOptOut = false;
     _heldOrders.removeWhere((h) => h.id == order.id);
+    _recalculatePromos();
     notifyListeners();
   }
 
@@ -456,16 +515,19 @@ class PosProvider extends ChangeNotifier {
     final now = DateTime.now();
     final dateStr =
         '${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}';
-    final randomDigits = (Random().nextInt(9000) + 1000).toString();
+    final randomDigits = (Random().nextInt(900000) + 100000).toString();
     return 'INV-$dateStr-$randomDigits';
   }
 
-  /// Atomically completes checkout once, prevents double transaction, creates historical receipt snapshot.
+  /// Atomically completes checkout once, prevents double transaction, creates historical receipt & promo snapshots.
   Future<TransactionModel?> checkout({
     required int cashierId,
     required String cashierName,
     String? customInvoiceNumber,
     int? activeShiftId,
+    String terminalId = 'ADMIN',
+    int? cashRegisterId,
+    String? idempotencyKey,
     String note = '',
     String storeName = '',
     String storeAddress = '',
@@ -477,6 +539,13 @@ class PosProvider extends ChangeNotifier {
     notifyListeners();
 
     try {
+      // Refresh active promos right before persisting so expired/disabled promos are never billed
+      try {
+        final freshPromos = await DatabaseHelper.instance.getActivePromos();
+        _activePromos = freshPromos.where((p) => p.isRunning).toList();
+      } catch (_) {}
+      _recalculatePromos();
+
       final invoice = (customInvoiceNumber != null && customInvoiceNumber.isNotEmpty)
           ? customInvoiceNumber
           : generateInvoiceNumber();
@@ -484,7 +553,8 @@ class PosProvider extends ChangeNotifier {
       final total = grandTotal;
       final usedCredit = _creditUsed.clamp(0.0, total);
       final netDue = (total - usedCredit).clamp(0.0, total);
-      final effectiveMethod = netDue <= 0.01 && usedCredit > 0 ? 'saldo_kredit' : _selectedPaymentMethod;
+      final effectiveMethod =
+          netDue <= 0.01 && usedCredit > 0 ? 'saldo_kredit' : _selectedPaymentMethod;
       final paid = (effectiveMethod == 'tunai' || effectiveMethod == 'kasbon')
           ? _amountPaid
           : netDue;
@@ -504,14 +574,19 @@ class PosProvider extends ChangeNotifier {
         date: now,
         cashierId: cashierId,
         cashierName: cashierName,
+        terminalId: terminalId,
+        cashRegisterId: cashRegisterId ?? 1,
+        idempotencyKey: idempotencyKey,
         customerId: _customerId,
         shiftId: activeShiftId,
         customerName: _customerName,
         customerPhone: _customerPhone,
         subtotal: subtotal,
         discountTotal: cartDiscount,
+        promoFreeValue: promoFreeValue,
         taxAmount: taxAmount,
-        promoName: _selectedPromo?.name ?? '',
+        promoName: appliedPromoLabel,
+        promoSnapshotJson: _promoEvaluation.snapshotJson,
         grandTotal: total,
         paymentMethod: effectiveMethod,
         creditUsed: usedCredit,
@@ -521,12 +596,14 @@ class PosProvider extends ChangeNotifier {
         qrCodePayload: qrPayload,
         note: note,
         printerSnapshotJson: jsonEncode(snapshot),
-        items: List.from(_cartItems),
+        items: List.from(displayCartItems),
       );
 
       final insertedId = await DatabaseHelper.instance.insertTransaction(
         transaction,
         shiftId: activeShiftId,
+        terminalId: terminalId,
+        cashRegisterId: cashRegisterId,
       );
 
       final savedTrx = TransactionModel(
@@ -535,16 +612,22 @@ class PosProvider extends ChangeNotifier {
         date: transaction.date,
         cashierId: transaction.cashierId,
         cashierName: transaction.cashierName,
+        terminalId: transaction.terminalId,
+        cashRegisterId: transaction.cashRegisterId,
+        idempotencyKey: transaction.idempotencyKey,
         customerId: transaction.customerId,
         shiftId: transaction.shiftId,
         customerName: transaction.customerName,
         customerPhone: transaction.customerPhone,
         subtotal: transaction.subtotal,
         discountTotal: transaction.discountTotal,
+        promoFreeValue: transaction.promoFreeValue,
         taxAmount: transaction.taxAmount,
         promoName: transaction.promoName,
+        promoSnapshotJson: transaction.promoSnapshotJson,
         grandTotal: transaction.grandTotal,
         paymentMethod: transaction.paymentMethod,
+        creditUsed: transaction.creditUsed,
         amountPaid: transaction.amountPaid,
         changeAmount: transaction.changeAmount,
         status: transaction.status,

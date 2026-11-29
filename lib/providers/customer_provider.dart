@@ -9,25 +9,43 @@ class CustomerProvider extends ChangeNotifier {
   List<CustomerModel> get customers => _customers;
   bool get isLoading => _isLoading;
 
-  Future<void> loadCustomers({String? query}) async {
-    _isLoading = true;
-    notifyListeners();
-    _customers = await DatabaseHelper.instance.getCustomers(query: query);
-    _isLoading = false;
-    notifyListeners();
+  Future<void> loadCustomers({String? query, bool silent = false}) async {
+    if (!silent) {
+      _isLoading = true;
+      notifyListeners();
+    }
+    try {
+      _customers = await DatabaseHelper.instance.getCustomers(query: query);
+    } finally {
+      _isLoading = false;
+      notifyListeners();
+    }
   }
 
-  Future<void> saveCustomer(CustomerModel customer) async {
+  Future<CustomerModel> saveCustomer(CustomerModel customer) async {
+    late final CustomerModel saved;
     if (customer.id == null) {
-      await DatabaseHelper.instance.insertCustomer(customer);
+      final insertedId = await DatabaseHelper.instance.insertCustomer(customer);
+      saved = CustomerModel(
+        id: insertedId,
+        name: customer.name,
+        phone: customer.phone,
+        address: customer.address,
+        email: customer.email,
+        points: customer.points,
+        notes: customer.notes,
+        createdAt: customer.createdAt,
+      );
     } else {
       await DatabaseHelper.instance.updateCustomer(customer);
+      saved = customer;
     }
-    await loadCustomers();
+    await loadCustomers(silent: true);
+    return saved;
   }
 
   Future<void> deleteCustomer(int id) async {
     await DatabaseHelper.instance.deleteCustomer(id);
-    await loadCustomers();
+    await loadCustomers(silent: true);
   }
 }

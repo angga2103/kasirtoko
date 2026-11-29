@@ -43,6 +43,25 @@ app.*.map.json
 /android/app/debug
 /android/app/profile
 /android/app/release
+/android/build/
 
 # Widget Preview related
 .widget_preview/
+
+
+# Secrets, Keystores, Certificates & Local Databases
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+*.b64
+*.aesgcm
+SIGNING_RECOVERY.txt
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+backups/
+key.properties

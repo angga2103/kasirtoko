@@ -67,9 +67,11 @@ class ReceiptDialog extends StatelessWidget {
                     size: 28,
                   ),
                   const SizedBox(width: 8),
-                  Text(
-                    isReprint ? 'Cetak Ulang Struk' : 'Transaksi Berhasil!',
-                    style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: AppTheme.primaryGreen),
+                  Flexible(
+                    child: Text(
+                      isReprint ? 'Cetak Ulang Struk' : 'Transaksi Berhasil!',
+                      style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: AppTheme.primaryGreen),
+                    ),
                   ),
                 ],
               ),
@@ -116,7 +118,15 @@ class ReceiptDialog extends StatelessWidget {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text('No. Nota : ${transaction.invoiceNumber}', style: const TextStyle(fontSize: 10)),
+                              FittedBox(
+                                fit: BoxFit.scaleDown,
+                                alignment: Alignment.centerLeft,
+                                child: Text(
+                                  'NO: ${transaction.invoiceNumber}',
+                                  maxLines: 1,
+                                  style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.bold),
+                                ),
+                              ),
                               Text('Tanggal  : ${DateHelper.formatFull(transaction.date)}',
                                   style: const TextStyle(fontSize: 10)),
                               if (config.showCashier)
@@ -130,32 +140,57 @@ class ReceiptDialog extends StatelessWidget {
 
                         Column(
                           children: transaction.items.map((item) {
+                            final qtyStr = item.qty.toStringAsFixed(item.qty.truncateToDouble() == item.qty ? 0 : 1);
                             return Padding(
                               padding: const EdgeInsets.symmetric(vertical: 2),
                               child: Row(
                                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Expanded(
                                     child: Column(
                                       crossAxisAlignment: CrossAxisAlignment.start,
                                       children: [
                                         Text(
-                                          item.productName,
-                                          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 11),
+                                          item.isPromoBonus
+                                              ? '${item.productName} (GRATIS PROMO)'
+                                              : item.productName,
+                                          style: TextStyle(
+                                            fontWeight: FontWeight.bold,
+                                            fontSize: 11,
+                                            color: item.isPromoBonus ? AppTheme.primaryGreen : AppTheme.textDark,
+                                          ),
                                           maxLines: 2,
                                           overflow: TextOverflow.ellipsis,
                                         ),
-                                        if (config.showQty)
+                                        if (item.isPromoBonus)
                                           Text(
-                                            '${item.qty.toStringAsFixed(item.qty.truncateToDouble() == item.qty ? 0 : 1)} ${item.unitName}${config.showUnitPrice ? " x ${CurrencyHelper.format(item.unitPrice)}" : ""}',
+                                            '$qtyStr ${item.unitName} • GRATIS PROMO',
+                                            style: const TextStyle(
+                                              fontSize: 10,
+                                              fontWeight: FontWeight.w600,
+                                              color: AppTheme.primaryGreen,
+                                            ),
+                                          )
+                                        else if (config.showQty)
+                                          Text(
+                                            '$qtyStr ${item.unitName}${config.showUnitPrice ? " x ${CurrencyHelper.format(item.unitPrice)}" : ""}',
                                             style: const TextStyle(fontSize: 10, color: AppTheme.textMuted),
                                           ),
                                       ],
                                     ),
                                   ),
-                                  Text(
-                                    CurrencyHelper.format(item.subtotal),
-                                    style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold),
+                                  const SizedBox(width: 8),
+                                  Flexible(
+                                    child: Text(
+                                      item.isPromoBonus ? 'GRATIS' : CurrencyHelper.format(item.subtotal),
+                                      textAlign: TextAlign.right,
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.bold,
+                                        color: item.isPromoBonus ? AppTheme.primaryGreen : AppTheme.textDark,
+                                      ),
+                                    ),
                                   ),
                                 ],
                               ),
@@ -165,69 +200,65 @@ class ReceiptDialog extends StatelessWidget {
                         const Divider(thickness: 0.8),
 
                         if (config.showTotal) ...[
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              const Text('Subtotal', style: TextStyle(fontSize: 10)),
-                              Text(CurrencyHelper.format(transaction.subtotal), style: const TextStyle(fontSize: 10)),
-                            ],
+                          AppBreakpoints.spaceBetweenRow(
+                            const Text('Subtotal', style: TextStyle(fontSize: 10)),
+                            Text(CurrencyHelper.format(transaction.subtotal), textAlign: TextAlign.right, style: const TextStyle(fontSize: 10)),
                           ),
+                          if (transaction.promoName.isNotEmpty)
+                            AppBreakpoints.spaceBetweenRow(
+                              Text(
+                                'Promo: ${transaction.promoName}',
+                                style: const TextStyle(fontSize: 10, color: AppTheme.primaryGreen, fontWeight: FontWeight.w600),
+                              ),
+                              Text(
+                                transaction.promoFreeValue > 0 && transaction.discountTotal <= 0
+                                    ? 'Gratis ${CurrencyHelper.format(transaction.promoFreeValue)}'
+                                    : '',
+                                textAlign: TextAlign.right,
+                                style: const TextStyle(fontSize: 10, color: AppTheme.primaryGreen),
+                              ),
+                            ),
                           if (config.showDiscount && transaction.discountTotal > 0)
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                Text(
-                                  transaction.promoName.isNotEmpty ? 'Diskon (${transaction.promoName})' : 'Diskon',
-                                  style: const TextStyle(fontSize: 10, color: Colors.pink),
-                                ),
-                                Text('-${CurrencyHelper.format(transaction.discountTotal)}',
-                                    style: const TextStyle(fontSize: 10, color: Colors.pink)),
-                              ],
+                            AppBreakpoints.spaceBetweenRow(
+                              Text(
+                                transaction.promoName.isNotEmpty ? 'Potongan (${transaction.promoName})' : 'Potongan',
+                                style: const TextStyle(fontSize: 10, color: Colors.pink),
+                              ),
+                              Text('-${CurrencyHelper.format(transaction.discountTotal)}',
+                                  textAlign: TextAlign.right,
+                                  style: const TextStyle(fontSize: 10, color: Colors.pink)),
                             ),
                           if (transaction.taxAmount > 0)
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                const Text('Pajak', style: TextStyle(fontSize: 10)),
-                                Text(CurrencyHelper.format(transaction.taxAmount), style: const TextStyle(fontSize: 10)),
-                              ],
+                            AppBreakpoints.spaceBetweenRow(
+                              const Text('Pajak', style: TextStyle(fontSize: 10)),
+                              Text(CurrencyHelper.format(transaction.taxAmount), textAlign: TextAlign.right, style: const TextStyle(fontSize: 10)),
                             ),
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              const Text('TOTAL', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
-                              Text(
-                                CurrencyHelper.format(transaction.grandTotal),
-                                style: const TextStyle(
-                                    fontWeight: FontWeight.bold, fontSize: 14, color: AppTheme.primaryGreen),
-                              ),
-                            ],
+                          AppBreakpoints.spaceBetweenRow(
+                            const Text('TOTAL', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                            Text(
+                              CurrencyHelper.format(transaction.grandTotal),
+                              textAlign: TextAlign.right,
+                              style: const TextStyle(
+                                  fontWeight: FontWeight.bold, fontSize: 14, color: AppTheme.primaryGreen),
+                            ),
                           ),
                         ],
                         if (config.showPaidAndChange) ...[
                           if (transaction.creditUsed > 0)
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                const Text('Potong Saldo Kredit', style: TextStyle(fontSize: 10)),
-                                Text('-${CurrencyHelper.format(transaction.creditUsed)}',
-                                    style: const TextStyle(fontSize: 10)),
-                              ],
-                            ),
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              Text('Bayar (${transaction.paymentMethod.toUpperCase()})',
+                            AppBreakpoints.spaceBetweenRow(
+                              const Text('Potong Saldo Kredit', style: TextStyle(fontSize: 10)),
+                              Text('-${CurrencyHelper.format(transaction.creditUsed)}',
+                                  textAlign: TextAlign.right,
                                   style: const TextStyle(fontSize: 10)),
-                              Text(CurrencyHelper.format(transaction.amountPaid), style: const TextStyle(fontSize: 10)),
-                            ],
+                            ),
+                          AppBreakpoints.spaceBetweenRow(
+                            Text('Bayar (${transaction.paymentMethod.toUpperCase()})',
+                                style: const TextStyle(fontSize: 10)),
+                            Text(CurrencyHelper.format(transaction.amountPaid), textAlign: TextAlign.right, style: const TextStyle(fontSize: 10)),
                           ),
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              const Text('Kembali', style: TextStyle(fontSize: 10)),
-                              Text(CurrencyHelper.format(transaction.changeAmount), style: const TextStyle(fontSize: 10)),
-                            ],
+                          AppBreakpoints.spaceBetweenRow(
+                            const Text('Kembali', style: TextStyle(fontSize: 10)),
+                            Text(CurrencyHelper.format(transaction.changeAmount), textAlign: TextAlign.right, style: const TextStyle(fontSize: 10)),
                           ),
                         ],
 
@@ -322,7 +353,11 @@ class ReceiptDialog extends StatelessWidget {
                   Expanded(
                     child: ElevatedButton(
                       onPressed: () => Navigator.pop(context),
-                      child: Text(isReprint ? 'TUTUP' : 'TRANSAKSI BARU'),
+                      child: Text(
+                        isReprint ? 'TUTUP' : 'TRANSAKSI BARU',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
                     ),
                   ),
                 ],

@@ -70,7 +70,7 @@ class _LoginScreenState extends State<LoginScreen> {
       );
     } else {
       setState(() {
-        _errorMessage = 'PIN tidak sesuai atau akun sedang dinonaktifkan.';
+        _errorMessage = auth.lastAuthError ?? 'PIN tidak sesuai atau akun sedang dinonaktifkan.';
         _pin = '';
       });
     }
@@ -94,7 +94,7 @@ class _LoginScreenState extends State<LoginScreen> {
         MaterialPageRoute(builder: (_) => const HomeScreen()),
       );
     } else {
-      setState(() => _errorMessage = 'Username atau password salah.');
+      setState(() => _errorMessage = auth.lastAuthError ?? 'Username atau password salah.');
     }
   }
 
@@ -118,8 +118,8 @@ class _LoginScreenState extends State<LoginScreen> {
               Flexible(child: Text('Pemulihan Password / PIN')),
             ],
           ),
-          content: SizedBox(
-            width: 420,
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
             child: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -251,7 +251,7 @@ class _LoginScreenState extends State<LoginScreen> {
         Container(
           width: isWideTablet ? 96 : 76,
           height: isWideTablet ? 96 : 76,
-          padding: hasLogo ? EdgeInsets.zero : const EdgeInsets.all(16),
+          padding: EdgeInsets.zero,
           decoration: BoxDecoration(
             color: Colors.white,
             shape: BoxShape.circle,
@@ -267,7 +267,12 @@ class _LoginScreenState extends State<LoginScreen> {
           clipBehavior: Clip.antiAlias,
           child: hasLogo
               ? Image.file(logoFile, fit: BoxFit.contain)
-              : const Icon(Icons.point_of_sale_rounded, size: 42, color: AppTheme.primaryGreen),
+              : Image.asset(
+                  'assets/branding/kasirtoko_admin_logo.png',
+                  fit: BoxFit.cover,
+                  errorBuilder: (_, _, _) =>
+                      const Icon(Icons.point_of_sale_rounded, size: 42, color: AppTheme.primaryGreen),
+                ),
         ),
         const SizedBox(height: 14),
         Text(

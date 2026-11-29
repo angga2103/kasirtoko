@@ -216,11 +216,25 @@ class _PurchaseListScreenState extends State<PurchaseListScreen>
                   ),
                   const SizedBox(height: 12),
                   DropdownButtonFormField<String>(
-                    value: source,
-                    decoration: const InputDecoration(labelText: 'Sumber Dana Pembayaran'),
+                    initialValue: source,
+                    isExpanded: true,
+                    isDense: false,
+                    itemHeight: null,
+                    decoration: const InputDecoration(
+                      labelText: 'Sumber Dana Pembayaran',
+                      contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    ),
+                    selectedItemBuilder: (_) => const ['Kas Laci Kasir (Tunai)', 'Transfer Bank / Rekening']
+                        .map(
+                          (l) => Align(
+                            alignment: AlignmentDirectional.centerStart,
+                            child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                          ),
+                        )
+                        .toList(),
                     items: const [
-                      DropdownMenuItem(value: 'kas_laci', child: Text('Kas Laci Kasir (Tunai)')),
-                      DropdownMenuItem(value: 'transfer', child: Text('Transfer Bank / Rekening')),
+                      DropdownMenuItem(value: 'kas_laci', child: Text('Kas Laci Kasir (Tunai)', maxLines: 1, overflow: TextOverflow.ellipsis)),
+                      DropdownMenuItem(value: 'transfer', child: Text('Transfer Bank / Rekening', maxLines: 1, overflow: TextOverflow.ellipsis)),
                     ],
                     onChanged: (v) => setDState(() => source = v ?? 'kas_laci'),
                   ),
@@ -340,11 +354,13 @@ class _PurchaseListScreenState extends State<PurchaseListScreen>
           ],
         ),
       ),
-    ).then((_) {
-      amountCtrl.dispose();
-      accountCtrl.dispose();
-      refCtrl.dispose();
-      noteCtrl.dispose();
+    ).whenComplete(() {
+      Future.delayed(const Duration(milliseconds: 350), () {
+        amountCtrl.dispose();
+        accountCtrl.dispose();
+        refCtrl.dispose();
+        noteCtrl.dispose();
+      });
     });
   }
 
@@ -873,33 +889,47 @@ class _PurchaseFormScreenState extends State<PurchaseFormScreen> {
               children: [
                 TextField(controller: _noCtrl, decoration: const InputDecoration(labelText: 'No. Pembelian / PO')),
                 const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: _supplierCtrl,
-                        decoration: const InputDecoration(labelText: 'Nama Supplier / Agen *'),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: TextField(
-                        controller: _phoneCtrl,
-                        keyboardType: TextInputType.phone,
-                        decoration: const InputDecoration(labelText: 'No. WA Supplier'),
-                      ),
-                    ),
-                  ],
+                AppBreakpoints.buildResponsivePair(
+                  minPairWidth: 360,
+                  spacing: 10,
+                  first: TextField(
+                    controller: _supplierCtrl,
+                    decoration: const InputDecoration(labelText: 'Nama Supplier / Agen *'),
+                  ),
+                  second: TextField(
+                    controller: _phoneCtrl,
+                    keyboardType: TextInputType.phone,
+                    decoration: const InputDecoration(labelText: 'No. WA Supplier'),
+                  ),
                 ),
                 const SizedBox(height: 10),
                 DropdownButtonFormField<String>(
-                  value: _paymentMethod,
-                  decoration: const InputDecoration(labelText: 'Sumber Dana / Metode Pembayaran'),
+                  initialValue: _paymentMethod,
+                  isExpanded: true,
+                  isDense: false,
+                  itemHeight: null,
+                  decoration: const InputDecoration(
+                    labelText: 'Sumber Dana / Metode Pembayaran',
+                    contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  ),
+                  selectedItemBuilder: (_) => const [
+                    'Kas Laci Kasir (Tunai)',
+                    'Transfer Bank / E-Wallet',
+                    'Hutang / Tempo Supplier',
+                    'Campuran (Tunai + Transfer + Tempo)',
+                  ]
+                      .map(
+                        (l) => Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                        ),
+                      )
+                      .toList(),
                   items: const [
-                    DropdownMenuItem(value: 'kas_laci', child: Text('Kas Laci Kasir (Tunai)')),
-                    DropdownMenuItem(value: 'transfer', child: Text('Transfer Bank / E-Wallet')),
-                    DropdownMenuItem(value: 'hutang', child: Text('Hutang / Tempo Supplier')),
-                    DropdownMenuItem(value: 'campuran', child: Text('Campuran (Tunai + Transfer + Tempo)')),
+                    DropdownMenuItem(value: 'kas_laci', child: Text('Kas Laci Kasir (Tunai)', maxLines: 1, overflow: TextOverflow.ellipsis)),
+                    DropdownMenuItem(value: 'transfer', child: Text('Transfer Bank / E-Wallet', maxLines: 1, overflow: TextOverflow.ellipsis)),
+                    DropdownMenuItem(value: 'hutang', child: Text('Hutang / Tempo Supplier', maxLines: 1, overflow: TextOverflow.ellipsis)),
+                    DropdownMenuItem(value: 'campuran', child: Text('Campuran (Tunai + Transfer + Tempo)', maxLines: 1, overflow: TextOverflow.ellipsis)),
                   ],
                   onChanged: (v) => setState(() => _paymentMethod = v ?? 'kas_laci'),
                 ),
@@ -1107,7 +1137,9 @@ class _PurchaseFormScreenState extends State<PurchaseFormScreen> {
                                           ),
                                         ],
                                       ),
-                                    ).then((_) => costCtrl.dispose());
+                                    ).whenComplete(() {
+                                      Future.delayed(const Duration(milliseconds: 350), costCtrl.dispose);
+                                    });
                                   },
                                   child: Text(
                                     CurrencyHelper.format(item.subtotal),

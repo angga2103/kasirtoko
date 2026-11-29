@@ -284,12 +284,32 @@ class _StockOpnameScreenState extends State<StockOpnameScreen> {
                       const SizedBox(height: 10),
                       DropdownButtonFormField<int?>(
                         isExpanded: true,
-                        value: null,
+                        isDense: false,
+                        itemHeight: null,
+                        initialValue: null,
                         decoration: const InputDecoration(
                           labelText: 'Atau Pilih Produk Secara Manual',
                           prefixIcon: Icon(Icons.inventory_2_outlined, size: 20),
+                          contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                         ),
-                        hint: const Text('Pilih produk untuk ditambahkan ke antrean...'),
+                        hint: const Text(
+                          'Pilih produk untuk ditambahkan ke antrean...',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        selectedItemBuilder: (_) => physicalProducts
+                            .map(
+                              (p) => Align(
+                                alignment: AlignmentDirectional.centerStart,
+                                child: Text(
+                                  '${p.name} (${p.code}) • Stok: ${_fmtQty(p.stock)} ${p.baseUnit}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  softWrap: false,
+                                ),
+                              ),
+                            )
+                            .toList(),
                         items: physicalProducts
                             .map((p) => DropdownMenuItem<int?>(
                                   value: p.id,

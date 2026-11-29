@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 
 import 'providers/attendance_provider.dart';
 import 'providers/auth_provider.dart';
+import 'providers/backup_provider.dart';
 import 'providers/cash_flow_provider.dart';
 import 'providers/customer_provider.dart';
 import 'providers/debt_provider.dart';
@@ -11,6 +12,7 @@ import 'providers/pos_provider.dart';
 import 'providers/printer_provider.dart';
 import 'providers/product_provider.dart';
 import 'providers/purchase_provider.dart';
+import 'providers/server_provider.dart';
 import 'providers/service_order_provider.dart';
 import 'providers/settings_provider.dart';
 
@@ -50,9 +52,11 @@ class KasirTokoApp extends StatelessWidget {
         ChangeNotifierProvider(create: (_) => PurchaseProvider()..loadPurchases()),
         ChangeNotifierProvider(create: (_) => PrinterProvider()..loadPrinters()),
         ChangeNotifierProvider(create: (_) => ServiceOrderProvider()..loadOrders()),
+        ChangeNotifierProvider(create: (_) => PosServerProvider()..initialize()),
+        ChangeNotifierProvider(create: (_) => BackupProvider()..initialize()),
       ],
       child: MaterialApp(
-        title: 'KasirToko Universal POS',
+        title: 'KasirToko Admin POS',
         debugShowCheckedModeBanner: false,
         theme: AppTheme.lightTheme,
         home: const LoginScreen(),

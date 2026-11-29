@@ -34,16 +34,23 @@ class _PosScreenState extends State<PosScreen> {
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
       final prodProv = Provider.of<ProductProvider>(context, listen: false);
       final pos = Provider.of<PosProvider>(context, listen: false);
       final settings = Provider.of<SettingsProvider>(context, listen: false);
       final cashFlow = Provider.of<CashFlowProvider>(context, listen: false);
       final custProv = Provider.of<CustomerProvider>(context, listen: false);
-      prodProv.loadProducts();
-      pos.loadPromos();
-      cashFlow.checkOpenShift();
-      custProv.loadCustomers();
+      await Future.wait([
+        prodProv.loadProducts().then((_) {
+          if (mounted) {
+            pos.syncProductCatalogMetadata(prodProv.allProducts);
+          }
+        }),
+        pos.loadPromos(),
+        cashFlow.checkOpenShift(),
+        custProv.loadCustomers(),
+      ]);
+      if (!mounted) return;
       pos.configureTax(enabled: settings.taxEnabled, rate: settings.taxRate);
     });
   }
@@ -149,8 +156,10 @@ class _PosScreenState extends State<PosScreen> {
 
     showModalBottomSheet(
       context: context,
+      isScrollControlled: true,
+      constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.85),
       builder: (ctx) => SafeArea(
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.all(16),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -197,9 +206,10 @@ class _PosScreenState extends State<PosScreen> {
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
+        insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
         title: const Text('Pilih / Isi Pelanggan'),
-        content: SizedBox(
-          width: 400,
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 400),
           child: SingleChildScrollView(
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -258,58 +268,76 @@ class _PosScreenState extends State<PosScreen> {
           ),
         ],
       ),
-    ).then((_) {
-      nameCtrl.dispose();
-      phoneCtrl.dispose();
+    ).whenComplete(() {
+      Future.delayed(const Duration(milliseconds: 350), () {
+        nameCtrl.dispose();
+        phoneCtrl.dispose();
+      });
     });
   }
 
   void _showDiscountAndPromoDialog() {
     final pos = Provider.of<PosProvider>(context, listen: false);
     final auth = Provider.of<AuthProvider>(context, listen: false);
-    if (!auth.hasPermission(AppPermissions.applyDiscount)) {
-      _showCartError('Akun Anda tidak memiliki izin memberi diskon manual / promo.');
-      return;
-    }
+    final canManualDiscount = auth.hasPermission(AppPermissions.applyDiscount);
 
     final discountCtrl = TextEditingController(text: pos.manualCartDiscount.toInt().toString());
     PromoModel? pickedPromo = pos.selectedPromo;
+    bool autoMode = !pos.promoOptOut && pickedPromo == null;
 
     showDialog(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (context, setDState) => AlertDialog(
+          insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
           title: const Text('Diskon & Promo Transaksi'),
-          content: SizedBox(
-            width: 400,
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
             child: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  TextField(
-                    controller: discountCtrl,
-                    keyboardType: TextInputType.number,
-                    decoration: const InputDecoration(
-                      labelText: 'Potongan / Diskon Manual (Rp)',
-                      prefixText: 'Rp ',
+                  if (canManualDiscount) ...[
+                    TextField(
+                      controller: discountCtrl,
+                      keyboardType: TextInputType.number,
+                      decoration: const InputDecoration(
+                        labelText: 'Potongan / Diskon Manual (Rp)',
+                        prefixText: 'Rp ',
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 14),
-                  const Text('Pilih Promo Aktif Toko:', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                    const SizedBox(height: 14),
+                  ],
+                  const Text('Aturan Promo Toko:', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
                   const SizedBox(height: 6),
+                  RadioListTile<int>(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Otomatis Sesuai Aturan Promo Toko', style: TextStyle(fontWeight: FontWeight.w600)),
+                    subtitle: const Text('Promo aktif diterapkan otomatis bila syarat terpenuhi.', style: TextStyle(fontSize: 11)),
+                    value: 0,
+                    groupValue: autoMode ? 0 : (pickedPromo == null ? -1 : (pickedPromo?.id ?? 1)),
+                    onChanged: (_) => setDState(() {
+                      autoMode = true;
+                      pickedPromo = null;
+                    }),
+                  ),
+                  RadioListTile<int>(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Tanpa Promo'),
+                    value: -1,
+                    groupValue: autoMode ? 0 : (pickedPromo == null ? -1 : (pickedPromo?.id ?? 1)),
+                    onChanged: (_) => setDState(() {
+                      autoMode = false;
+                      pickedPromo = null;
+                    }),
+                  ),
                   if (pos.activePromos.isEmpty)
                     const Text('Tidak ada promo aktif saat ini.', style: TextStyle(fontSize: 12, color: AppTheme.textMuted))
-                  else ...[
-                    RadioListTile<PromoModel?>(
-                      dense: true,
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('Tanpa Promo'),
-                      value: null,
-                      groupValue: pickedPromo,
-                      onChanged: (v) => setDState(() => pickedPromo = v),
-                    ),
-                    ...pos.activePromos.map((promo) => RadioListTile<PromoModel?>(
+                  else
+                    ...pos.activePromos.map((promo) => RadioListTile<int>(
                           dense: true,
                           contentPadding: EdgeInsets.zero,
                           title: Text(promo.name, style: const TextStyle(fontWeight: FontWeight.w600)),
@@ -318,14 +346,16 @@ class _PosScreenState extends State<PosScreen> {
                                 ? 'Diskon ${promo.discountValue.toInt()}% (Min. ${CurrencyHelper.format(promo.minPurchase)})'
                                 : (promo.promoType == 'potongan_nominal'
                                     ? 'Potongan ${CurrencyHelper.format(promo.discountValue)} (Min. ${CurrencyHelper.format(promo.minPurchase)})'
-                                    : 'Beli ${promo.buyQty} Gratis ${promo.getQty}'),
+                                    : 'Beli ${promo.buyQty} Gratis ${promo.getQty}${promo.targetProductName?.isNotEmpty == true ? " (${promo.targetProductName})" : ""}'),
                             style: const TextStyle(fontSize: 11),
                           ),
-                          value: promo,
-                          groupValue: pickedPromo,
-                          onChanged: (v) => setDState(() => pickedPromo = v),
+                          value: promo.id ?? promo.hashCode,
+                          groupValue: autoMode ? 0 : (pickedPromo == null ? -1 : (pickedPromo?.id ?? pickedPromo.hashCode)),
+                          onChanged: (_) => setDState(() {
+                            autoMode = false;
+                            pickedPromo = promo;
+                          }),
                         )),
-                  ],
                 ],
               ),
             ),
@@ -334,9 +364,15 @@ class _PosScreenState extends State<PosScreen> {
             TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Batal')),
             ElevatedButton(
               onPressed: () {
-                final disc = double.tryParse(discountCtrl.text.replaceAll(RegExp(r'[^0-9]'), '')) ?? 0.0;
-                pos.setCartDiscount(disc);
-                pos.setSelectedPromo(pickedPromo);
+                if (canManualDiscount) {
+                  final disc = double.tryParse(discountCtrl.text.replaceAll(RegExp(r'[^0-9]'), '')) ?? 0.0;
+                  pos.setCartDiscount(disc);
+                }
+                if (autoMode) {
+                  pos.setPromoOptOut(false);
+                } else {
+                  pos.setSelectedPromo(pickedPromo);
+                }
                 Navigator.pop(ctx);
               },
               child: const Text('Terapkan'),
@@ -344,7 +380,9 @@ class _PosScreenState extends State<PosScreen> {
           ],
         ),
       ),
-    ).then((_) => discountCtrl.dispose());
+    ).whenComplete(() {
+      Future.delayed(const Duration(milliseconds: 350), discountCtrl.dispose);
+    });
   }
 
   void _openPaymentFlow() {
@@ -513,7 +551,11 @@ class _PosScreenState extends State<PosScreen> {
                         crossAxisCount: gridCols,
                         crossAxisSpacing: 10,
                         mainAxisSpacing: 10,
-                        childAspectRatio: isTablet ? 0.78 : 0.68,
+                        mainAxisExtent: AppBreakpoints.scaledExtent(
+                          context,
+                          fixedHeight: isTablet ? 148 : 154,
+                          textHeight: 74,
+                        ),
                       ),
                       itemCount: productProv.products.length,
                       itemBuilder: (context, index) {
@@ -974,21 +1016,36 @@ class _CartPanelWidget extends StatelessWidget {
                   child: Container(
                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
                     decoration: BoxDecoration(
-                      color: pos.cartDiscount > 0 ? Colors.pink.shade50 : AppTheme.lightGreyBg,
+                      color: (pos.cartDiscount > 0 || pos.appliedPromos.isNotEmpty)
+                          ? Colors.pink.shade50
+                          : AppTheme.lightGreyBg,
                       borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: pos.cartDiscount > 0 ? Colors.pink.shade200 : AppTheme.borderLight),
+                      border: Border.all(
+                        color: (pos.cartDiscount > 0 || pos.appliedPromos.isNotEmpty)
+                            ? Colors.pink.shade200
+                            : AppTheme.borderLight,
+                      ),
                     ),
                     child: Row(
                       children: [
-                        Icon(Icons.discount_outlined,
-                            size: 15, color: pos.cartDiscount > 0 ? Colors.pink : AppTheme.textMuted),
+                        Icon(
+                          Icons.discount_outlined,
+                          size: 15,
+                          color: (pos.cartDiscount > 0 || pos.appliedPromos.isNotEmpty)
+                              ? Colors.pink
+                              : AppTheme.textMuted,
+                        ),
                         const SizedBox(width: 4),
                         Text(
-                          pos.cartDiscount > 0 ? 'Diskon Aktif' : 'Diskon/Promo',
+                          pos.appliedPromos.isNotEmpty
+                              ? 'Promo (${pos.appliedPromos.length})'
+                              : (pos.cartDiscount > 0 ? 'Diskon Aktif' : 'Diskon/Promo'),
                           style: TextStyle(
                             fontSize: 11.5,
                             fontWeight: FontWeight.w600,
-                            color: pos.cartDiscount > 0 ? Colors.pink : AppTheme.textDark,
+                            color: (pos.cartDiscount > 0 || pos.appliedPromos.isNotEmpty)
+                                ? Colors.pink
+                                : AppTheme.textDark,
                           ),
                         ),
                       ],
@@ -1000,7 +1057,7 @@ class _CartPanelWidget extends StatelessWidget {
           ),
           const Divider(height: 8),
 
-          // Cart Item List (Visible [-] qty [+] manual input + delete + subtotal)
+          // Cart Item List (Visible [-] qty [+] manual input + delete + subtotal + auto bonus)
           Expanded(
             child: pos.isEmpty
                 ? Center(
@@ -1020,10 +1077,96 @@ class _CartPanelWidget extends StatelessWidget {
                 : ListView.separated(
                     controller: scrollController,
                     padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                    itemCount: pos.cartItems.length,
+                    itemCount: pos.displayCartItems.length,
                     separatorBuilder: (_, __) => const Divider(height: 12),
                     itemBuilder: (context, index) {
-                      final item = pos.cartItems[index];
+                      final item = pos.displayCartItems[index];
+                      if (item.isPromoBonus) {
+                        final bonusQtyText = item.qty == item.qty.truncateToDouble()
+                            ? item.qty.toInt().toString()
+                            : item.qty.toStringAsFixed(2);
+                        return Container(
+                          key: ValueKey('cart_bonus_${index}_${item.productId}_${item.unitName}_${item.promoId ?? 0}'),
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                          decoration: BoxDecoration(
+                            color: AppTheme.primaryGreen.withValues(alpha: 0.08),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: AppTheme.primaryGreen.withValues(alpha: 0.3)),
+                          ),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Wrap(
+                                      spacing: 6,
+                                      runSpacing: 4,
+                                      crossAxisAlignment: WrapCrossAlignment.center,
+                                      children: [
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                          decoration: BoxDecoration(
+                                            color: AppTheme.primaryGreen,
+                                            borderRadius: BorderRadius.circular(4),
+                                          ),
+                                          child: const Text(
+                                            'GRATIS PROMO',
+                                            style: TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 9.5,
+                                              fontWeight: FontWeight.bold,
+                                            ),
+                                          ),
+                                        ),
+                                        Text(
+                                          item.productName,
+                                          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                                        ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 3),
+                                    Text(
+                                      '$bonusQtyText ${item.unitName} • ${item.promoName.isNotEmpty ? item.promoName : 'Bonus Promo'} (Otomatis)',
+                                      style: const TextStyle(
+                                        fontSize: 11.5,
+                                        color: AppTheme.primaryGreen,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Column(
+                                crossAxisAlignment: CrossAxisAlignment.end,
+                                children: [
+                                  const Text(
+                                    'Rp 0',
+                                    style: TextStyle(
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.bold,
+                                      color: AppTheme.primaryGreen,
+                                    ),
+                                  ),
+                                  if (item.grossValue > 0)
+                                    Text(
+                                      CurrencyHelper.format(item.grossValue),
+                                      style: const TextStyle(
+                                        fontSize: 10.5,
+                                        color: AppTheme.textMuted,
+                                        decoration: TextDecoration.lineThrough,
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        );
+                      }
+
+                      final paidIndex = pos.cartItems.indexWhere((e) => identical(e, item));
+                      final effectiveIndex = paidIndex >= 0 ? paidIndex : index;
                       final prod = productProv.findById(item.productId) ??
                           ProductModel(
                             id: item.productId,
@@ -1052,7 +1195,7 @@ class _CartPanelWidget extends StatelessWidget {
                                 constraints: const BoxConstraints(),
                                 icon: const Icon(Icons.delete_outline_rounded, size: 19, color: AppTheme.accentRed),
                                 tooltip: 'Hapus Item',
-                                onPressed: () => pos.removeItem(index),
+                                onPressed: () => pos.removeItem(effectiveIndex),
                               ),
                             ],
                           ),
@@ -1067,7 +1210,7 @@ class _CartPanelWidget extends StatelessWidget {
                                 allowDecimal: true,
                                 unitLabel: item.unitName,
                                 onChanged: (newQty) {
-                                  final res = pos.updateItemQty(index, newQty, prod);
+                                  final res = pos.updateItemQty(effectiveIndex, newQty, prod);
                                   if (!res.success) onCartError(res.message);
                                 },
                               ),
@@ -1106,25 +1249,62 @@ class _CartPanelWidget extends StatelessWidget {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   _totalRow('Subtotal', CurrencyHelper.format(pos.subtotal)),
-                  if (pos.cartDiscount > 0)
+                  if (pos.appliedPromos.isNotEmpty)
+                    ...pos.appliedPromos.expand((ap) {
+                      final rows = <Widget>[];
+                      if (ap.discountAmount > 0) {
+                        final pctNote = ap.percentageApplied > 0
+                            ? ' (${ap.percentageApplied == ap.percentageApplied.truncateToDouble() ? ap.percentageApplied.toInt() : ap.percentageApplied.toStringAsFixed(1)}%)'
+                            : '';
+                        rows.add(_totalRow(
+                          'Promo: ${ap.promo.name}$pctNote',
+                          '-${CurrencyHelper.format(ap.discountAmount)}',
+                          color: Colors.pink,
+                        ));
+                      }
+                      if (ap.freeItemsQty > 0) {
+                        final fq = ap.freeItemsQty == ap.freeItemsQty.truncateToDouble()
+                            ? ap.freeItemsQty.toInt().toString()
+                            : ap.freeItemsQty.toStringAsFixed(2);
+                        rows.add(_totalRow(
+                          'Bonus (${ap.promo.name})',
+                          '+$fq Gratis (Rp 0)',
+                          color: AppTheme.primaryGreen,
+                        ));
+                      }
+                      return rows;
+                    })
+                  else if (pos.promoDiscount > 0)
                     _totalRow(
-                      pos.selectedPromo != null ? 'Diskon (${pos.selectedPromo!.name})' : 'Diskon',
-                      '-${CurrencyHelper.format(pos.cartDiscount)}',
+                      pos.selectedPromo != null ? 'Diskon (${pos.selectedPromo!.name})' : 'Diskon Promo',
+                      '-${CurrencyHelper.format(pos.promoDiscount)}',
                       color: Colors.pink,
                     ),
+                  if (pos.manualCartDiscount > 0)
+                    _totalRow(
+                      'Diskon Manual',
+                      '-${CurrencyHelper.format(pos.manualCartDiscount)}',
+                      color: Colors.pink,
+                    ),
+                  if (pos.appliedPromos.isEmpty &&
+                      pos.promoDiscount == 0 &&
+                      pos.manualCartDiscount == 0 &&
+                      pos.cartDiscount > 0)
+                    _totalRow('Diskon', '-${CurrencyHelper.format(pos.cartDiscount)}', color: Colors.pink),
                   if (pos.taxAmount > 0)
                     _totalRow('Pajak (${pos.taxRate.toStringAsFixed(0)}%)', CurrencyHelper.format(pos.taxAmount)),
                   const Divider(height: 12),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      const Text('TOTAL', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
-                      Text(
+                  AppBreakpoints.spaceBetweenRow(
+                    const Text('TOTAL', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+                    FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: Alignment.centerRight,
+                      child: Text(
                         CurrencyHelper.format(pos.grandTotal),
                         style: const TextStyle(
                             fontSize: 19, fontWeight: FontWeight.bold, color: AppTheme.primaryGreen),
                       ),
-                    ],
+                    ),
                   ),
                   const SizedBox(height: 10),
                   SizedBox(
@@ -1147,12 +1327,18 @@ class _CartPanelWidget extends StatelessWidget {
   Widget _totalRow(String l, String r, {Color? color}) {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 1.5),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          Text(l, style: TextStyle(fontSize: 12, color: color ?? AppTheme.textMuted)),
-          Text(r, style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: color ?? AppTheme.textDark)),
-        ],
+      child: AppBreakpoints.spaceBetweenRow(
+        Text(
+          l,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(fontSize: 12, color: color ?? AppTheme.textMuted),
+        ),
+        Text(
+          r,
+          textAlign: TextAlign.right,
+          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: color ?? AppTheme.textDark),
+        ),
       ),
     );
   }
