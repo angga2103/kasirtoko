@@ -94,7 +94,7 @@ jobs:
         id: verify_apk
         run: |
           set -euo pipefail
-          PUBSPEC_VER=$(grep '^version:' pubspec.yaml | awk '{print $2}')
+          PUBSPEC_VER=$(grep '^version:' pubspec.yaml | awk '{print $2}' | tr -d '[:space:]')
           VER_NAME="${PUBSPEC_VER%%+*}"
           VER_CODE="${PUBSPEC_VER##*+}"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
@@ -115,23 +115,27 @@ jobs:
 
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1)
           AAPT2=$(find "$ANDROID_HOME/build-tools" -name "aapt2" | sort -V | tail -n 1)
+          VERIFY_TMP="$RUNNER_TEMP/release-apksigner.txt"
+          BADGING_TMP="$RUNNER_TEMP/release-badging.txt"
+          trap 'rm -f "$VERIFY_TMP" "$BADGING_TMP"' EXIT
 
           CERT_SHA256=""
           for APK_FILE in "$APK_ARM64" "$APK_ARMV7" "$APK_UNIV"; do
-            VERIFY_OUT=$("$APKSIGNER" verify --verbose --print-certs "$APK_FILE")
-            echo "$VERIFY_OUT"
-            if echo "$VERIFY_OUT" | grep -qi "Android Debug"; then
+            "$APKSIGNER" verify --verbose --print-certs "$APK_FILE" > "$VERIFY_TMP"
+            cat "$VERIFY_TMP"
+            if grep -qi "Android Debug" "$VERIFY_TMP"; then
               echo "::error::APK $APK_FILE is signed with Android Debug certificate! Official release rejected."
               exit 1
             fi
-            CERT_SHA256=$(echo "$VERIFY_OUT" | grep -i "Signer #1 certificate SHA-256 digest" | head -n 1 | awk -F': ' '{print $2}')
-            BADGING=$("$AAPT2" dump badging "$APK_FILE")
-            echo "$BADGING" | head -n 5
-            echo "$BADGING" | grep -q "name='com.kasirtoko.app.kasirtoko'"
-            echo "$BADGING" | grep -q "versionName='$VER_NAME'"
-            echo "$BADGING" | grep -q "application-label:'KasirToko Admin'"
+            CERT_SHA256=$( (grep -iE "^(Signer #[0-9]+|V[0-9.]+ Signer:) certificate SHA-256 digest:" "$VERIFY_TMP" || true) | head -n 1 | sed -E 's/.*certificate [Ss][Hh][Aa]-256 digest:[[:space:]]*//' | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')
+            "$AAPT2" dump badging "$APK_FILE" > "$BADGING_TMP"
+            head -n 5 "$BADGING_TMP"
+            grep -qF "name='com.kasirtoko.app.kasirtoko'" "$BADGING_TMP"
+            grep -qF "versionName='$VER_NAME'" "$BADGING_TMP"
+            grep -qF "application-label:'KasirToko Admin'" "$BADGING_TMP"
           done
-          "$AAPT2" dump badging "$APK_UNIV" | grep -q "versionCode='$VER_CODE'"
+          "$AAPT2" dump badging "$APK_UNIV" > "$BADGING_TMP"
+          grep -qF "versionCode='$VER_CODE'" "$BADGING_TMP"
 
           (cd build/release-out && for F in *.apk *.aab; do sha256sum "$F" > "$F.sha256"; done)
           SHA_ARM64=$(awk '{print $1}' "${APK_ARM64}.sha256")
