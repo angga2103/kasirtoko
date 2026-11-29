@@ -210,7 +210,7 @@ void main() {
       expect(pos.promoDiscount, 15000);
       expect(pos.discountedSubtotal, 45000);
 
-      // 3) Buy 2 Get 1 on target product 2 (qty 6 => 2 groups => 2 free => 20,000 discount)
+      // 3) Buy 2 Get 1 on target product 2: qty 6 paid => (6 ~/ 2) * 1 = 3 free bonus items
       pos.setSelectedPromo(
         PromoModel(
           id: 3,
@@ -223,19 +223,24 @@ void main() {
           endDate: now.add(const Duration(days: 5)),
         ),
       );
-      expect(pos.promoDiscount, 20000);
-      expect(pos.discountedSubtotal, 40000);
+      expect(pos.promoDiscount, 0);
+      expect(pos.bonusCartItems.length, 1);
+      expect(pos.bonusCartItems.first.qty, 3);
+      expect(pos.bonusCartItems.first.subtotal, 0);
+      expect(pos.bonusCartItems.first.discount, 30000);
+      expect(pos.promoFreeValue, 30000);
+      expect(pos.discountedSubtotal, 60000);
 
-      // Tax 11% on discountedSubtotal (40,000 * 0.11 = 4,400 -> grandTotal 44,400)
+      // Tax 11% on discountedSubtotal (60,000 * 0.11 = 6,600 -> grandTotal 66,600)
       pos.configureTax(enabled: true, rate: 11.0);
-      expect(pos.taxAmount, 4400);
-      expect(pos.grandTotal, 44400);
+      expect(pos.taxAmount, 6600);
+      expect(pos.grandTotal, 66600);
 
       // Change amount
       pos.setAmountPaid(30000);
       expect(pos.changeAmount, 0);
-      pos.setAmountPaid(50000);
-      expect(pos.changeAmount, 5600);
+      pos.setAmountPaid(70000);
+      expect(pos.changeAmount, 3400);
     });
 
     test('holds and resumes orders cleanly', () {

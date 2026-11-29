@@ -42,7 +42,7 @@ class _DailyReportScreenState extends State<DailyReportScreen> with SingleTicker
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 5, vsync: this);
+    _tabController = TabController(length: 6, vsync: this);
     final now = DateTime.now();
     _startDate = DateTime(now.year, now.month, now.day);
     _endDate = DateTime(now.year, now.month, now.day, 23, 59, 59);
@@ -100,18 +100,44 @@ class _DailyReportScreenState extends State<DailyReportScreen> with SingleTicker
                 minPairWidth: 320,
                 spacing: 10,
                 first: DropdownButtonFormField<int>(
-                  value: chosenMonth,
+                  initialValue: chosenMonth,
                   isExpanded: true,
-                  decoration: const InputDecoration(labelText: 'Bulan'),
+                  isDense: false,
+                  itemHeight: null,
+                  decoration: const InputDecoration(
+                    labelText: 'Bulan',
+                    contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  ),
+                  selectedItemBuilder: (_) => List.generate(12, (i) => i + 1)
+                      .map(
+                        (m) => Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: Text(_monthName(m), maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                        ),
+                      )
+                      .toList(),
                   items: List.generate(12, (i) => i + 1)
                       .map((m) => DropdownMenuItem(value: m, child: Text(_monthName(m), maxLines: 1, overflow: TextOverflow.ellipsis)))
                       .toList(),
                   onChanged: (v) => setDState(() => chosenMonth = v ?? chosenMonth),
                 ),
                 second: DropdownButtonFormField<int>(
-                  value: chosenYear,
+                  initialValue: chosenYear,
                   isExpanded: true,
-                  decoration: const InputDecoration(labelText: 'Tahun'),
+                  isDense: false,
+                  itemHeight: null,
+                  decoration: const InputDecoration(
+                    labelText: 'Tahun',
+                    contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  ),
+                  selectedItemBuilder: (_) => List.generate(7, (i) => now.year - 5 + i)
+                      .map(
+                        (y) => Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: Text('$y', maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                        ),
+                      )
+                      .toList(),
                   items: List.generate(7, (i) => now.year - 5 + i)
                       .map((y) => DropdownMenuItem(value: y, child: Text('$y', maxLines: 1, overflow: TextOverflow.ellipsis)))
                       .toList(),
@@ -143,9 +169,22 @@ class _DailyReportScreenState extends State<DailyReportScreen> with SingleTicker
             content: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 380),
               child: DropdownButtonFormField<int>(
-                value: chosenYear,
+                initialValue: chosenYear,
                 isExpanded: true,
-                decoration: const InputDecoration(labelText: 'Tahun'),
+                isDense: false,
+                itemHeight: null,
+                decoration: const InputDecoration(
+                  labelText: 'Tahun',
+                  contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                ),
+                selectedItemBuilder: (_) => List.generate(7, (i) => now.year - 5 + i)
+                    .map(
+                      (y) => Align(
+                        alignment: AlignmentDirectional.centerStart,
+                        child: Text('$y', maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                      ),
+                    )
+                    .toList(),
                 items: List.generate(7, (i) => now.year - 5 + i)
                     .map((y) => DropdownMenuItem(value: y, child: Text('$y', maxLines: 1, overflow: TextOverflow.ellipsis)))
                     .toList(),
@@ -388,6 +427,7 @@ class _DailyReportScreenState extends State<DailyReportScreen> with SingleTicker
             Tab(text: 'Pelanggan'),
             Tab(text: 'Supplier'),
             Tab(text: 'Keuntungan'),
+            Tab(text: 'Promo & Stok'),
           ],
         ),
       ),
@@ -450,6 +490,7 @@ class _DailyReportScreenState extends State<DailyReportScreen> with SingleTicker
                       _buildCustomersTab(),
                       _buildSuppliersTab(),
                       _buildProfitTab(profit, canViewProfit),
+                      _buildPromoReportTab(),
                     ],
                   ),
           ),
@@ -1038,6 +1079,268 @@ class _DailyReportScreenState extends State<DailyReportScreen> with SingleTicker
                   ],
                 ),
               ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  String _fmtQty(double q) {
+    return q == q.truncateToDouble() ? q.toInt().toString() : q.toStringAsFixed(2);
+  }
+
+  Widget _buildPromoReportTab() {
+    final promoReport = (_analytics['promos'] as Map<String, dynamic>?) ?? const {};
+    final summaryList = (promoReport['summary'] as List?)?.cast<Map<String, dynamic>>() ?? const [];
+    final detailList = (promoReport['details'] as List?)?.cast<Map<String, dynamic>>() ?? const [];
+    final stockOutList = (_analytics['promoStockOut'] as List?)?.cast<Map<String, dynamic>>() ?? const [];
+
+    final promoTxCount = (promoReport['txCount'] as int?) ?? 0;
+    final totalPromoDiscount = (promoReport['totalDiscount'] as num?)?.toDouble() ?? 0.0;
+    final totalFreeQty = (promoReport['totalFreeQty'] as num?)?.toDouble() ?? 0.0;
+    final totalFreeValue = (promoReport['totalFreeValue'] as num?)?.toDouble() ?? 0.0;
+
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(14),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 1000),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  final cols = constraints.maxWidth >= AppBreakpoints.tablet ? 4 : 2;
+                  return GridView.count(
+                    crossAxisCount: cols,
+                    shrinkWrap: true,
+                    physics: const NeverScrollableScrollPhysics(),
+                    childAspectRatio: constraints.maxWidth < AppBreakpoints.compactPhone ? 1.55 : 2.1,
+                    mainAxisSpacing: 8,
+                    crossAxisSpacing: 8,
+                    children: [
+                      _kpiCard('Transaksi Promo', '$promoTxCount', Icons.local_offer_rounded, Colors.pink),
+                      _kpiCard('Total Diskon Promo', CurrencyHelper.format(totalPromoDiscount), Icons.percent_rounded, AppTheme.accentRed),
+                      _kpiCard('Barang Gratis Keluar', _fmtQty(totalFreeQty), Icons.card_giftcard_rounded, AppTheme.primaryGreen),
+                      _kpiCard('Nilai Barang Gratis', CurrencyHelper.format(totalFreeValue), Icons.savings_rounded, AppTheme.accentIndigo),
+                    ],
+                  );
+                },
+              ),
+              const SizedBox(height: 14),
+              Container(
+                padding: const EdgeInsets.all(14),
+                decoration: AppTheme.cardDecoration(),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Laporan Penggunaan Promo',
+                      style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+                    ),
+                    const SizedBox(height: 8),
+                    if (summaryList.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 12),
+                        child: Text(
+                          'Belum ada penggunaan promo pada periode ini.',
+                          style: TextStyle(fontSize: 12.5, color: AppTheme.textMuted),
+                        ),
+                      )
+                    else
+                      ...summaryList.map((row) {
+                        final disc = (row['totalDiscount'] as num?)?.toDouble() ?? 0.0;
+                        final freeQty = (row['promoItemsQty'] as num?)?.toDouble() ?? 0.0;
+                        final freeVal = (row['totalFreeValue'] as num?)?.toDouble() ?? 0.0;
+                        final branches = (row['branchesTerminals'] ?? '').toString();
+                        final cashiers = (row['cashiers'] ?? '').toString();
+                        final period = (row['period'] ?? '').toString();
+                        return Container(
+                          margin: const EdgeInsets.only(bottom: 8),
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: AppTheme.lightGreyBg,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: AppTheme.borderLight),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              AppBreakpoints.spaceBetweenRow(
+                                Text(
+                                  '${row['promoName']} (${row['promoCode']})',
+                                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5),
+                                ),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                                  decoration: BoxDecoration(
+                                    color: Colors.pink.withValues(alpha: 0.12),
+                                    borderRadius: BorderRadius.circular(6),
+                                  ),
+                                  child: Text(
+                                    (row['promoType'] ?? '').toString(),
+                                    style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: Colors.pink),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              Wrap(
+                                spacing: 12,
+                                runSpacing: 4,
+                                children: [
+                                  Text('Transaksi: ${row['txCount']}', style: const TextStyle(fontSize: 12)),
+                                  if (freeQty > 0)
+                                    Text(
+                                      'Produk Gratis: ${_fmtQty(freeQty)} (Nilai ${CurrencyHelper.format(freeVal)})',
+                                      style: const TextStyle(fontSize: 12, color: AppTheme.primaryGreen, fontWeight: FontWeight.w600),
+                                    ),
+                                  if (disc > 0)
+                                    Text(
+                                      'Total Diskon: -${CurrencyHelper.format(disc)}',
+                                      style: const TextStyle(fontSize: 12, color: AppTheme.accentRed, fontWeight: FontWeight.w600),
+                                    ),
+                                ],
+                              ),
+                              if (period.isNotEmpty || branches.isNotEmpty || cashiers.isNotEmpty) ...[
+                                const SizedBox(height: 3),
+                                Text(
+                                  [
+                                    if (period.isNotEmpty) 'Periode: $period',
+                                    if (branches.isNotEmpty) 'Terminal: $branches',
+                                    if (cashiers.isNotEmpty) 'Kasir: $cashiers',
+                                  ].join(' • '),
+                                  style: const TextStyle(fontSize: 11, color: AppTheme.textMuted),
+                                ),
+                              ],
+                            ],
+                          ),
+                        );
+                      }),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 14),
+              Container(
+                padding: const EdgeInsets.all(14),
+                decoration: AppTheme.cardDecoration(),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Laporan Pengeluaran Stok (Penjualan vs Barang Promo Gratis)',
+                      style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+                    ),
+                    const SizedBox(height: 8),
+                    if (stockOutList.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 12),
+                        child: Text(
+                          'Belum ada pergerakan stok keluar pada periode ini.',
+                          style: TextStyle(fontSize: 12.5, color: AppTheme.textMuted),
+                        ),
+                      )
+                    else
+                      ...stockOutList.map((s) {
+                        final normal = (s['normalSoldQty'] as num?)?.toDouble() ?? 0.0;
+                        final promoFree = (s['promoFreeQty'] as num?)?.toDouble() ?? 0.0;
+                        final totalOut = (s['totalStockOut'] as num?)?.toDouble() ?? 0.0;
+                        final unit = (s['unit'] ?? 'Pcs').toString();
+                        return Container(
+                          margin: const EdgeInsets.only(bottom: 8),
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: promoFree > 0 ? AppTheme.primaryGreen.withValues(alpha: 0.05) : AppTheme.lightGreyBg,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(
+                              color: promoFree > 0
+                                  ? AppTheme.primaryGreen.withValues(alpha: 0.35)
+                                  : AppTheme.borderLight,
+                            ),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '${s['productName']} (${s['sku']})',
+                                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                              ),
+                              const SizedBox(height: 5),
+                              Wrap(
+                                spacing: 10,
+                                runSpacing: 4,
+                                children: [
+                                  Text('Terjual Normal: ${_fmtQty(normal)} $unit', style: const TextStyle(fontSize: 12)),
+                                  Text(
+                                    'Keluar Promo Gratis: ${_fmtQty(promoFree)} $unit',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                      color: promoFree > 0 ? AppTheme.primaryGreen : AppTheme.textMuted,
+                                    ),
+                                  ),
+                                  Text(
+                                    'Total Stok Keluar: ${_fmtQty(totalOut)} $unit',
+                                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        );
+                      }),
+                  ],
+                ),
+              ),
+              if (detailList.isNotEmpty) ...[
+                const SizedBox(height: 14),
+                Container(
+                  padding: const EdgeInsets.all(14),
+                  decoration: AppTheme.cardDecoration(),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Riwayat Transaksi Promo (${detailList.length})',
+                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+                      ),
+                      const SizedBox(height: 8),
+                      ...detailList.take(30).map((d) {
+                        final disc = (d['discountAmount'] as num?)?.toDouble() ?? 0.0;
+                        final fq = (d['freeItemsQty'] as num?)?.toDouble() ?? 0.0;
+                        return ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          title: Text(
+                            '${d['invoiceNumber']} • ${d['promoName']}',
+                            style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 12.5),
+                          ),
+                          subtitle: Text(
+                            'Kasir: ${d['cashierName']} • Terminal: ${d['terminalId']} • Status: ${d['status']}',
+                            style: const TextStyle(fontSize: 11),
+                          ),
+                          trailing: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.end,
+                            children: [
+                              if (disc > 0)
+                                Text(
+                                  '-${CurrencyHelper.format(disc)}',
+                                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.pink),
+                                ),
+                              if (fq > 0)
+                                Text(
+                                  '+${_fmtQty(fq)} gratis',
+                                  style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: AppTheme.primaryGreen),
+                                ),
+                            ],
+                          ),
+                        );
+                      }),
+                    ],
+                  ),
+                ),
+              ],
             ],
           ),
         ),

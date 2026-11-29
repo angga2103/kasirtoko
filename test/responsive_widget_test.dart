@@ -96,7 +96,7 @@ class FakeCustomerProvider extends CustomerProvider {
       ];
 
   @override
-  Future<void> loadCustomers({String? query}) async {}
+  Future<void> loadCustomers({String? query, bool silent = false}) async {}
 }
 
 class FakeCashFlowProvider extends CashFlowProvider {

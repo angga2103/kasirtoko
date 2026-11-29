@@ -403,9 +403,22 @@ class _CashFlowScreenState extends State<CashFlowScreen> {
                           minPairWidth: 340,
                           spacing: 10,
                           first: DropdownButtonFormField<String>(
-                            value: _category,
+                            initialValue: _category,
                             isExpanded: true,
-                            decoration: const InputDecoration(labelText: 'Kategori'),
+                            isDense: false,
+                            itemHeight: null,
+                            decoration: const InputDecoration(
+                              labelText: 'Kategori',
+                              contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                            ),
+                            selectedItemBuilder: (_) => (_type == 'out' ? _expenseCategories : _incomeCategories)
+                                .map(
+                                  (e) => Align(
+                                    alignment: AlignmentDirectional.centerStart,
+                                    child: Text(e, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                                  ),
+                                )
+                                .toList(),
                             items: (_type == 'out' ? _expenseCategories : _incomeCategories)
                                 .map((e) => DropdownMenuItem(value: e, child: Text(e, maxLines: 1, overflow: TextOverflow.ellipsis)))
                                 .toList(),
@@ -421,9 +434,22 @@ class _CashFlowScreenState extends State<CashFlowScreen> {
                             },
                           ),
                           second: DropdownButtonFormField<String>(
-                            value: _accountMode,
+                            initialValue: _accountMode,
                             isExpanded: true,
-                            decoration: const InputDecoration(labelText: 'Akun / Dompet'),
+                            isDense: false,
+                            itemHeight: null,
+                            decoration: const InputDecoration(
+                              labelText: 'Akun / Dompet',
+                              contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                            ),
+                            selectedItemBuilder: (_) => const ['Laci Kasir (Tunai)', 'Rekening Bank / QRIS']
+                                .map(
+                                  (l) => Align(
+                                    alignment: AlignmentDirectional.centerStart,
+                                    child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                                  ),
+                                )
+                                .toList(),
                             items: const [
                               DropdownMenuItem(value: 'kas_laci', child: Text('Laci Kasir (Tunai)', maxLines: 1, overflow: TextOverflow.ellipsis)),
                               DropdownMenuItem(value: 'transfer', child: Text('Rekening Bank / QRIS', maxLines: 1, overflow: TextOverflow.ellipsis)),

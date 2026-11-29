@@ -70,15 +70,24 @@ class _EmployeeManagementScreenState extends State<EmployeeManagementScreen> {
                           ),
                           const SizedBox(width: 8),
                           SizedBox(
-                            width: 96,
+                            width: 108,
                             child: DropdownButtonFormField<int>(
-                              value: values[role] ?? 1,
+                              initialValue: values[role] ?? 1,
                               isExpanded: true,
-                              isDense: true,
+                              isDense: false,
+                              itemHeight: null,
                               decoration: const InputDecoration(
                                 border: OutlineInputBorder(),
                                 contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
                               ),
+                              selectedItemBuilder: (_) => [1, 2, 3, 4, 5]
+                                  .map(
+                                    (n) => Align(
+                                      alignment: AlignmentDirectional.centerStart,
+                                      child: Text('$n HP', maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                                    ),
+                                  )
+                                  .toList(),
                               items: [1, 2, 3, 4, 5]
                                   .map((n) => DropdownMenuItem<int>(
                                         value: n,
@@ -497,9 +506,28 @@ class _EmployeeFormScreenState extends State<EmployeeFormScreen> {
                         ),
                         const SizedBox(height: 12),
                         DropdownButtonFormField<String>(
-                          value: _role,
+                          initialValue: _role,
                           isExpanded: true,
-                          decoration: const InputDecoration(labelText: 'Level / Role Karyawan'),
+                          isDense: false,
+                          itemHeight: null,
+                          decoration: const InputDecoration(
+                            labelText: 'Level / Role Karyawan',
+                            contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                          ),
+                          selectedItemBuilder: (_) => AppRoles.all
+                              .where((r) => auth.isOwner || r != AppRoles.owner)
+                              .map(
+                                (r) => Align(
+                                  alignment: AlignmentDirectional.centerStart,
+                                  child: Text(
+                                    AppRoles.displayName(r),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    softWrap: false,
+                                  ),
+                                ),
+                              )
+                              .toList(),
                           items: AppRoles.all
                               .where((r) => auth.isOwner || r != AppRoles.owner)
                               .map((r) => DropdownMenuItem(

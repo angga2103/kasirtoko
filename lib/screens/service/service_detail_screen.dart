@@ -127,9 +127,22 @@ class _ServiceDetailScreenState extends State<ServiceDetailScreen> {
                 ),
                 const SizedBox(height: 10),
                 DropdownButtonFormField<String>(
-                  value: method,
+                  initialValue: method,
                   isExpanded: true,
-                  decoration: const InputDecoration(labelText: 'Metode Pembayaran'),
+                  isDense: false,
+                  itemHeight: null,
+                  decoration: const InputDecoration(
+                    labelText: 'Metode Pembayaran',
+                    contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  ),
+                  selectedItemBuilder: (_) => const ['Tunai (Masuk Laci Kasir)', 'QRIS', 'Transfer Bank']
+                      .map(
+                        (l) => Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                        ),
+                      )
+                      .toList(),
                   items: const [
                     DropdownMenuItem(value: 'tunai', child: Text('Tunai (Masuk Laci Kasir)', maxLines: 1, overflow: TextOverflow.ellipsis)),
                     DropdownMenuItem(value: 'qris', child: Text('QRIS', maxLines: 1, overflow: TextOverflow.ellipsis)),
@@ -165,7 +178,9 @@ class _ServiceDetailScreenState extends State<ServiceDetailScreen> {
           ],
         ),
       ),
-    ).then((_) => amountCtrl.dispose());
+    ).whenComplete(() {
+      Future.delayed(const Duration(milliseconds: 350), amountCtrl.dispose);
+    });
   }
 
   @override
@@ -239,9 +254,21 @@ class _ServiceDetailScreenState extends State<ServiceDetailScreen> {
                       const Text('Update Status Pengerjaan:', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
                       const SizedBox(height: 8),
                       DropdownButtonFormField<String>(
-                        value: o.status,
+                        initialValue: o.status,
                         isExpanded: true,
-                        decoration: const InputDecoration(isDense: true),
+                        isDense: false,
+                        itemHeight: null,
+                        decoration: const InputDecoration(
+                          contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                        ),
+                        selectedItemBuilder: (_) => ServiceStatus.all
+                            .map(
+                              (s) => Align(
+                                alignment: AlignmentDirectional.centerStart,
+                                child: Text(ServiceStatus.label(s), maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                              ),
+                            )
+                            .toList(),
                         items: ServiceStatus.all
                             .map((s) => DropdownMenuItem(
                                   value: s,

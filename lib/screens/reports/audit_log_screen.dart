@@ -253,45 +253,69 @@ class _AuditLogScreenState extends State<AuditLogScreen> {
                   ),
                 ),
                 const SizedBox(height: 8),
-                Row(
-                  children: [
-                    Expanded(
-                      child: DropdownButtonFormField<int?>(
-                        value: users.any((u) => u.id == _selectedUserId) ? _selectedUserId : null,
-                        isExpanded: true,
-                        decoration: const InputDecoration(labelText: 'Pengguna / Karyawan', isDense: true),
-                        items: [
-                          const DropdownMenuItem<int?>(value: null, child: Text('Semua User')),
-                          ...users.map((u) => DropdownMenuItem<int?>(
-                                value: u.id,
-                                child: Text('${u.name} (${u.roleDisplay})', overflow: TextOverflow.ellipsis),
-                              )),
-                        ],
-                        onChanged: (v) {
-                          setState(() => _selectedUserId = v);
-                          _loadLogs(reset: true);
-                        },
-                      ),
+                AppBreakpoints.buildResponsivePair(
+                  minPairWidth: 380,
+                  spacing: 8,
+                  first: DropdownButtonFormField<int?>(
+                    initialValue: users.any((u) => u.id == _selectedUserId) ? _selectedUserId : null,
+                    isExpanded: true,
+                    isDense: false,
+                    itemHeight: null,
+                    decoration: const InputDecoration(
+                      labelText: 'Pengguna / Karyawan',
+                      contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                     ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: DropdownButtonFormField<String>(
-                        value: _selectedAction,
-                        isExpanded: true,
-                        decoration: const InputDecoration(labelText: 'Aktivitas', isDense: true),
-                        items: _actionOptions
-                            .map((opt) => DropdownMenuItem(
-                                  value: opt['value'],
-                                  child: Text(opt['label']!, overflow: TextOverflow.ellipsis),
-                                ))
-                            .toList(),
-                        onChanged: (v) {
-                          setState(() => _selectedAction = v ?? 'semua');
-                          _loadLogs(reset: true);
-                        },
-                      ),
+                    selectedItemBuilder: (_) => [
+                      'Semua User',
+                      ...users.map((u) => '${u.name} (${u.roleDisplay})'),
+                    ]
+                        .map(
+                          (l) => Align(
+                            alignment: AlignmentDirectional.centerStart,
+                            child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                          ),
+                        )
+                        .toList(),
+                    items: [
+                      const DropdownMenuItem<int?>(value: null, child: Text('Semua User')),
+                      ...users.map((u) => DropdownMenuItem<int?>(
+                            value: u.id,
+                            child: Text('${u.name} (${u.roleDisplay})', overflow: TextOverflow.ellipsis),
+                          )),
+                    ],
+                    onChanged: (v) {
+                      setState(() => _selectedUserId = v);
+                      _loadLogs(reset: true);
+                    },
+                  ),
+                  second: DropdownButtonFormField<String>(
+                    initialValue: _selectedAction,
+                    isExpanded: true,
+                    isDense: false,
+                    itemHeight: null,
+                    decoration: const InputDecoration(
+                      labelText: 'Aktivitas',
+                      contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                     ),
-                  ],
+                    selectedItemBuilder: (_) => _actionOptions
+                        .map(
+                          (opt) => Align(
+                            alignment: AlignmentDirectional.centerStart,
+                            child: Text(opt['label']!, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                          ),
+                        )
+                        .toList(),
+                    items: _actionOptions
+                        .map((opt) => DropdownMenuItem(
+                              value: opt['value'],
+                              child: Text(opt['label']!, overflow: TextOverflow.ellipsis),
+                            ))
+                        .toList(),
+                    onChanged: (v) {
+                      setState(() => _selectedAction = v ?? 'semua');
+                      _loadLogs(reset: true);
+                    },
+                  ),
                 ),
                 const SizedBox(height: 8),
                 TextField(

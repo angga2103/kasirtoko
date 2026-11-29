@@ -8,6 +8,19 @@ import '../models/user.dart';
 import '../utils/currency_format.dart';
 
 class SettingsProvider extends ChangeNotifier {
+  bool _disposed = false;
+
+  @override
+  void notifyListeners() {
+    if (!_disposed) super.notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
+
   String _storeName = 'TOKO BERKAH JAYA';
   String _storeAddress = 'Jl. Ahmad Yani No. 88, Kota';
   String _storePhone = '081234567890';

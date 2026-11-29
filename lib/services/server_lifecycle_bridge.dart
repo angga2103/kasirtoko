@@ -1,6 +1,34 @@
 import 'dart:io';
 import 'package:flutter/services.dart';
 
+class NetworkProfileProbe {
+  final String routerIp;
+  final String routerSsid;
+  final String hotspotIp;
+  final bool hotspotActive;
+  final List<String> ips;
+
+  const NetworkProfileProbe({
+    this.routerIp = '',
+    this.routerSsid = '',
+    this.hotspotIp = '',
+    this.hotspotActive = false,
+    this.ips = const [],
+  });
+
+  factory NetworkProfileProbe.fromMap(Map<dynamic, dynamic>? map) {
+    if (map == null) return const NetworkProfileProbe();
+    final rawIps = (map['ips'] as List?) ?? const [];
+    return NetworkProfileProbe(
+      routerIp: (map['routerIp'] ?? '').toString(),
+      routerSsid: (map['routerSsid'] ?? '').toString(),
+      hotspotIp: (map['hotspotIp'] ?? '').toString(),
+      hotspotActive: map['hotspotActive'] == true,
+      ips: rawIps.map((e) => e.toString()).where((e) => e.isNotEmpty).toList(),
+    );
+  }
+}
+
 class ServerLifecycleStatus {
   final bool shouldRun;
   final bool isRunning;
@@ -124,6 +152,18 @@ class ServerLifecycleBridge {
       return await _channel.invokeMethod<String>('getActiveLocalIps') ?? '';
     } on MissingPluginException {
       return '';
+    }
+  }
+
+  static Future<NetworkProfileProbe> detectNetworkProfiles() async {
+    if (!Platform.isAndroid) return const NetworkProfileProbe();
+    try {
+      final res = await _channel.invokeMethod<Map<dynamic, dynamic>>('detectNetworkProfiles');
+      return NetworkProfileProbe.fromMap(res);
+    } on MissingPluginException {
+      return const NetworkProfileProbe();
+    } on PlatformException {
+      return const NetworkProfileProbe();
     }
   }
 }

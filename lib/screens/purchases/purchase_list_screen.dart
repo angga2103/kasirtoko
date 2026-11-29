@@ -216,9 +216,22 @@ class _PurchaseListScreenState extends State<PurchaseListScreen>
                   ),
                   const SizedBox(height: 12),
                   DropdownButtonFormField<String>(
-                    value: source,
+                    initialValue: source,
                     isExpanded: true,
-                    decoration: const InputDecoration(labelText: 'Sumber Dana Pembayaran'),
+                    isDense: false,
+                    itemHeight: null,
+                    decoration: const InputDecoration(
+                      labelText: 'Sumber Dana Pembayaran',
+                      contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    ),
+                    selectedItemBuilder: (_) => const ['Kas Laci Kasir (Tunai)', 'Transfer Bank / Rekening']
+                        .map(
+                          (l) => Align(
+                            alignment: AlignmentDirectional.centerStart,
+                            child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                          ),
+                        )
+                        .toList(),
                     items: const [
                       DropdownMenuItem(value: 'kas_laci', child: Text('Kas Laci Kasir (Tunai)', maxLines: 1, overflow: TextOverflow.ellipsis)),
                       DropdownMenuItem(value: 'transfer', child: Text('Transfer Bank / Rekening', maxLines: 1, overflow: TextOverflow.ellipsis)),
@@ -341,11 +354,13 @@ class _PurchaseListScreenState extends State<PurchaseListScreen>
           ],
         ),
       ),
-    ).then((_) {
-      amountCtrl.dispose();
-      accountCtrl.dispose();
-      refCtrl.dispose();
-      noteCtrl.dispose();
+    ).whenComplete(() {
+      Future.delayed(const Duration(milliseconds: 350), () {
+        amountCtrl.dispose();
+        accountCtrl.dispose();
+        refCtrl.dispose();
+        noteCtrl.dispose();
+      });
     });
   }
 
@@ -889,9 +904,27 @@ class _PurchaseFormScreenState extends State<PurchaseFormScreen> {
                 ),
                 const SizedBox(height: 10),
                 DropdownButtonFormField<String>(
-                  value: _paymentMethod,
+                  initialValue: _paymentMethod,
                   isExpanded: true,
-                  decoration: const InputDecoration(labelText: 'Sumber Dana / Metode Pembayaran'),
+                  isDense: false,
+                  itemHeight: null,
+                  decoration: const InputDecoration(
+                    labelText: 'Sumber Dana / Metode Pembayaran',
+                    contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  ),
+                  selectedItemBuilder: (_) => const [
+                    'Kas Laci Kasir (Tunai)',
+                    'Transfer Bank / E-Wallet',
+                    'Hutang / Tempo Supplier',
+                    'Campuran (Tunai + Transfer + Tempo)',
+                  ]
+                      .map(
+                        (l) => Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                        ),
+                      )
+                      .toList(),
                   items: const [
                     DropdownMenuItem(value: 'kas_laci', child: Text('Kas Laci Kasir (Tunai)', maxLines: 1, overflow: TextOverflow.ellipsis)),
                     DropdownMenuItem(value: 'transfer', child: Text('Transfer Bank / E-Wallet', maxLines: 1, overflow: TextOverflow.ellipsis)),
@@ -1104,7 +1137,9 @@ class _PurchaseFormScreenState extends State<PurchaseFormScreen> {
                                           ),
                                         ],
                                       ),
-                                    ).then((_) => costCtrl.dispose());
+                                    ).whenComplete(() {
+                                      Future.delayed(const Duration(milliseconds: 350), costCtrl.dispose);
+                                    });
                                   },
                                   child: Text(
                                     CurrencyHelper.format(item.subtotal),

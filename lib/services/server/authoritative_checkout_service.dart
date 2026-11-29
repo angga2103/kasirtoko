@@ -14,6 +14,7 @@ import '../../models/receipt_config.dart';
 import '../../models/transaction.dart';
 import '../../models/transaction_item.dart';
 import '../../models/user.dart';
+import '../promo_engine.dart';
 
 class CheckoutDomainException implements Exception {
   final int httpStatus;
@@ -186,6 +187,8 @@ class AuthoritativeCheckoutService {
     final db = await _dbHelper.database;
     final resolvedItems = <TransactionItemModel>[];
     final requestedQtyPerProduct = <int, double>{};
+    final categoryByProductId = <int, String>{};
+    final availableStockByProductId = <int, double>{};
 
     for (final raw in rawItems) {
       if (raw is! Map) {
@@ -196,6 +199,10 @@ class AuthoritativeCheckoutService {
         );
       }
       final m = Map<String, dynamic>.from(raw);
+      if (m['is_promo_bonus'] == true) {
+        // Ignore any client-injected bonus item: Admin PromoEngine is sole authority
+        continue;
+      }
       final productId = (m['product_id'] as num?)?.toInt();
       final qty = (m['qty'] as num?)?.toDouble() ?? 0.0;
       final unitNameReq = (m['unit_name'] ?? '').toString().trim();
@@ -223,6 +230,10 @@ class AuthoritativeCheckoutService {
         );
       }
       final ProductModel product = await _dbHelper.hydrateProductTxn(db, pRows.first);
+      categoryByProductId[product.id!] = product.category;
+      if (product.managesStock) {
+        availableStockByProductId[product.id!] = product.stock;
+      }
 
       String finalUnitName = product.baseUnit;
       double conversion = 1.0;
@@ -296,29 +307,51 @@ class AuthoritativeCheckoutService {
       );
     }
 
+    if (resolvedItems.isEmpty) {
+      throw const CheckoutDomainException(
+        httpStatus: 400,
+        errorCode: 'VALIDATION_ERROR',
+        message: 'Minimal 1 item berbayar wajib ada dalam keranjang transaksi.',
+      );
+    }
+
     final subtotal = resolvedItems.fold<double>(0.0, (s, e) => s + e.subtotal);
 
-    // 5. Promo evaluation
-    PromoModel? promo;
+    // 5. Authoritative Promo Engine Evaluation (auto-apply + optional explicit selection + quota)
+    final allActivePromos = await _dbHelper.getActivePromos();
     final promoId = (payload['promo_id'] as num?)?.toInt();
-    double promoDiscount = 0.0;
-    if (promoId != null) {
-      final promos = await _dbHelper.getActivePromos();
-      for (final p in promos) {
+    final promoOptOut = payload['promo_opt_out'] == true;
+    PromoModel? manualPromo;
+    if (promoId != null && !promoOptOut) {
+      for (final p in allActivePromos) {
         if (p.id == promoId && p.isRunning) {
-          promo = p;
+          manualPromo = p;
           break;
         }
       }
-      if (promo == null) {
+      if (manualPromo == null) {
         throw const CheckoutDomainException(
           httpStatus: 409,
           errorCode: 'PRICE_OR_PROMO_CHANGED',
-          message: 'Promo yang dipilih sudah tidak aktif atau berakhir.',
+          message: 'Promo yang dipilih sudah tidak aktif, berakhir, atau kuota habis.',
         );
       }
-      promoDiscount = _computePromoDiscount(promo, subtotal, resolvedItems);
     }
+
+    final promoResult = PromoEngine.evaluate(
+      cartItems: resolvedItems,
+      availablePromos: allActivePromos,
+      categoryByProductId: categoryByProductId,
+      availableStockByProductId: availableStockByProductId,
+      manualPromo: manualPromo,
+      promoOptOut: promoOptOut,
+    );
+    final double promoDiscount = promoResult.totalCartDiscount;
+    final double promoFreeValue = promoResult.totalFreeGoodsValue;
+    final allFinalItems = <TransactionItemModel>[
+      ...resolvedItems,
+      ...promoResult.bonusItems,
+    ];
 
     final combinedDiscount = (manualDiscount + promoDiscount).clamp(0.0, subtotal);
     final discountedSubtotal = (subtotal - combinedDiscount).clamp(0.0, subtotal);
@@ -439,8 +472,10 @@ class AuthoritativeCheckoutService {
       customerPhone: customerPhone,
       subtotal: subtotal,
       discountTotal: combinedDiscount,
+      promoFreeValue: promoFreeValue,
       taxAmount: taxAmount,
-      promoName: promo?.name ?? '',
+      promoName: promoResult.primaryPromoLabel,
+      promoSnapshotJson: promoResult.snapshotJson,
       grandTotal: grandTotal,
       paymentMethod: effectiveMethod,
       creditUsed: creditUsed,
@@ -450,7 +485,7 @@ class AuthoritativeCheckoutService {
       qrCodePayload: 'TRX|$invoiceNumber|${grandTotal.toInt()}',
       note: (payload['note'] ?? '').toString(),
       printerSnapshotJson: jsonEncode(snapshot),
-      items: resolvedItems,
+      items: allFinalItems,
     );
 
     late final int insertedId;
@@ -527,39 +562,8 @@ class AuthoritativeCheckoutService {
     return rows.isNotEmpty ? PrintJobModel.fromMap(rows.first) : null;
   }
 
-  double _computePromoDiscount(
-    PromoModel promo,
-    double subtotal,
-    List<TransactionItemModel> items,
-  ) {
-    if (promo.promoType == 'diskon_persen') {
-      if (subtotal < promo.minPurchase) return 0.0;
-      return subtotal * (promo.discountValue.clamp(0.0, 100.0) / 100.0);
-    }
-    if (promo.promoType == 'potongan_nominal') {
-      if (subtotal < promo.minPurchase) return 0.0;
-      return promo.discountValue.clamp(0.0, subtotal);
-    }
-    if (promo.promoType == 'beli_x_gratis_y') {
-      final buyQty = promo.buyQty ?? 0;
-      final getQty = promo.getQty ?? 0;
-      if (buyQty <= 0 || getQty <= 0) return 0.0;
-      double freeDiscount = 0.0;
-      for (final item in items) {
-        if (promo.targetProductId != null && item.productId != promo.targetProductId) {
-          continue;
-        }
-        final groupSize = buyQty + getQty;
-        final eligibleGroups = item.qty ~/ groupSize;
-        if (eligibleGroups > 0) {
-          freeDiscount += eligibleGroups * getQty * item.unitPrice;
-        }
-      }
-      return freeDiscount;
-    }
-    return 0.0;
-  }
-
+  /// Menghasilkan nomor nota ringkas agar muat 1 baris pada kertas thermal 58 mm (`NO: INV-YYYYMMDD-XXXXXX`),
+  /// sambil menyisipkan tag 2 karakter dari kode terminal untuk mencegah bentrok antar kasir.
   String _generateServerInvoice({
     required String prefix,
     required String terminalCode,
@@ -569,8 +573,13 @@ class AuthoritativeCheckoutService {
     final dateStr =
         '${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}';
     final rand = (Random.secure().nextInt(9000) + 1000).toString();
-    final shortTerm = terminalCode.replaceAll(RegExp(r'[^A-Za-z0-9]'), '');
-    final tag = shortTerm.length > 6 ? shortTerm.substring(shortTerm.length - 6) : shortTerm;
-    return '$cleanPrefix-$tag-$dateStr-$rand';
+    final digitsOnly = terminalCode.replaceAll(RegExp(r'[^0-9]'), '');
+    final alphaNum = terminalCode.replaceAll(RegExp(r'[^A-Za-z0-9]'), '').toUpperCase();
+    final tag = digitsOnly.length >= 2
+        ? digitsOnly.substring(digitsOnly.length - 2)
+        : (alphaNum.length >= 2
+            ? alphaNum.substring(alphaNum.length - 2)
+            : alphaNum.padLeft(2, '0'));
+    return '$cleanPrefix-$dateStr-$tag$rand';
   }
 }

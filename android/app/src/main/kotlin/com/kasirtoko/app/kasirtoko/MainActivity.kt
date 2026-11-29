@@ -244,6 +244,10 @@ class MainActivity : FlutterActivity() {
                     result.success(PosServerForegroundService.collectLocalIpv4Summary(this))
                 }
 
+                "detectNetworkProfiles" -> {
+                    result.success(PosServerForegroundService.collectNetworkProfiles(this))
+                }
+
                 else -> result.notImplemented()
             }
         }

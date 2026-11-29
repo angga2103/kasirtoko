@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
@@ -19,6 +20,7 @@ import '../models/product.dart';
 import '../models/product_batch.dart';
 import '../models/product_unit.dart';
 import '../models/promo.dart';
+import '../models/promo_usage.dart';
 import '../models/purchase.dart';
 import '../models/return_exchange_item.dart';
 import '../models/return_item.dart';
@@ -83,7 +85,7 @@ class BarcodeConflictResult {
 }
 
 class DatabaseHelper {
-  static const int dbVersion = 7;
+  static const int dbVersion = 8;
   static final DatabaseHelper instance = DatabaseHelper._init();
   static Database? _database;
   static String? _testDbPath;
@@ -686,6 +688,10 @@ class DatabaseHelper {
     if (oldVersion < 7) {
       await _applyV7Upgrade(db);
     }
+
+    if (oldVersion < 8) {
+      await _applyV8Upgrade(db);
+    }
   }
 
   Future<void> _applyV6Upgrade(DatabaseExecutor db) async {
@@ -995,6 +1001,66 @@ class DatabaseHelper {
         conflictAlgorithm: ConflictAlgorithm.ignore,
       );
     }
+  }
+
+  /// Migrasi non-destruktif v7 -> v8:
+  /// - Memperluas aturan `promos` (kode promo, kategori target, jam berlaku, kuota, prioritas, auto/stackable).
+  /// - Menambahkan metadata item gratis (`is_promo_bonus`, `promo_id`, `promo_name`) pada `transaction_items`
+  ///   dan snapshot promo serta nilai barang gratis pada `transactions`.
+  /// - Membuat tabel `promo_usages` untuk pencatatan laporan pemakaian promo yang konsisten dan terisolasi.
+  Future<void> _applyV8Upgrade(DatabaseExecutor db) async {
+    if (await _tableExists(db, 'promos')) {
+      await _addColumnIfMissing(db, 'promos', 'promo_code', "TEXT NOT NULL DEFAULT ''");
+      await _addColumnIfMissing(db, 'promos', 'target_category', "TEXT NOT NULL DEFAULT ''");
+      await _addColumnIfMissing(db, 'promos', 'start_time', "TEXT NOT NULL DEFAULT ''");
+      await _addColumnIfMissing(db, 'promos', 'end_time', "TEXT NOT NULL DEFAULT ''");
+      await _addColumnIfMissing(db, 'promos', 'usage_quota', 'INTEGER');
+      await _addColumnIfMissing(db, 'promos', 'used_count', 'INTEGER NOT NULL DEFAULT 0');
+      await _addColumnIfMissing(db, 'promos', 'priority', 'INTEGER NOT NULL DEFAULT 10');
+      await _addColumnIfMissing(db, 'promos', 'is_auto_apply', 'INTEGER NOT NULL DEFAULT 1');
+      await _addColumnIfMissing(db, 'promos', 'is_stackable', 'INTEGER NOT NULL DEFAULT 0');
+    }
+
+    if (await _tableExists(db, 'transaction_items')) {
+      await _addColumnIfMissing(db, 'transaction_items', 'is_promo_bonus', 'INTEGER NOT NULL DEFAULT 0');
+      await _addColumnIfMissing(db, 'transaction_items', 'promo_id', 'INTEGER');
+      await _addColumnIfMissing(db, 'transaction_items', 'promo_name', "TEXT NOT NULL DEFAULT ''");
+    }
+
+    if (await _tableExists(db, 'transactions')) {
+      await _addColumnIfMissing(db, 'transactions', 'promo_snapshot_json', "TEXT NOT NULL DEFAULT ''");
+      await _addColumnIfMissing(db, 'transactions', 'promo_free_value', 'REAL NOT NULL DEFAULT 0.0');
+    }
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS promo_usages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        transaction_id INTEGER NOT NULL,
+        invoice_number TEXT NOT NULL,
+        promo_id INTEGER,
+        promo_code TEXT NOT NULL DEFAULT '',
+        promo_name TEXT NOT NULL,
+        promo_type TEXT NOT NULL,
+        promo_rule_snapshot_json TEXT NOT NULL DEFAULT '',
+        discount_amount REAL NOT NULL DEFAULT 0.0,
+        free_items_qty REAL NOT NULL DEFAULT 0.0,
+        free_items_value REAL NOT NULL DEFAULT 0.0,
+        branch_name TEXT NOT NULL DEFAULT '',
+        terminal_id TEXT NOT NULL DEFAULT 'ADMIN',
+        cashier_id INTEGER,
+        cashier_name TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'completed',
+        created_at TEXT NOT NULL
+      )
+    ''');
+    await db.execute('''
+      CREATE INDEX IF NOT EXISTS idx_promo_usages_trx
+      ON promo_usages (transaction_id)
+    ''');
+    await db.execute('''
+      CREATE INDEX IF NOT EXISTS idx_promo_usages_promo_date
+      ON promo_usages (promo_id, created_at)
+    ''');
   }
 
   /// Increments global monotonic `catalog_sync_version` inside the active transaction
@@ -1871,6 +1937,7 @@ class DatabaseHelper {
     await _ensureV5Indexes(db);
     await _applyV6Upgrade(db);
     await _applyV7Upgrade(db);
+    await _applyV8Upgrade(db);
     await _seedInitialData(db);
   }
 
@@ -3375,25 +3442,44 @@ class DatabaseHelper {
         }
       }
 
-      // 3. Validate stock inside transaction before inserting
+      // 3. Validate total aggregated stock (paid + promo bonus items) inside transaction
+      final totalDemandBaseByProduct = <int, double>{};
+      final productMetaById = <int, Map<String, dynamic>>{};
       for (final item in trx.items) {
         if (!item.isService) {
-          final prodRows = await txn.query('products', where: 'id = ?', whereArgs: [item.productId], limit: 1);
-          if (prodRows.isEmpty) {
+          final p = productMetaById[item.productId] ??
+              (await txn.query('products', where: 'id = ?', whereArgs: [item.productId], limit: 1))
+                  .firstOrNull;
+          if (p == null) {
             throw StateError('Produk "${item.productName}" tidak ditemukan di database.');
           }
-          final p = prodRows.first;
-          final tracksStock = (p['track_stock'] ?? 1) == 1;
-          if (tracksStock) {
-            final currentStock = (p['stock'] as num?)?.toDouble() ?? 0.0;
-            if (currentStock + 0.0001 < item.baseStockQty) {
-              throw StateError(
-                'Stok "${item.productName}" tidak mencukupi (tersedia ${currentStock.toStringAsFixed(1)}, diminta ${item.baseStockQty.toStringAsFixed(1)}).',
-              );
-            }
+          productMetaById[item.productId] = p;
+          totalDemandBaseByProduct[item.productId] =
+              (totalDemandBaseByProduct[item.productId] ?? 0.0) + item.baseStockQty;
+        }
+      }
+      for (final entry in totalDemandBaseByProduct.entries) {
+        final p = productMetaById[entry.key]!;
+        final tracksStock = (p['track_stock'] ?? 1) == 1;
+        if (tracksStock) {
+          final currentStock = (p['stock'] as num?)?.toDouble() ?? 0.0;
+          if (currentStock + 0.0001 < entry.value) {
+            throw StateError(
+              'Stok "${p['name']}" tidak mencukupi (tersedia ${currentStock.toStringAsFixed(1)}, diminta total ${entry.value.toStringAsFixed(1)}).',
+            );
           }
         }
       }
+
+      final branchRows = await txn.query(
+        'store_settings',
+        where: 'key = ?',
+        whereArgs: ['branch_name'],
+        limit: 1,
+      );
+      final branchName = branchRows.isNotEmpty
+          ? (branchRows.first['value'] ?? 'Cabang Utama').toString()
+          : 'Cabang Utama';
 
       final trxMap = trx.toMap();
       trxMap['shift_id'] = targetShiftId;
@@ -3420,13 +3506,17 @@ class DatabaseHelper {
           'subtotal': item.subtotal,
           'cost_price': item.costPrice,
           'is_service': item.isService ? 1 : 0,
+          'is_promo_bonus': item.isPromoBonus ? 1 : 0,
+          if (item.promoId != null) 'promo_id': item.promoId,
+          'promo_name': item.promoName,
         });
 
         if (!item.isService) {
+          final isBonus = item.isPromoBonus;
           await _recordStockMovement(
             txn,
             productId: item.productId,
-            movementType: MovementTypes.saleOut,
+            movementType: isBonus ? MovementTypes.promoOut : MovementTypes.saleOut,
             bucket: 'sellable',
             qtyDelta: -item.baseStockQty,
             referenceType: 'transaction',
@@ -3434,9 +3524,80 @@ class DatabaseHelper {
             referenceNumber: trx.invoiceNumber,
             userId: trx.cashierId,
             userName: trx.cashierName,
-            note: 'Penjualan Nota #${trx.invoiceNumber} (${item.qty} ${item.unitName})',
+            note: isBonus
+                ? 'Barang Promo Gratis (${item.promoName}) Nota #${trx.invoiceNumber} (${item.qty} ${item.unitName})'
+                : 'Penjualan Nota #${trx.invoiceNumber} (${item.qty} ${item.unitName})',
           );
         }
+      }
+
+      // 3b. Record immutable promo usages & atomically enforce usage_quota
+      final snapshots = trx.promoSnapshots;
+      if (snapshots.isNotEmpty) {
+        for (final snap in snapshots) {
+          final pId = (snap['promo_id'] as num?)?.toInt();
+          final pName = (snap['promo_name'] ?? trx.promoName).toString();
+          if (pId != null) {
+            final pRows = await txn.query('promos', where: 'id = ?', whereArgs: [pId], limit: 1);
+            if (pRows.isNotEmpty) {
+              final quota = (pRows.first['usage_quota'] as num?)?.toInt();
+              if (quota != null) {
+                final updated = await txn.rawUpdate(
+                  'UPDATE promos SET used_count = used_count + 1 WHERE id = ? AND used_count < ?',
+                  [pId, quota],
+                );
+                if (updated == 0) {
+                  throw StateError('Kuota pemakaian promo "$pName" sudah habis.');
+                }
+              } else {
+                await txn.rawUpdate(
+                  'UPDATE promos SET used_count = used_count + 1 WHERE id = ?',
+                  [pId],
+                );
+              }
+            }
+          }
+          await txn.insert(
+            'promo_usages',
+            PromoUsageModel(
+              transactionId: trxId,
+              invoiceNumber: trx.invoiceNumber,
+              promoId: pId,
+              promoCode: (snap['promo_code'] ?? '').toString(),
+              promoName: pName,
+              promoType: (snap['promo_type'] ?? 'diskon_persen').toString(),
+              promoRuleSnapshotJson: jsonEncode(snap),
+              discountAmount: (snap['discount_amount'] as num?)?.toDouble() ?? 0.0,
+              freeItemsQty: (snap['free_items_qty'] as num?)?.toDouble() ?? 0.0,
+              freeItemsValue: (snap['free_items_value'] as num?)?.toDouble() ?? 0.0,
+              branchName: branchName,
+              terminalId: effectiveTerminal,
+              cashierId: trx.cashierId,
+              cashierName: trx.cashierName,
+              status: 'completed',
+              createdAt: trx.date,
+            ).toMap(),
+          );
+        }
+      } else if (trx.promoName.trim().isNotEmpty &&
+          (trx.discountTotal > 0 || trx.promoFreeValue > 0)) {
+        await txn.insert(
+          'promo_usages',
+          PromoUsageModel(
+            transactionId: trxId,
+            invoiceNumber: trx.invoiceNumber,
+            promoName: trx.promoName.trim(),
+            promoType: trx.promoFreeValue > 0 ? 'beli_x_gratis_y' : 'diskon_persen',
+            discountAmount: trx.discountTotal,
+            freeItemsValue: trx.promoFreeValue,
+            branchName: branchName,
+            terminalId: effectiveTerminal,
+            cashierId: trx.cashierId,
+            cashierName: trx.cashierName,
+            status: 'completed',
+            createdAt: trx.date,
+          ).toMap(),
+        );
       }
 
       // 4. Deduct customer credit ledger if used
@@ -3678,12 +3839,15 @@ class DatabaseHelper {
       };
 
       final itemsRes = await txn.query('transaction_items', where: 'transaction_id = ?', whereArgs: [trxId]);
+      final remainingReturnedByKey = Map<String, double>.from(returnedMap);
       for (final m in itemsRes) {
         final item = TransactionItemModel.fromMap(m);
         if (!item.isService) {
           final key = '${item.productId}_${item.unitName}';
-          final retQty = returnedMap[key] ?? 0.0;
-          final unreturnedQty = (item.qty - retQty).clamp(0.0, item.qty);
+          final retRemaining = remainingReturnedByKey[key] ?? 0.0;
+          final alreadyReturnedForThisRow = retRemaining.clamp(0.0, item.qty);
+          remainingReturnedByKey[key] = (retRemaining - alreadyReturnedForThisRow).clamp(0.0, double.infinity);
+          final unreturnedQty = (item.qty - alreadyReturnedForThisRow).clamp(0.0, item.qty);
           final restoreBase = unreturnedQty * item.conversionFactor;
           if (restoreBase > 0) {
             await _recordStockMovement(
@@ -3699,10 +3863,36 @@ class DatabaseHelper {
               userName: (voidedByName != null && voidedByName.trim().isNotEmpty)
                   ? voidedByName.trim()
                   : trx.cashierName,
-              note: 'Pembalikan stok void nota #${trx.invoiceNumber} (sisa belum retur: $unreturnedQty ${item.unitName})',
+              note: item.isPromoBonus
+                  ? 'Pembalikan stok barang promo void nota #${trx.invoiceNumber} (sisa: $unreturnedQty ${item.unitName})'
+                  : 'Pembalikan stok void nota #${trx.invoiceNumber} (sisa belum retur: $unreturnedQty ${item.unitName})',
             );
           }
         }
+      }
+
+      // 1b. Mark promo usages voided and restore promo quota count
+      final activePromoUsages = await txn.query(
+        'promo_usages',
+        where: "transaction_id = ? AND status != 'voided'",
+        whereArgs: [trxId],
+      );
+      for (final pu in activePromoUsages) {
+        final pid = (pu['promo_id'] as num?)?.toInt();
+        if (pid != null) {
+          await txn.rawUpdate(
+            'UPDATE promos SET used_count = MAX(0, used_count - 1) WHERE id = ?',
+            [pid],
+          );
+        }
+      }
+      if (activePromoUsages.isNotEmpty) {
+        await txn.update(
+          'promo_usages',
+          {'status': 'voided'},
+          where: 'transaction_id = ?',
+          whereArgs: [trxId],
+        );
       }
 
       // 2. Restore customer credit if used
@@ -4033,7 +4223,7 @@ class DatabaseHelper {
   /// preserving item-level discounts, tiered prices, and proportional cart discounts/taxes
   /// instead of reading current catalog prices.
   static double effectiveUnitPriceForReturn(TransactionModel trx, TransactionItemModel item) {
-    if (item.qty <= 0) return item.unitPrice;
+    if (item.isPromoBonus || item.qty <= 0 || item.subtotal <= 0.0001) return 0.0;
     final perUnitItemNet = item.subtotal / item.qty;
     if (trx.subtotal > 0.01 && (trx.discountTotal.abs() > 0.01 || trx.taxAmount.abs() > 0.01)) {
       final headerRatio = trx.grandTotal / trx.subtotal;
@@ -4669,10 +4859,17 @@ class DatabaseHelper {
           break;
         }
       }
+      final newParentStatus = allReturned ? 'returned' : 'partial_return';
       await txn.update(
         'transactions',
-        {'status': allReturned ? 'returned' : 'partial_return'},
+        {'status': newParentStatus},
         where: 'id = ?',
+        whereArgs: [ret.transactionId],
+      );
+      await txn.update(
+        'promo_usages',
+        {'status': newParentStatus},
+        where: "transaction_id = ? AND status != 'voided'",
         whereArgs: [ret.transactionId],
       );
 
@@ -5107,6 +5304,12 @@ class DatabaseHelper {
         'transactions',
         {'status': nextTxStatus},
         where: 'id = ?',
+        whereArgs: [ro.transactionId],
+      );
+      await txn.update(
+        'promo_usages',
+        {'status': nextTxStatus},
+        where: "transaction_id = ? AND status != 'voided'",
         whereArgs: [ro.transactionId],
       );
 
@@ -6703,8 +6906,8 @@ class DatabaseHelper {
   Future<List<PromoModel>> getActivePromos({bool includeInactive = false}) async {
     final db = await database;
     final res = includeInactive
-        ? await db.query('promos', orderBy: 'id DESC')
-        : await db.query('promos', where: 'is_active = 1', orderBy: 'id DESC');
+        ? await db.query('promos', orderBy: 'priority ASC, id DESC')
+        : await db.query('promos', where: 'is_active = 1', orderBy: 'priority ASC, id DESC');
     return res.map((e) => PromoModel.fromMap(e)).toList();
   }
 
@@ -6717,6 +6920,17 @@ class DatabaseHelper {
     });
     onMultiDeviceEvent?.call('promo_changed', {'sync_version': nextVer, 'promo_id': id});
     return id;
+  }
+
+  Future<void> updatePromo(PromoModel promo) async {
+    if (promo.id == null) return;
+    final db = await database;
+    final map = promo.toMap()..remove('id')..remove('used_count');
+    final nextVer = await db.transaction((txn) async {
+      await txn.update('promos', map, where: 'id = ?', whereArgs: [promo.id]);
+      return bumpSyncVersionTxn(txn, promoId: promo.id);
+    });
+    onMultiDeviceEvent?.call('promo_changed', {'sync_version': nextVer, 'promo_id': promo.id});
   }
 
   Future<void> togglePromoActive(int id, bool isActive) async {
@@ -6735,6 +6949,181 @@ class DatabaseHelper {
       return bumpSyncVersionTxn(txn);
     });
     onMultiDeviceEvent?.call('promo_changed', {'sync_version': nextVer, 'promo_id': id, 'deleted': true});
+  }
+
+  /// Laporan penggunaan promo dalam rentang tanggal, mengecualikan transaksi berstatus `voided`.
+  Future<Map<String, dynamic>> getPromoUsageReport(DateTime start, DateTime end) async {
+    final db = await database;
+    final startIso = DateTime(start.year, start.month, start.day).toIso8601String();
+    final endIso = DateTime(end.year, end.month, end.day, 23, 59, 59, 999).toIso8601String();
+
+    final rows = await db.rawQuery('''
+      SELECT pu.*, t.status as tx_status, t.terminal_id as tx_terminal_id,
+             t.cashier_name as tx_cashier_name, p.start_date as p_start_date, p.end_date as p_end_date
+      FROM promo_usages pu
+      JOIN transactions t ON pu.transaction_id = t.id
+      LEFT JOIN promos p ON pu.promo_id = p.id
+      WHERE pu.status != 'voided'
+        AND t.status != 'voided'
+        AND pu.created_at >= ? AND pu.created_at <= ?
+      ORDER BY pu.created_at DESC, pu.id DESC
+    ''', [startIso, endIso]);
+
+    final byPromo = <String, Map<String, dynamic>>{};
+    final details = <Map<String, dynamic>>[];
+    double totalDiscount = 0.0;
+    double totalFreeValue = 0.0;
+    double totalFreeQty = 0.0;
+    final distinctTrxIds = <int>{};
+
+    for (final r in rows) {
+      final trxId = (r['transaction_id'] as num).toInt();
+      distinctTrxIds.add(trxId);
+      final promoId = (r['promo_id'] as num?)?.toInt();
+      final promoName = (r['promo_name'] ?? '').toString();
+      final promoCode = (r['promo_code'] ?? '').toString();
+      final promoType = (r['promo_type'] ?? '').toString();
+      final disc = (r['discount_amount'] as num?)?.toDouble() ?? 0.0;
+      final freeQty = (r['free_items_qty'] as num?)?.toDouble() ?? 0.0;
+      final freeVal = (r['free_items_value'] as num?)?.toDouble() ?? 0.0;
+      final branch = (r['branch_name'] ?? '').toString();
+      final terminalId = (r['terminal_id'] ?? r['tx_terminal_id'] ?? 'ADMIN').toString();
+      final cashierName = (r['cashier_name'] ?? r['tx_cashier_name'] ?? '').toString();
+
+      totalDiscount += disc;
+      totalFreeQty += freeQty;
+      totalFreeValue += freeVal;
+
+      String period = '';
+      if (r['p_start_date'] != null && r['p_end_date'] != null) {
+        final sDt = DateTime.tryParse(r['p_start_date'].toString());
+        final eDt = DateTime.tryParse(r['p_end_date'].toString());
+        if (sDt != null && eDt != null) {
+          period = '${sDt.day}/${sDt.month}/${sDt.year} - ${eDt.day}/${eDt.month}/${eDt.year}';
+        }
+      }
+
+      details.add({
+        'transactionId': trxId,
+        'invoiceNumber': (r['invoice_number'] ?? '').toString(),
+        'promoId': promoId,
+        'promoCode': promoCode.isNotEmpty ? promoCode : (promoId != null ? 'PRM-$promoId' : '-'),
+        'promoName': promoName,
+        'promoType': promoType,
+        'discountAmount': disc,
+        'freeItemsQty': freeQty,
+        'freeItemsValue': freeVal,
+        'branchName': branch.isNotEmpty ? branch : 'Cabang Utama',
+        'terminalId': terminalId,
+        'cashierName': cashierName,
+        'status': (r['tx_status'] ?? r['status'] ?? 'completed').toString(),
+        'createdAt': (r['created_at'] ?? '').toString(),
+      });
+
+      final grpKey = promoId != null ? 'ID:$promoId' : 'NAME:${promoName.toLowerCase()}';
+      final g = byPromo.putIfAbsent(grpKey, () => {
+            'promoId': promoId,
+            'promoCode': promoCode.isNotEmpty ? promoCode : (promoId != null ? 'PRM-$promoId' : '-'),
+            'promoName': promoName,
+            'promoType': promoType,
+            'txIds': <int>{},
+            'promoItemsQty': 0.0,
+            'totalDiscount': 0.0,
+            'totalFreeValue': 0.0,
+            'period': period,
+            'branchesTerminals': <String>{},
+            'cashiers': <String>{},
+          });
+      (g['txIds'] as Set<int>).add(trxId);
+      g['promoItemsQty'] = (g['promoItemsQty'] as double) + freeQty;
+      g['totalDiscount'] = (g['totalDiscount'] as double) + disc;
+      g['totalFreeValue'] = (g['totalFreeValue'] as double) + freeVal;
+      if (period.isNotEmpty) g['period'] = period;
+      (g['branchesTerminals'] as Set<String>).add(
+        branch.isNotEmpty ? '$branch ($terminalId)' : terminalId,
+      );
+      if (cashierName.isNotEmpty) {
+        (g['cashiers'] as Set<String>).add(cashierName);
+      }
+    }
+
+    final summaryList = byPromo.values.map((g) {
+      final txSet = g['txIds'] as Set<int>;
+      final termSet = g['branchesTerminals'] as Set<String>;
+      final cashierSet = g['cashiers'] as Set<String>;
+      return {
+        'promoId': g['promoId'],
+        'promoCode': g['promoCode'],
+        'promoName': g['promoName'],
+        'promoType': g['promoType'],
+        'txCount': txSet.length,
+        'promoItemsQty': g['promoItemsQty'],
+        'totalDiscount': g['totalDiscount'],
+        'totalFreeValue': g['totalFreeValue'],
+        'period': g['period'],
+        'branchesTerminals': termSet.join(', '),
+        'cashiers': cashierSet.join(', '),
+      };
+    }).toList()
+      ..sort((a, b) =>
+          ((b['totalDiscount'] as double) + (b['totalFreeValue'] as double))
+              .compareTo((a['totalDiscount'] as double) + (a['totalFreeValue'] as double)));
+
+    return {
+      'summary': summaryList,
+      'details': details,
+      'txCount': distinctTrxIds.length,
+      'totalDiscount': totalDiscount,
+      'totalFreeQty': totalFreeQty,
+      'totalFreeValue': totalFreeValue,
+    };
+  }
+
+  /// Laporan rincian pengeluaran stok (Terjual Normal vs Keluar Sebagai Barang Promo).
+  /// Mengambil langsung dari `inventory_movements` pada transaksi non-void agar konsisten dengan kartu stok.
+  Future<List<Map<String, dynamic>>> getPromoStockOutReport(DateTime start, DateTime end) async {
+    final db = await database;
+    final startIso = DateTime(start.year, start.month, start.day).toIso8601String();
+    final endIso = DateTime(end.year, end.month, end.day, 23, 59, 59, 999).toIso8601String();
+
+    final rows = await db.rawQuery('''
+      SELECT
+        im.product_id,
+        im.sku,
+        im.product_name,
+        p.base_unit,
+        SUM(CASE WHEN im.movement_type = ? THEN ABS(im.qty_delta) ELSE 0 END) as normal_sold_qty,
+        SUM(CASE WHEN im.movement_type = ? THEN ABS(im.qty_delta) ELSE 0 END) as promo_free_qty
+      FROM inventory_movements im
+      JOIN transactions t ON im.reference_type = 'transaction' AND im.reference_id = t.id
+      LEFT JOIN products p ON p.id = im.product_id
+      WHERE t.status != 'voided'
+        AND im.movement_type IN (?, ?)
+        AND im.created_at >= ? AND im.created_at <= ?
+      GROUP BY im.product_id, im.sku, im.product_name, p.base_unit
+      ORDER BY (normal_sold_qty + promo_free_qty) DESC
+    ''', [
+      MovementTypes.saleOut,
+      MovementTypes.promoOut,
+      MovementTypes.saleOut,
+      MovementTypes.promoOut,
+      startIso,
+      endIso,
+    ]);
+
+    return rows.map((r) {
+      final normalQty = (r['normal_sold_qty'] as num?)?.toDouble() ?? 0.0;
+      final promoQty = (r['promo_free_qty'] as num?)?.toDouble() ?? 0.0;
+      return {
+        'productId': (r['product_id'] as num).toInt(),
+        'sku': (r['sku'] ?? '').toString(),
+        'productName': (r['product_name'] ?? '').toString(),
+        'unit': (r['base_unit'] ?? 'Pcs').toString(),
+        'normalSoldQty': normalQty,
+        'promoFreeQty': promoQty,
+        'totalStockOut': normalQty + promoQty,
+      };
+    }).toList();
   }
 
   // ================= PRINTERS CRUD =================
@@ -7303,6 +7692,8 @@ class DatabaseHelper {
               'name': item.productName,
               'category': category,
               'qtySold': 0.0,
+              'qtySoldNormal': 0.0,
+              'qtyPromoFree': 0.0,
               'revenue': 0.0,
               'hpp': 0.0,
               'profit': 0.0,
@@ -7310,6 +7701,11 @@ class DatabaseHelper {
               'unit': pMeta?.baseUnit ?? item.unitName,
             });
         pEntry['qtySold'] = (pEntry['qtySold'] as double) + baseUnits;
+        if (item.isPromoBonus) {
+          pEntry['qtyPromoFree'] = (pEntry['qtyPromoFree'] as double) + baseUnits;
+        } else {
+          pEntry['qtySoldNormal'] = (pEntry['qtySoldNormal'] as double) + baseUnits;
+        }
         pEntry['revenue'] = (pEntry['revenue'] as double) + item.subtotal;
         pEntry['hpp'] = (pEntry['hpp'] as double) + itemHpp;
         pEntry['profit'] = (pEntry['profit'] as double) + itemProfit;
@@ -7569,6 +7965,8 @@ class DatabaseHelper {
         'debts': supDebts,
         'payments': supplierPayRows.map((e) => SupplierDebtPaymentModel.fromMap(e)).toList(),
       },
+      'promos': await getPromoUsageReport(start, end),
+      'promoStockOut': await getPromoStockOutReport(start, end),
       'transactions': validTx,
     };
   }

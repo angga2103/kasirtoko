@@ -73,12 +73,30 @@ class _MultiDeviceServerScreenState extends State<MultiDeviceServerScreen> {
                 ),
                 const SizedBox(height: 12),
                 DropdownButtonFormField<int?>(
-                  value: selectedRegisterId,
+                  initialValue: selectedRegisterId,
                   isExpanded: true,
+                  isDense: false,
+                  itemHeight: null,
                   decoration: const InputDecoration(
                     labelText: 'Laci Kas yang Ditugaskan',
                     border: OutlineInputBorder(),
+                    contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                   ),
+                  selectedItemBuilder: (_) {
+                    final activeRegs = setProv.cashRegisters.where((r) => r.isActive).toList();
+                    final labels = [
+                      'Otomatis / Default Toko',
+                      ...activeRegs.map((r) => '${r.registerCode} — ${r.name}'),
+                    ];
+                    return labels
+                        .map(
+                          (l) => Align(
+                            alignment: AlignmentDirectional.centerStart,
+                            child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                          ),
+                        )
+                        .toList();
+                  },
                   items: [
                     const DropdownMenuItem<int?>(
                       value: null,
@@ -453,79 +471,97 @@ class _MultiDeviceServerScreenState extends State<MultiDeviceServerScreen> {
     String profileType,
     ServerNetworkEndpointModel? current,
   ) async {
-    final isPrimary = profileType == 'primary_router';
-    final hostCtrl = TextEditingController(text: current?.host ?? '');
-    final portCtrl = TextEditingController(text: (current?.port ?? srvProv.port).toString());
-    final ssidCtrl = TextEditingController(text: current?.expectedSsid ?? '');
-
     final saved = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
-        title: Text(isPrimary ? 'Profil Jaringan Router Utama' : 'Profil Hotspot HP Admin Cadangan'),
-        content: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 440),
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextField(
-                  controller: hostCtrl,
-                  decoration: InputDecoration(
-                    labelText: isPrimary ? 'IP Lokal HP Admin di Router' : 'IP Hotspot HP Admin (cth. 192.168.43.1)',
-                    border: const OutlineInputBorder(),
-                    isDense: true,
-                  ),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: portCtrl,
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(
-                    labelText: 'Port HTTPS Server',
-                    border: OutlineInputBorder(),
-                    isDense: true,
-                  ),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: ssidCtrl,
-                  decoration: InputDecoration(
-                    labelText: isPrimary ? 'Nama Wi-Fi Router (SSID Opsional)' : 'Nama Hotspot HP Admin (Opsional)',
-                    border: const OutlineInputBorder(),
-                    isDense: true,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Batal')),
-          ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Simpan Profil')),
-        ],
+      barrierDismissible: false,
+      builder: (_) => _NetworkEndpointDialog(
+        srvProv: srvProv,
+        actorName: auth.currentUser?.name ?? 'Admin',
+        profileType: profileType,
+        current: current,
       ),
     );
+    if (saved == true && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Konfigurasi jaringan failover disimpan & disinkronkan ke terminal Staff.'),
+          backgroundColor: AppTheme.success,
+        ),
+      );
+    }
+  }
 
-    if (saved != true || !mounted) return;
+  Future<void> _quickAutoDetect(
+    PosServerProvider srvProv,
+    AuthProvider auth,
+    String profileType,
+  ) async {
+    final probe = await srvProv.detectNetworkProfiles();
+    if (!mounted) return;
+    final isPrimary = profileType == 'primary_router';
+    final detectedIp = isPrimary ? probe.routerIp : probe.hotspotIp;
+    if (detectedIp.isEmpty) {
+      final msg = isPrimary
+          ? 'IP Router belum terdeteksi. Pastikan HP Admin terhubung ke Wi-Fi Router toko, atau atur IP manual.'
+          : (probe.hotspotActive
+              ? 'Hotspot HP aktif, namun Android belum mengekspos IP antarmuka (umumnya 192.168.43.1). Gunakan form Atur/Simpan untuk mengisi IP Hotspot.'
+              : 'Hotspot HP belum aktif. Nyalakan Hotspot HP Admin terlebih dahulu atau buka Atur IP untuk memakai IP default 192.168.43.1.');
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(msg), backgroundColor: AppTheme.accentOrange),
+      );
+      return;
+    }
+
+    final current = isPrimary ? srvProv.primaryRouterEndpoint : srvProv.backupHotspotEndpoint;
     await srvProv.saveNetworkEndpoint(
       profileType: profileType,
       label: isPrimary ? 'Router Toko Utama' : 'Hotspot HP Admin (Cadangan)',
-      host: hostCtrl.text.trim(),
-      port: int.tryParse(portCtrl.text.trim()) ?? 8443,
-      expectedSsid: ssidCtrl.text.trim(),
+      host: detectedIp,
+      port: current?.port ?? srvProv.port,
+      expectedSsid: isPrimary
+          ? (probe.routerSsid.isNotEmpty ? probe.routerSsid : (current?.expectedSsid ?? ''))
+          : (current?.expectedSsid ?? ''),
       priority: isPrimary ? 1 : 2,
       actorName: auth.currentUser?.name ?? 'Admin',
     );
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Profil jaringan failover diperbarui.')),
+      SnackBar(
+        content: Text(
+          '${isPrimary ? "IP Router" : "IP Hotspot"} terdeteksi & disimpan: $detectedIp:${current?.port ?? srvProv.port}',
+        ),
+        backgroundColor: AppTheme.success,
+      ),
+    );
+  }
+
+  Future<void> _quickTestEndpoint(
+    PosServerProvider srvProv,
+    String label,
+    ServerNetworkEndpointModel? endpoint,
+  ) async {
+    final host = endpoint?.host.trim() ?? '';
+    final port = endpoint?.port ?? srvProv.port;
+    final res = await srvProv.testLocalEndpointConnection(host: host, port: port);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('$label: ${res.message}'),
+        backgroundColor: res.ok ? AppTheme.success : AppTheme.accentRed,
+      ),
     );
   }
 
   Widget _buildNetworkFailoverCard(PosServerProvider srvProv, AuthProvider auth) {
     final primary = srvProv.primaryRouterEndpoint;
     final backup = srvProv.backupHotspotEndpoint;
+    final netState = srvProv.networkState;
+    final primaryConfigured = primary != null && primary.effectiveUrl.isNotEmpty;
+    final backupConfigured = backup != null && backup.effectiveUrl.isNotEmpty;
+    final routerActive = netState == AdminNetworkState.routerOnline &&
+        (primary?.host.trim().isEmpty == true || srvProv.localIps.contains(primary?.host.trim()));
+    final hotspotActive = netState == AdminNetworkState.hotspotBackup;
+
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: AppTheme.cardDecoration(),
@@ -537,53 +573,118 @@ class _MultiDeviceServerScreenState extends State<MultiDeviceServerScreen> {
             runSpacing: 6,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              const Row(
-                children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: const [
                   Icon(Icons.router_rounded, color: AppTheme.primaryGreen, size: 20),
                   SizedBox(width: 8),
-                  Expanded(
+                  Flexible(
                     child: Text(
-                      'Failover Jaringan: Router Utama <-> Hotspot Cadangan',
-                      style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14.5),
+                      'Konfigurasi Jaringan Router & Hotspot',
+                      style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
                     ),
                   ),
                 ],
               ),
-              _networkStateChip(srvProv.networkState),
+              _networkStateChip(netState),
             ],
           ),
           const SizedBox(height: 8),
-          Container(
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-              color: Colors.amber.shade50,
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: Colors.amber.shade200),
-            ),
-            child: const Text(
-              'Keterbatasan Android: Sebagian perangkat Android tidak mengizinkan Wi-Fi Client dan Hotspot aktif bersamaan secara stabil. Gunakan Router Toko sebagai jaringan utama; jika Router mati, aktifkan Hotspot HP Admin cadangan dan pindahkan Wi-Fi HP Staff ke Hotspot tersebut. POS Staff mendeteksi IP baru otomatis via UDP & TLS pinning tanpa pairing ulang.',
-              style: TextStyle(fontSize: 11.5, color: Colors.black87),
-            ),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              _endpointStatusPill(
+                label: 'Router Utama',
+                status: routerActive ? 'Aktif' : (primaryConfigured ? 'Siaga' : 'Belum Diatur'),
+                color: routerActive ? AppTheme.success : (primaryConfigured ? AppTheme.accentBlue : AppTheme.textMuted),
+              ),
+              _endpointStatusPill(
+                label: 'Hotspot Cadangan',
+                status: hotspotActive ? 'Aktif' : (backupConfigured ? 'Siaga' : 'Belum Diatur'),
+                color: hotspotActive ? AppTheme.accentOrange : (backupConfigured ? AppTheme.primaryGreen : AppTheme.textMuted),
+              ),
+            ],
           ),
           const SizedBox(height: 10),
           _buildEndpointTile(
             title: '1. Router Utama (${primary?.expectedSsid.isNotEmpty == true ? primary!.expectedSsid : "Wi-Fi Toko"})',
-            subtitle: primary != null && primary.effectiveUrl.isNotEmpty
-                ? primary.effectiveUrl
-                : 'Belum diatur (gunakan IP Router statis / DHCP reservation)',
+            subtitle: primaryConfigured
+                ? '${primary.effectiveUrl}${routerActive ? " • Terhubung" : ""}'
+                : 'Belum diatur (tekan Deteksi IP Router atau Atur manual)',
             isPrimary: true,
+            detectLabel: 'Deteksi IP Router',
+            onDetect: () => _quickAutoDetect(srvProv, auth, 'primary_router'),
+            onTest: primaryConfigured
+                ? () => _quickTestEndpoint(srvProv, 'Router Utama', primary)
+                : null,
             onEdit: () => _showEditEndpointDialog(srvProv, auth, 'primary_router', primary),
           ),
           const SizedBox(height: 8),
           _buildEndpointTile(
             title: '2. Hotspot Cadangan (${backup?.expectedSsid.isNotEmpty == true ? backup!.expectedSsid : "Hotspot HP Admin"})',
-            subtitle: backup != null && backup.effectiveUrl.isNotEmpty
-                ? backup.effectiveUrl
+            subtitle: backupConfigured
+                ? '${backup.effectiveUrl}${hotspotActive ? " • Mode Hotspot Aktif" : ""}'
                 : 'Belum diatur (umumnya https://192.168.43.1:8443)',
             isPrimary: false,
+            detectLabel: 'Deteksi IP Hotspot',
+            onDetect: () => _quickAutoDetect(srvProv, auth, 'backup_hotspot'),
+            onTest: backupConfigured
+                ? () => _quickTestEndpoint(srvProv, 'Hotspot Cadangan', backup)
+                : null,
             onEdit: () => _showEditEndpointDialog(srvProv, auth, 'backup_hotspot', backup),
           ),
+          const SizedBox(height: 10),
+          Theme(
+            data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+            child: Material(
+              color: Colors.amber.shade50,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10),
+                side: BorderSide(color: Colors.amber.shade200),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: ExpansionTile(
+                tilePadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+                childrenPadding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                leading: Icon(Icons.help_outline_rounded, color: Colors.orange.shade800, size: 20),
+                title: const Text(
+                  'Panduan Pengaturan Hotspot Cadangan (Jika Router Mati)',
+                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold, color: Colors.black87),
+                ),
+                children: const [
+                  Text(
+                    '1. Pastikan profil Router Utama disimpan saat Wi-Fi toko terhubung (Deteksi IP Router).\n'
+                    '2. Untuk cadangan, nyalakan Hotspot Pribadi di HP Admin, lalu tekan "Deteksi IP Hotspot" & "Simpan Konfigurasi" (pada kebanyakan HP Android IP-nya 192.168.43.1 atau sesuai sub-jaringan hotspot perangkat).\n'
+                    '3. Saat router toko padam: nyalakan Hotspot HP Admin, pastikan Server POS berstatus AKTIF, lalu pindahkan Wi-Fi HP Staff ke Hotspot HP Admin.\n'
+                    '4. HP Staff otomatis menemukan & memverifikasi sertifikat Server Admin tanpa pairing ulang.\n'
+                    '5. Saat router menyala lagi: sambungkan kembali HP Admin & HP Staff ke Wi-Fi Router Utama; HP Staff akan otomatis failback ke Router Utama.',
+                    style: TextStyle(fontSize: 11.5, color: Colors.black87, height: 1.45),
+                  ),
+                ],
+              ),
+            ),
+          ),
         ],
+      ),
+    );
+  }
+
+  Widget _endpointStatusPill({
+    required String label,
+    required String status,
+    required Color color,
+  }) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.1),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: color.withValues(alpha: 0.35)),
+      ),
+      child: Text(
+        '$label: $status',
+        style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: color),
       ),
     );
   }
@@ -592,36 +693,75 @@ class _MultiDeviceServerScreenState extends State<MultiDeviceServerScreen> {
     required String title,
     required String subtitle,
     required bool isPrimary,
+    required String detectLabel,
+    required VoidCallback onDetect,
+    VoidCallback? onTest,
     required VoidCallback onEdit,
   }) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
         color: Colors.grey.shade50,
         borderRadius: BorderRadius.circular(10),
         border: Border.all(color: Colors.grey.shade200),
       ),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(
-            isPrimary ? Icons.wifi_rounded : Icons.wifi_tethering_rounded,
-            size: 18,
-            color: isPrimary ? AppTheme.primaryGreen : Colors.orange.shade700,
+          Row(
+            children: [
+              Icon(
+                isPrimary ? Icons.wifi_rounded : Icons.wifi_tethering_rounded,
+                size: 18,
+                color: isPrimary ? AppTheme.primaryGreen : Colors.orange.shade700,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(title, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 12.5)),
+                    const SizedBox(height: 2),
+                    Text(subtitle, style: const TextStyle(fontSize: 11.5, color: AppTheme.textMuted)),
+                  ],
+                ),
+              ),
+            ],
           ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(title, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 12.5)),
-                const SizedBox(height: 2),
-                Text(subtitle, style: const TextStyle(fontSize: 11.5, color: AppTheme.textMuted)),
-              ],
-            ),
-          ),
-          TextButton(
-            onPressed: onEdit,
-            child: const Text('Atur IP'),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              OutlinedButton.icon(
+                onPressed: onDetect,
+                icon: const Icon(Icons.radar_rounded, size: 15),
+                label: Text(detectLabel, style: const TextStyle(fontSize: 11.5)),
+                style: OutlinedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  minimumSize: const Size(0, 32),
+                ),
+              ),
+              if (onTest != null)
+                OutlinedButton.icon(
+                  onPressed: onTest,
+                  icon: const Icon(Icons.network_check_rounded, size: 15),
+                  label: const Text('Tes Koneksi', style: TextStyle(fontSize: 11.5)),
+                  style: OutlinedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    minimumSize: const Size(0, 32),
+                  ),
+                ),
+              TextButton.icon(
+                onPressed: onEdit,
+                icon: const Icon(Icons.edit_outlined, size: 15),
+                label: const Text('Atur Manual', style: TextStyle(fontSize: 11.5)),
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  minimumSize: const Size(0, 32),
+                ),
+              ),
+            ],
           ),
         ],
       ),
@@ -912,15 +1052,32 @@ class _MultiDeviceServerScreenState extends State<MultiDeviceServerScreen> {
               minPairWidth: 420,
               spacing: 8,
               first: DropdownButtonFormField<int?>(
-                value: setProv.cashRegisters.any((r) => r.id == t.assignedRegisterId)
+                initialValue: setProv.cashRegisters.any((r) => r.id == t.assignedRegisterId)
                     ? t.assignedRegisterId
                     : null,
                 isExpanded: true,
-                isDense: true,
+                isDense: false,
+                itemHeight: null,
                 decoration: const InputDecoration(
                   labelText: 'Laci Kasir',
                   border: OutlineInputBorder(),
+                  contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                 ),
+                selectedItemBuilder: (_) {
+                  final activeRegs = setProv.cashRegisters.where((r) => r.isActive).toList();
+                  final labels = [
+                    'Default / Ikut Kasir',
+                    ...activeRegs.map((r) => '${r.registerCode} — ${r.name}'),
+                  ];
+                  return labels
+                      .map(
+                        (l) => Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                        ),
+                      )
+                      .toList();
+                },
                 items: [
                   const DropdownMenuItem<int?>(
                     value: null,
@@ -949,15 +1106,31 @@ class _MultiDeviceServerScreenState extends State<MultiDeviceServerScreen> {
                 ),
               ),
               second: DropdownButtonFormField<int?>(
-                value: prnProv.printers.any((p) => p.id == t.defaultPrinterId)
+                initialValue: prnProv.printers.any((p) => p.id == t.defaultPrinterId)
                     ? t.defaultPrinterId
                     : null,
                 isExpanded: true,
-                isDense: true,
+                isDense: false,
+                itemHeight: null,
                 decoration: const InputDecoration(
                   labelText: 'Printer Default',
                   border: OutlineInputBorder(),
+                  contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                 ),
+                selectedItemBuilder: (_) {
+                  final labels = [
+                    'Ikut Default Admin',
+                    ...prnProv.printers.map((p) => p.name),
+                  ];
+                  return labels
+                      .map(
+                        (l) => Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                        ),
+                      )
+                      .toList();
+                },
                 items: [
                   const DropdownMenuItem<int?>(
                     value: null,
@@ -1074,6 +1247,217 @@ class _MultiDeviceServerScreenState extends State<MultiDeviceServerScreen> {
             }),
         ],
       ),
+    );
+  }
+}
+
+class _NetworkEndpointDialog extends StatefulWidget {
+  final PosServerProvider srvProv;
+  final String actorName;
+  final String profileType;
+  final ServerNetworkEndpointModel? current;
+
+  const _NetworkEndpointDialog({
+    required this.srvProv,
+    required this.actorName,
+    required this.profileType,
+    required this.current,
+  });
+
+  @override
+  State<_NetworkEndpointDialog> createState() => _NetworkEndpointDialogState();
+}
+
+class _NetworkEndpointDialogState extends State<_NetworkEndpointDialog> {
+  late final TextEditingController _hostCtrl;
+  late final TextEditingController _portCtrl;
+  late final TextEditingController _ssidCtrl;
+  bool _isBusy = false;
+  bool? _probeOk;
+  String? _statusMessage;
+
+  bool get _isPrimary => widget.profileType == 'primary_router';
+
+  @override
+  void initState() {
+    super.initState();
+    _hostCtrl = TextEditingController(text: widget.current?.host ?? '');
+    _portCtrl = TextEditingController(
+      text: (widget.current?.port ?? widget.srvProv.port).toString(),
+    );
+    _ssidCtrl = TextEditingController(text: widget.current?.expectedSsid ?? '');
+  }
+
+  @override
+  void dispose() {
+    _hostCtrl.dispose();
+    _portCtrl.dispose();
+    _ssidCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _detect() async {
+    if (_isBusy) return;
+    setState(() {
+      _isBusy = true;
+      _statusMessage = null;
+    });
+    final probe = await widget.srvProv.detectNetworkProfiles();
+    if (!mounted) return;
+    final detectedIp = _isPrimary ? probe.routerIp : probe.hotspotIp;
+    if (detectedIp.isNotEmpty) {
+      _hostCtrl.text = detectedIp;
+      if (_isPrimary && probe.routerSsid.isNotEmpty) {
+        _ssidCtrl.text = probe.routerSsid;
+      }
+      setState(() {
+        _isBusy = false;
+        _probeOk = true;
+        _statusMessage = _isPrimary
+            ? 'IP Router terdeteksi: $detectedIp${probe.routerSsid.isNotEmpty ? " (${probe.routerSsid})" : ""}'
+            : 'IP Hotspot HP terdeteksi: $detectedIp';
+      });
+    } else {
+      if (!_isPrimary && _hostCtrl.text.trim().isEmpty) {
+        _hostCtrl.text = '192.168.43.1';
+      }
+      setState(() {
+        _isBusy = false;
+        _probeOk = false;
+        _statusMessage = _isPrimary
+            ? 'IP Router belum ditemukan. Sambungkan HP Admin ke Wi-Fi Router toko atau isi IP manual.'
+            : (probe.hotspotActive
+                ? 'Hotspot HP aktif. Diisi IP default Android (192.168.43.1); silakan verifikasi dengan Tes Koneksi setelah Staff tersambung.'
+                : 'Hotspot HP belum aktif. Diisi contoh IP 192.168.43.1 — aktifkan Hotspot lalu tekan Tes Koneksi.');
+      });
+    }
+  }
+
+  Future<void> _testConnection() async {
+    if (_isBusy) return;
+    setState(() {
+      _isBusy = true;
+      _statusMessage = null;
+    });
+    final port = int.tryParse(_portCtrl.text.trim()) ?? widget.srvProv.port;
+    final res = await widget.srvProv.testLocalEndpointConnection(
+      host: _hostCtrl.text.trim(),
+      port: port,
+    );
+    if (!mounted) return;
+    setState(() {
+      _isBusy = false;
+      _probeOk = res.ok;
+      _statusMessage = res.message;
+    });
+  }
+
+  Future<void> _save() async {
+    if (_isBusy) return;
+    setState(() => _isBusy = true);
+    final port = int.tryParse(_portCtrl.text.trim()) ?? 8443;
+    await widget.srvProv.saveNetworkEndpoint(
+      profileType: widget.profileType,
+      label: _isPrimary ? 'Router Toko Utama' : 'Hotspot HP Admin (Cadangan)',
+      host: _hostCtrl.text.trim(),
+      port: port > 0 ? port : 8443,
+      expectedSsid: _ssidCtrl.text.trim(),
+      priority: _isPrimary ? 1 : 2,
+      actorName: widget.actorName,
+    );
+    if (!mounted) return;
+    Navigator.of(context).pop(true);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
+      title: Text(
+        _isPrimary ? 'Profil Jaringan Router Utama' : 'Profil Hotspot HP Admin Cadangan',
+      ),
+      content: AppBreakpoints.scrollableDialogContent(
+        context,
+        maxWidth: 460,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: _isBusy ? null : _detect,
+                  icon: const Icon(Icons.radar_rounded, size: 16),
+                  label: Text(_isPrimary ? 'Deteksi IP Router' : 'Deteksi IP Hotspot'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: _isBusy ? null : _testConnection,
+                  icon: const Icon(Icons.network_check_rounded, size: 16),
+                  label: const Text('Tes Koneksi'),
+                ),
+              ],
+            ),
+            if (_statusMessage != null) ...[
+              const SizedBox(height: 10),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: _probeOk == true ? AppTheme.primaryGreenSoft : Colors.orange.shade50,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(
+                    color: _probeOk == true ? AppTheme.primaryGreen : Colors.orange.shade300,
+                  ),
+                ),
+                child: Text(
+                  _statusMessage!,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: _probeOk == true ? AppTheme.primaryGreen : Colors.black87,
+                  ),
+                ),
+              ),
+            ],
+            const SizedBox(height: 12),
+            TextField(
+              controller: _hostCtrl,
+              decoration: InputDecoration(
+                labelText: _isPrimary ? 'IP Lokal HP Admin di Router' : 'IP Hotspot HP Admin (cth. 192.168.43.1)',
+                border: const OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _portCtrl,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(
+                labelText: 'Port HTTPS Server',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _ssidCtrl,
+              decoration: InputDecoration(
+                labelText: _isPrimary ? 'Nama Wi-Fi Router (SSID Opsional)' : 'Nama Hotspot HP Admin (Opsional)',
+                border: const OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _isBusy ? null : () => Navigator.of(context).pop(false),
+          child: const Text('Batal'),
+        ),
+        ElevatedButton.icon(
+          onPressed: _isBusy ? null : _save,
+          icon: const Icon(Icons.save_rounded, size: 17),
+          label: const Text('Simpan Konfigurasi'),
+        ),
+      ],
     );
   }
 }

@@ -167,9 +167,27 @@ class _BarcodeGeneratorScreenState extends State<BarcodeGeneratorScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 DropdownButtonFormField<ProductModel>(
-                  value: prodProv.allProducts.contains(_selectedProduct) ? _selectedProduct : null,
+                  initialValue: prodProv.allProducts.contains(_selectedProduct) ? _selectedProduct : null,
                   isExpanded: true,
-                  decoration: const InputDecoration(labelText: 'Pilih dari Produk Toko'),
+                  isDense: false,
+                  itemHeight: null,
+                  decoration: const InputDecoration(
+                    labelText: 'Pilih dari Produk Toko',
+                    contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  ),
+                  selectedItemBuilder: (_) => prodProv.allProducts
+                      .map(
+                        (p) => Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: Text(
+                            '${p.name} (${p.code})',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            softWrap: false,
+                          ),
+                        ),
+                      )
+                      .toList(),
                   items: prodProv.allProducts
                       .map((p) => DropdownMenuItem(
                             value: p,
@@ -241,9 +259,27 @@ class _BarcodeGeneratorScreenState extends State<BarcodeGeneratorScreen> {
                 const SizedBox(height: 10),
 
                 DropdownButtonFormField<String>(
-                  value: _labelPreset,
+                  initialValue: _labelPreset,
                   isExpanded: true,
-                  decoration: const InputDecoration(labelText: 'Ukuran Kertas & Mode Layout'),
+                  isDense: false,
+                  itemHeight: null,
+                  decoration: const InputDecoration(
+                    labelText: 'Ukuran Kertas & Mode Layout',
+                    contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  ),
+                  selectedItemBuilder: (_) => const [
+                    '40 × 30 mm (Stiker Thermal)',
+                    '50 × 30 mm (Stiker Thermal Lebar)',
+                    '58 × 35 mm (Roll Thermal 58mm)',
+                    'Kertas Stiker A4 Grid 3×7 (Laser / Inkjet PDF)',
+                  ]
+                      .map(
+                        (l) => Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                        ),
+                      )
+                      .toList(),
                   items: const [
                     DropdownMenuItem(value: '40x30', child: Text('40 × 30 mm (Stiker Thermal)', maxLines: 1, overflow: TextOverflow.ellipsis)),
                     DropdownMenuItem(value: '50x30', child: Text('50 × 30 mm (Stiker Thermal Lebar)', maxLines: 1, overflow: TextOverflow.ellipsis)),
@@ -255,9 +291,25 @@ class _BarcodeGeneratorScreenState extends State<BarcodeGeneratorScreen> {
                 if (_labelPreset != 'a4_grid') ...[
                   const SizedBox(height: 10),
                   DropdownButtonFormField<int?>(
-                    value: printerProv.printers.any((p) => p.id == _selectedPrinterId) ? _selectedPrinterId : null,
+                    initialValue: printerProv.printers.any((p) => p.id == _selectedPrinterId) ? _selectedPrinterId : null,
                     isExpanded: true,
-                    decoration: const InputDecoration(labelText: 'Printer Tujuan Cetak Label'),
+                    isDense: false,
+                    itemHeight: null,
+                    decoration: const InputDecoration(
+                      labelText: 'Printer Tujuan Cetak Label',
+                      contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    ),
+                    selectedItemBuilder: (_) => [
+                      'Android Print Service / PDF Roll',
+                      ...printerProv.printers.map((p) => '${p.name} (${p.connectionType.toUpperCase()} • ${p.paperSize})'),
+                    ]
+                        .map(
+                          (l) => Align(
+                            alignment: AlignmentDirectional.centerStart,
+                            child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                          ),
+                        )
+                        .toList(),
                     items: [
                       const DropdownMenuItem<int?>(
                         value: null,

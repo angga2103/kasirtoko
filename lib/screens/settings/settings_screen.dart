@@ -219,7 +219,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     DropdownButtonFormField<int>(
                       initialValue: selectedRegId,
                       isExpanded: true,
-                      decoration: const InputDecoration(labelText: 'Pilih Laci Kas'),
+                      isDense: false,
+                      itemHeight: null,
+                      decoration: const InputDecoration(
+                        labelText: 'Pilih Laci Kas',
+                        contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                      ),
+                      selectedItemBuilder: (_) => regs
+                          .map(
+                            (r) => Align(
+                              alignment: AlignmentDirectional.centerStart,
+                              child: Text(
+                                '${r.registerCode} (${r.name})',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                softWrap: false,
+                              ),
+                            ),
+                          )
+                          .toList(),
                       items: regs
                           .map((r) => DropdownMenuItem(
                                 value: r.id,
@@ -239,7 +257,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       second: DropdownButtonFormField<int?>(
                         initialValue: selectedCashierId,
                         isExpanded: true,
-                        decoration: const InputDecoration(labelText: 'Kasir (opsional)'),
+                        isDense: false,
+                        itemHeight: null,
+                        decoration: const InputDecoration(
+                          labelText: 'Kasir (opsional)',
+                          contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                        ),
+                        selectedItemBuilder: (_) => [
+                          'Semua Kasir (*)',
+                          ...users.map((u) => u.name),
+                        ]
+                            .map(
+                              (l) => Align(
+                                alignment: AlignmentDirectional.centerStart,
+                                child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                              ),
+                            )
+                            .toList(),
                         items: [
                           const DropdownMenuItem<int?>(
                             value: null,
@@ -456,12 +490,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       ),
                       const SizedBox(height: 16),
                       DropdownButtonFormField<BusinessType>(
-                        value: _businessType,
+                        initialValue: _businessType,
                         isExpanded: true,
+                        isDense: false,
+                        itemHeight: null,
                         decoration: const InputDecoration(
                           labelText: 'Konfigurasi Jenis Usaha (Universal POS)',
                           helperText: 'Mengubah jenis usaha menyesuaikan tampilan modul tanpa menghapus data lama.',
+                          contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                         ),
+                        selectedItemBuilder: (_) => BusinessType.values
+                            .map(
+                              (bt) => Align(
+                                alignment: AlignmentDirectional.centerStart,
+                                child: Text(bt.label, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                              ),
+                            )
+                            .toList(),
                         items: BusinessType.values
                             .map((bt) => DropdownMenuItem(
                                   value: bt,
@@ -718,10 +763,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         DropdownButtonFormField<String>(
                           initialValue: sProv.drawerMode,
                           isExpanded: true,
+                          isDense: false,
+                          itemHeight: null,
                           decoration: const InputDecoration(
                             labelText: 'Mode Operasional Laci Kas',
                             prefixIcon: Icon(Icons.point_of_sale_rounded),
+                            contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                           ),
+                          selectedItemBuilder: (_) => DrawerMode.all
+                              .map(
+                                (m) => Align(
+                                  alignment: AlignmentDirectional.centerStart,
+                                  child: Text(
+                                    DrawerMode.label(m),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    softWrap: false,
+                                  ),
+                                ),
+                              )
+                              .toList(),
                           items: DrawerMode.all
                               .map((m) => DropdownMenuItem(
                                     value: m,

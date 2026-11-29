@@ -244,85 +244,25 @@ class _CustomerListScreenState extends State<CustomerListScreen> {
     );
   }
 
-  void _openCustomerDialog({CustomerModel? customer}) {
-    final nameCtrl = TextEditingController(text: customer?.name ?? '');
-    final phoneCtrl = TextEditingController(text: customer?.phone ?? '');
-    final addressCtrl = TextEditingController(text: customer?.address ?? '');
-    final emailCtrl = TextEditingController(text: customer?.email ?? '');
-    final notesCtrl = TextEditingController(text: customer?.notes ?? '');
-
-    showDialog(
+  Future<void> _openCustomerDialog({CustomerModel? customer}) async {
+    final saved = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
-        title: Text(customer == null ? 'Tambah Pelanggan Baru' : 'Edit Pelanggan'),
-        content: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 420),
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextField(
-                  controller: nameCtrl,
-                  decoration: const InputDecoration(labelText: 'Nama Pelanggan *'),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: phoneCtrl,
-                  keyboardType: TextInputType.phone,
-                  decoration: const InputDecoration(labelText: 'No. HP / WhatsApp'),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: addressCtrl,
-                  maxLines: 2,
-                  decoration: const InputDecoration(labelText: 'Alamat'),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: emailCtrl,
-                  keyboardType: TextInputType.emailAddress,
-                  decoration: const InputDecoration(labelText: 'Email (Opsional)'),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: notesCtrl,
-                  decoration: const InputDecoration(labelText: 'Catatan'),
-                ),
-              ],
-            ),
-          ),
+      barrierDismissible: false,
+      builder: (_) => _CustomerFormDialog(customer: customer),
+    );
+    if (!mounted || saved != true) return;
+    await _refreshCustomers(query: _searchCtrl.text);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          customer == null
+              ? 'Pelanggan baru berhasil ditambahkan.'
+              : 'Data pelanggan berhasil diperbarui.',
         ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Batal')),
-          ElevatedButton(
-            onPressed: () async {
-              if (nameCtrl.text.trim().isEmpty) return;
-              final model = CustomerModel(
-                id: customer?.id,
-                name: nameCtrl.text.trim(),
-                phone: phoneCtrl.text.trim(),
-                address: addressCtrl.text.trim(),
-                email: emailCtrl.text.trim(),
-                notes: notesCtrl.text.trim(),
-                points: customer?.points ?? 0,
-                createdAt: customer?.createdAt,
-              );
-              await Provider.of<CustomerProvider>(context, listen: false).saveCustomer(model);
-              await _refreshCustomers(query: _searchCtrl.text);
-              if (ctx.mounted) Navigator.pop(ctx);
-            },
-            child: const Text('Simpan'),
-          ),
-        ],
+        backgroundColor: AppTheme.success,
       ),
-    ).then((_) {
-      nameCtrl.dispose();
-      phoneCtrl.dispose();
-      addressCtrl.dispose();
-      emailCtrl.dispose();
-      notesCtrl.dispose();
-    });
+    );
   }
 
   @override
@@ -415,6 +355,181 @@ class _CustomerListScreenState extends State<CustomerListScreen> {
         onPressed: () => _openCustomerDialog(),
         icon: const Icon(Icons.person_add_rounded),
         label: const Text('Tambah Pelanggan'),
+      ),
+    );
+  }
+}
+
+/// Dialog tambah/edit pelanggan berbentuk StatefulWidget agar seluruh
+/// [TextEditingController] hanya di-dispose pada [State.dispose] setelah animasi
+/// penutupan route selesai sempurna (mencegah assertion `_dependents.isEmpty`),
+/// sekaligus menyediakan loading guard anti-dobel simpan dan error feedback.
+class _CustomerFormDialog extends StatefulWidget {
+  final CustomerModel? customer;
+
+  const _CustomerFormDialog({this.customer});
+
+  @override
+  State<_CustomerFormDialog> createState() => _CustomerFormDialogState();
+}
+
+class _CustomerFormDialogState extends State<_CustomerFormDialog> {
+  late final TextEditingController _nameCtrl;
+  late final TextEditingController _phoneCtrl;
+  late final TextEditingController _addressCtrl;
+  late final TextEditingController _emailCtrl;
+  late final TextEditingController _notesCtrl;
+
+  bool _isSaving = false;
+  String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    final c = widget.customer;
+    _nameCtrl = TextEditingController(text: c?.name ?? '');
+    _phoneCtrl = TextEditingController(text: c?.phone ?? '');
+    _addressCtrl = TextEditingController(text: c?.address ?? '');
+    _emailCtrl = TextEditingController(text: c?.email ?? '');
+    _notesCtrl = TextEditingController(text: c?.notes ?? '');
+  }
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    _phoneCtrl.dispose();
+    _addressCtrl.dispose();
+    _emailCtrl.dispose();
+    _notesCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_isSaving) return;
+    final cleanName = _nameCtrl.text.trim();
+    if (cleanName.isEmpty) {
+      setState(() => _errorText = 'Nama pelanggan wajib diisi.');
+      return;
+    }
+    if (cleanName.toLowerCase() == 'pelanggan umum') {
+      setState(() => _errorText = 'Gunakan nama pelanggan selain "Pelanggan Umum".');
+      return;
+    }
+
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _isSaving = true;
+      _errorText = null;
+    });
+
+    final model = CustomerModel(
+      id: widget.customer?.id,
+      name: cleanName,
+      phone: _phoneCtrl.text.trim(),
+      address: _addressCtrl.text.trim(),
+      email: _emailCtrl.text.trim(),
+      notes: _notesCtrl.text.trim(),
+      points: widget.customer?.points ?? 0,
+      createdAt: widget.customer?.createdAt,
+    );
+
+    try {
+      await Provider.of<CustomerProvider>(context, listen: false).saveCustomer(model);
+      if (!mounted) return;
+      Navigator.of(context).pop(true);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isSaving = false;
+        _errorText = 'Gagal menyimpan pelanggan: ${e.toString().replaceFirst('Bad state: ', '')}';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isEdit = widget.customer != null;
+    return PopScope(
+      canPop: !_isSaving,
+      child: AlertDialog(
+        insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
+        title: Text(isEdit ? 'Edit Pelanggan' : 'Tambah Pelanggan Baru'),
+        content: AppBreakpoints.scrollableDialogContent(
+          context,
+          maxWidth: 420,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: _nameCtrl,
+                enabled: !_isSaving,
+                textInputAction: TextInputAction.next,
+                decoration: const InputDecoration(labelText: 'Nama Pelanggan *'),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _phoneCtrl,
+                enabled: !_isSaving,
+                keyboardType: TextInputType.phone,
+                textInputAction: TextInputAction.next,
+                decoration: const InputDecoration(labelText: 'No. HP / WhatsApp'),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _addressCtrl,
+                enabled: !_isSaving,
+                maxLines: 2,
+                decoration: const InputDecoration(labelText: 'Alamat'),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _emailCtrl,
+                enabled: !_isSaving,
+                keyboardType: TextInputType.emailAddress,
+                textInputAction: TextInputAction.next,
+                decoration: const InputDecoration(labelText: 'Email (Opsional)'),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _notesCtrl,
+                enabled: !_isSaving,
+                decoration: const InputDecoration(labelText: 'Catatan'),
+              ),
+              if (_errorText != null) ...[
+                const SizedBox(height: 10),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color: AppTheme.accentRedSoft,
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    _errorText!,
+                    style: const TextStyle(color: AppTheme.accentRed, fontSize: 12),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: _isSaving ? null : () => Navigator.of(context).pop(false),
+            child: const Text('Batal'),
+          ),
+          ElevatedButton.icon(
+            onPressed: _isSaving ? null : _submit,
+            icon: _isSaving
+                ? const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                  )
+                : const Icon(Icons.save_rounded, size: 18),
+            label: Text(_isSaving ? 'Menyimpan...' : 'Simpan'),
+          ),
+        ],
       ),
     );
   }

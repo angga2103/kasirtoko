@@ -427,9 +427,25 @@ class _ServiceFormScreenState extends State<ServiceFormScreen> {
                         const Text('Teknisi & Biaya', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
                         const SizedBox(height: 10),
                         DropdownButtonFormField<int?>(
-                          value: techs.any((t) => t.id == _technicianId) ? _technicianId : null,
+                          initialValue: techs.any((t) => t.id == _technicianId) ? _technicianId : null,
                           isExpanded: true,
-                          decoration: const InputDecoration(labelText: 'Tugaskan Teknisi'),
+                          isDense: false,
+                          itemHeight: null,
+                          decoration: const InputDecoration(
+                            labelText: 'Tugaskan Teknisi',
+                            contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                          ),
+                          selectedItemBuilder: (_) => [
+                            'Belum Ditentukan',
+                            ...techs.map((UserModel t) => '${t.name} (${t.roleDisplay})'),
+                          ]
+                              .map(
+                                (l) => Align(
+                                  alignment: AlignmentDirectional.centerStart,
+                                  child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                                ),
+                              )
+                              .toList(),
                           items: [
                             const DropdownMenuItem<int?>(
                               value: null,

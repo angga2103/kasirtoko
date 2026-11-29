@@ -29,6 +29,8 @@ class EscPosGenerator {
   static final List<int> _cmdAlignCenter = [0x1B, 0x61, 0x01];
   static final List<int> _cmdBoldOn = [0x1B, 0x45, 0x01];
   static final List<int> _cmdBoldOff = [0x1B, 0x45, 0x00];
+  static final List<int> _cmdFontA = [0x1B, 0x4D, 0x00];
+  static final List<int> _cmdFontB = [0x1B, 0x4D, 0x01];
   static final List<int> _cmdCut = [0x1D, 0x56, 0x42, 0x03];
   static final List<int> cashDrawerPulse = [0x1B, 0x70, 0x00, 0x19, 0xFA];
 
@@ -37,8 +39,54 @@ class EscPosGenerator {
     return text.replaceAll(RegExp(r'[^\x20-\x7E\n]'), ' ');
   }
 
+  /// Format label nomor nota agar ringkas (`NO: INV-...`) dan tetap 1 baris di kertas 58/80 mm.
+  static String formatInvoiceLine(String invoiceNumber) =>
+      'NO: ${invoiceNumber.trim()}';
+
+  /// Membungkus teks per kata agar tidak memotong kata di tengah saat dicetak pada [width] kolom.
+  static List<String> wrapWords(String text, int width) {
+    final clean = _sanitizeAscii(text).trim();
+    if (clean.isEmpty || width <= 4) return const [];
+    final out = <String>[];
+    for (final rawPara in clean.split('\n')) {
+      final words = rawPara.trim().split(RegExp(r'\s+')).where((w) => w.isNotEmpty);
+      var current = StringBuffer();
+      for (final w in words) {
+        if (current.isEmpty) {
+          if (w.length <= width) {
+            current.write(w);
+          } else {
+            for (var i = 0; i < w.length; i += width) {
+              out.add(w.substring(i, (i + width).clamp(0, w.length)));
+            }
+          }
+        } else if (current.length + 1 + w.length <= width) {
+          current.write(' $w');
+        } else {
+          out.add(current.toString());
+          current = StringBuffer();
+          if (w.length <= width) {
+            current.write(w);
+          } else {
+            for (var i = 0; i < w.length; i += width) {
+              out.add(w.substring(i, (i + width).clamp(0, w.length)));
+            }
+          }
+        }
+      }
+      if (current.isNotEmpty) out.add(current.toString());
+    }
+    return out;
+  }
+
   static void _addLine(List<int> buffer, String line) {
     buffer.addAll(latin1.encode('${_sanitizeAscii(line)}\n'));
+  }
+
+  static void _addWrappedLines(List<int> buffer, String text, int width) {
+    for (final line in wrapWords(text, width)) {
+      _addLine(buffer, line);
+    }
   }
 
   static String _lr(String left, String right, int width) {
@@ -129,7 +177,15 @@ class EscPosGenerator {
 
     out.addAll(_cmdAlignLeft);
     _addLine(out, _divider(config, charWidth));
-    _addLine(out, 'Nota    : ${transaction.invoiceNumber}');
+    final invoiceLine = formatInvoiceLine(transaction.invoiceNumber);
+    if (_sanitizeAscii(invoiceLine).length > charWidth) {
+      // Condense to Font B so long legacy/custom invoices remain strictly single-line
+      out.addAll(_cmdFontB);
+      _addLine(out, invoiceLine);
+      out.addAll(_cmdFontA);
+    } else {
+      _addLine(out, invoiceLine);
+    }
     _addLine(out, 'Tanggal : ${DateHelper.formatReceipt(transaction.date)}');
     if (config.showCashier) {
       _addLine(out, 'Kasir   : ${transaction.cashierName}');
@@ -141,25 +197,39 @@ class EscPosGenerator {
 
     for (final item in transaction.items) {
       out.addAll(_cmdBoldOn);
-      _addLine(out, item.productName);
+      _addWrappedLines(
+        out,
+        item.isPromoBonus ? '${item.productName} [PROMO]' : item.productName,
+        charWidth,
+      );
       out.addAll(_cmdBoldOff);
       final qtyStr = item.qty.toStringAsFixed(item.qty.truncateToDouble() == item.qty ? 0 : 1);
-      final leftPart = config.showQty
-          ? (config.showUnitPrice
-              ? ' $qtyStr ${item.unitName} x ${CurrencyHelper.format(item.unitPrice)}'
-              : ' $qtyStr ${item.unitName}')
-          : '';
-      _addLine(out, _lr(leftPart, CurrencyHelper.format(item.subtotal), charWidth));
-      if (config.showDiscount && item.discount > 0) {
-        _addLine(out, '   Diskon: -${CurrencyHelper.format(item.discount)}');
+      if (item.isPromoBonus) {
+        _addLine(out, _lr(' $qtyStr ${item.unitName} GRATIS PROMO', 'Rp 0', charWidth));
+      } else {
+        final leftPart = config.showQty
+            ? (config.showUnitPrice
+                ? ' $qtyStr ${item.unitName} x ${CurrencyHelper.format(item.unitPrice)}'
+                : ' $qtyStr ${item.unitName}')
+            : '';
+        _addLine(out, _lr(leftPart, CurrencyHelper.format(item.subtotal), charWidth));
+        if (config.showDiscount && item.discount > 0) {
+          _addLine(out, '   Diskon: -${CurrencyHelper.format(item.discount)}');
+        }
       }
     }
 
     _addLine(out, _divider(config, charWidth));
     if (config.showTotal) {
       _addLine(out, _lr('Subtotal', CurrencyHelper.format(transaction.subtotal), charWidth));
+      if (transaction.promoName.isNotEmpty) {
+        _addWrappedLines(out, 'Promo: ${transaction.promoName}', charWidth);
+      }
       if (config.showDiscount && transaction.discountTotal > 0) {
-        _addLine(out, _lr('Diskon', '-${CurrencyHelper.format(transaction.discountTotal)}', charWidth));
+        _addLine(out, _lr('Potongan', '-${CurrencyHelper.format(transaction.discountTotal)}', charWidth));
+      }
+      if (transaction.promoFreeValue > 0) {
+        _addLine(out, _lr('Nilai Gratis', CurrencyHelper.format(transaction.promoFreeValue), charWidth));
       }
       if (transaction.taxAmount > 0) {
         _addLine(out, _lr('Pajak', CurrencyHelper.format(transaction.taxAmount), charWidth));
@@ -201,14 +271,17 @@ class EscPosGenerator {
 
     _addLine(out, _divider(config, charWidth));
     out.addAll(_cmdAlignCenter);
-    if (config.warrantyInfo.isNotEmpty) {
-      _addLine(out, config.warrantyInfo);
+    if (config.warrantyInfo.trim().isNotEmpty) {
+      _addWrappedLines(out, config.warrantyInfo, charWidth);
     }
-    if (config.returnPolicy.isNotEmpty) {
-      _addLine(out, config.returnPolicy);
+    final cleanReturnPolicy = config.returnPolicy.trim();
+    final cleanFooter = config.footerText.trim();
+    if (cleanReturnPolicy.isNotEmpty &&
+        !cleanFooter.toLowerCase().contains('ditukar maksimal')) {
+      _addWrappedLines(out, cleanReturnPolicy, charWidth);
     }
-    if (config.footerText.isNotEmpty) {
-      _addLine(out, config.footerText);
+    if (cleanFooter.isNotEmpty) {
+      _addWrappedLines(out, cleanFooter, charWidth);
     }
 
     out.addAll([0x0A, 0x0A, 0x0A]);

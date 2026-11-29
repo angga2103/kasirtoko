@@ -111,9 +111,27 @@ class _ReceiptSettingsScreenState extends State<ReceiptSettingsScreen> {
               const Text('Template & Format Kertas', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
               const SizedBox(height: 10),
               DropdownButtonFormField<String>(
-                value: _cfg.template,
+                initialValue: _cfg.template,
                 isExpanded: true,
-                decoration: const InputDecoration(labelText: 'Template Struk'),
+                isDense: false,
+                itemHeight: null,
+                decoration: const InputDecoration(
+                  labelText: 'Template Struk',
+                  contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                ),
+                selectedItemBuilder: (_) => ReceiptTemplateType.all
+                    .map(
+                      (t) => Align(
+                        alignment: AlignmentDirectional.centerStart,
+                        child: Text(
+                          ReceiptTemplateType.label(t),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          softWrap: false,
+                        ),
+                      ),
+                    )
+                    .toList(),
                 items: ReceiptTemplateType.all
                     .map((t) => DropdownMenuItem(
                           value: t,
@@ -139,9 +157,27 @@ class _ReceiptSettingsScreenState extends State<ReceiptSettingsScreen> {
                 minPairWidth: 360,
                 spacing: 8,
                 first: DropdownButtonFormField<String>(
-                  value: _cfg.paperSize,
+                  initialValue: _cfg.paperSize,
                   isExpanded: true,
-                  decoration: const InputDecoration(labelText: 'Format Kertas'),
+                  isDense: false,
+                  itemHeight: null,
+                  decoration: const InputDecoration(
+                    labelText: 'Format Kertas',
+                    contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  ),
+                  selectedItemBuilder: (_) => const [
+                    'Thermal 58 mm',
+                    'Thermal 80 mm',
+                    'Laser A4',
+                    'Continuous Form',
+                  ]
+                      .map(
+                        (l) => Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                        ),
+                      )
+                      .toList(),
                   items: const [
                     DropdownMenuItem(value: '58mm', child: Text('Thermal 58 mm', maxLines: 1, overflow: TextOverflow.ellipsis)),
                     DropdownMenuItem(value: '80mm', child: Text('Thermal 80 mm', maxLines: 1, overflow: TextOverflow.ellipsis)),
@@ -151,9 +187,22 @@ class _ReceiptSettingsScreenState extends State<ReceiptSettingsScreen> {
                   onChanged: (v) => setState(() => _cfg = _cfg.copyWith(paperSize: v ?? _cfg.paperSize)),
                 ),
                 second: DropdownButtonFormField<String>(
-                  value: _cfg.fontSize,
+                  initialValue: _cfg.fontSize,
                   isExpanded: true,
-                  decoration: const InputDecoration(labelText: 'Ukuran Font'),
+                  isDense: false,
+                  itemHeight: null,
+                  decoration: const InputDecoration(
+                    labelText: 'Ukuran Font',
+                    contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  ),
+                  selectedItemBuilder: (_) => const ['Kecil', 'Sedang', 'Besar']
+                      .map(
+                        (l) => Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                        ),
+                      )
+                      .toList(),
                   items: const [
                     DropdownMenuItem(value: 'small', child: Text('Kecil', maxLines: 1, overflow: TextOverflow.ellipsis)),
                     DropdownMenuItem(value: 'normal', child: Text('Sedang', maxLines: 1, overflow: TextOverflow.ellipsis)),
@@ -167,9 +216,22 @@ class _ReceiptSettingsScreenState extends State<ReceiptSettingsScreen> {
                 minPairWidth: 360,
                 spacing: 8,
                 first: DropdownButtonFormField<String>(
-                  value: _cfg.headerAlignment,
+                  initialValue: _cfg.headerAlignment,
                   isExpanded: true,
-                  decoration: const InputDecoration(labelText: 'Perataan Header'),
+                  isDense: false,
+                  itemHeight: null,
+                  decoration: const InputDecoration(
+                    labelText: 'Perataan Header',
+                    contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  ),
+                  selectedItemBuilder: (_) => const ['Tengah (Center)', 'Rata Kiri (Left)']
+                      .map(
+                        (l) => Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                        ),
+                      )
+                      .toList(),
                   items: const [
                     DropdownMenuItem(value: 'center', child: Text('Tengah (Center)', maxLines: 1, overflow: TextOverflow.ellipsis)),
                     DropdownMenuItem(value: 'left', child: Text('Rata Kiri (Left)', maxLines: 1, overflow: TextOverflow.ellipsis)),
@@ -177,9 +239,26 @@ class _ReceiptSettingsScreenState extends State<ReceiptSettingsScreen> {
                   onChanged: (v) => setState(() => _cfg = _cfg.copyWith(headerAlignment: v ?? _cfg.headerAlignment)),
                 ),
                 second: DropdownButtonFormField<String>(
-                  value: _cfg.dividerStyle,
+                  initialValue: _cfg.dividerStyle,
                   isExpanded: true,
-                  decoration: const InputDecoration(labelText: 'Garis Pemisah'),
+                  isDense: false,
+                  itemHeight: null,
+                  decoration: const InputDecoration(
+                    labelText: 'Garis Pemisah',
+                    contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  ),
+                  selectedItemBuilder: (_) => const [
+                    'Garis Putus (----)',
+                    'Garis Ganda (====)',
+                    'Bintang (****)',
+                  ]
+                      .map(
+                        (l) => Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                        ),
+                      )
+                      .toList(),
                   items: const [
                     DropdownMenuItem(value: '-', child: Text('Garis Putus (----)', maxLines: 1, overflow: TextOverflow.ellipsis)),
                     DropdownMenuItem(value: '=', child: Text('Garis Ganda (====)', maxLines: 1, overflow: TextOverflow.ellipsis)),
@@ -396,7 +475,10 @@ class _ReceiptSettingsScreenState extends State<ReceiptSettingsScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('No. Nota: ${_sampleTransaction.invoiceNumber}', style: TextStyle(fontSize: _cfg.basePdfFontSize + 1)),
+                Text('NO: ${_sampleTransaction.invoiceNumber}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: _cfg.basePdfFontSize + 1)),
                 Text('Tanggal : ${DateHelper.formatReceipt(_sampleTransaction.date)}', style: TextStyle(fontSize: _cfg.basePdfFontSize + 1)),
                 if (_cfg.showCashier)
                   Text('Kasir   : ${_sampleTransaction.cashierName}', style: TextStyle(fontSize: _cfg.basePdfFontSize + 1)),

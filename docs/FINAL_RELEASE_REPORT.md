@@ -52,3 +52,26 @@ Dokumen ini merupakan laporan rilis akhir untuk sistem POS Multi-Device **KasirT
 2. Merge branch `feat/phase2-multi-device-complete` -> `main` pada `kasirtoko`.
 3. Push tag rilis (`v2.3.0` di `kasirtoko`, `v1.0.1` di `stafkasirtoko`) agar GitHub Actions Ubuntu runner (dengan NDK asli untuk stripping penuh `libflutter.so` + build `.aab` & split APKs) menerbitkan halaman **GitHub Release** resmi beserta `.apk` (`arm64-v8a`, `armeabi-v7a`, `arm-universal`), `.aab`, dan `.sha256`.
 4. Eksekusi verifikasi perangkat keras fisik sesuai `FIELD_TEST_CHECKLIST.md`.
+
+
+---
+
+## 4. Rilis Terbaru: `KasirToko Admin v2.5.0+8` & `KasirToko Staff v1.2.0+6`
+
+### A. KasirToko Admin (`v2.5.0+8` — branch `feat/phase2-multi-device-complete`)
+- **Artefak Split APK Permanen (`C:\Users\Toshiba\KasirToko-Signing\release-builds\`):**
+  1. `KasirToko-Admin-v2.5.0-arm64-v8a-release.apk` — **`60,367,520` bytes** (`versionCode = 2008`, `versionName = 2.5.0`)
+     - File SHA-256: `7fa88c1b59a4ca99b08c98fecdf717f0444711a708ffb8c168f676b26e8b730b`
+     - Signer SHA-256 (`apksigner` v2): `a946a3d88a0dfbaee56cdd13d860fff765aeee540a6bf2a83d340df051934241`
+  2. `KasirToko-Admin-v2.5.0-armeabi-v7a-release.apk` — **`59,076,112` bytes** (`versionCode = 1008`, `versionName = 2.5.0`)
+     - File SHA-256: `4119fe6c581a52812bb21274cc58e24f96a3623aef813de64a7b835742b3efe6`
+     - Signer SHA-256 (`apksigner` v2): `a946a3d88a0dfbaee56cdd13d860fff765aeee540a6bf2a83d340df051934241`
+
+### B. KasirToko Staff (`v1.2.0+6` — branch `feat/pos-staff-app` & `main`)
+- **Artefak Split APK Permanen (`C:\Users\Toshiba\KasirToko-Signing\release-builds\`):**
+  1. `KasirToko-Staff-v1.2.0-arm64-v8a-release.apk` — **`49,966,433` bytes** (`versionCode = 2006`, `versionName = 1.2.0`)
+     - File SHA-256: `2849cdbd1446177cac976be53b2870978f341d42250cf9460b87ac51911cb873`
+     - Signer SHA-256 (`apksigner` v2): `e431477a7ae04cf086f099ba7da53dcf0bb65f987cbc76dac0a778c840606232`
+  2. `KasirToko-Staff-v1.2.0-armeabi-v7a-release.apk` — **`48,928,791` bytes** (`versionCode = 1006`, `versionName = 1.2.0`)
+     - File SHA-256: `13e15885d7b867393cf8b63915f08d4f6e49246fd3f956d2eb6f03552b75045f`
+     - Signer SHA-256 (`apksigner` v2): `e431477a7ae04cf086f099ba7da53dcf0bb65f987cbc76dac0a778c840606232`

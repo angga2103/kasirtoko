@@ -151,9 +151,11 @@ class _ShiftScreenState extends State<ShiftScreen> {
           ],
         ),
       ),
-    ).then((_) {
-      cashCtrl.dispose();
-      noteCtrl.dispose();
+    ).whenComplete(() {
+      Future.delayed(const Duration(milliseconds: 350), () {
+        cashCtrl.dispose();
+        noteCtrl.dispose();
+      });
     });
   }
 

@@ -1133,9 +1133,11 @@ class MultiDeviceDao {
 
   Future<List<Map<String, dynamic>>> getActivePromosPublic() async {
     final promos = await _dbHelper.getActivePromos();
+    final now = DateTime.now();
     return promos
         .map((p) => {
               'id': p.id,
+              'promo_code': p.effectiveCode,
               'name': p.name,
               'promo_type': p.promoType,
               'min_purchase': p.minPurchase,
@@ -1144,10 +1146,18 @@ class MultiDeviceDao {
               'get_qty': p.getQty,
               'target_product_id': p.targetProductId,
               'target_product_name': p.targetProductName,
+              'target_category': p.targetCategory,
               'start_date': p.startDate.toIso8601String(),
               'end_date': p.endDate.toIso8601String(),
+              'start_time': p.startTime,
+              'end_time': p.endTime,
+              'usage_quota': p.usageQuota,
+              'used_count': p.usedCount,
+              'priority': p.priority,
+              'is_auto_apply': p.isAutoApply,
+              'is_stackable': p.isStackable,
               'is_active': p.isActive,
-              'is_running': p.isRunning,
+              'is_running': p.isRunningAt(now),
             })
         .toList();
   }
@@ -1219,8 +1229,10 @@ class MultiDeviceDao {
       'customer_phone': trx.customerPhone,
       'subtotal': trx.subtotal,
       'discount_total': trx.discountTotal,
+      'promo_free_value': trx.promoFreeValue,
       'tax_amount': trx.taxAmount,
       'promo_name': trx.promoName,
+      'promo_snapshot': trx.promoSnapshots,
       'grand_total': trx.grandTotal,
       'payment_method': trx.paymentMethod,
       'credit_used': trx.creditUsed,
@@ -1244,6 +1256,9 @@ class MultiDeviceDao {
                 'discount': it.discount,
                 'subtotal': it.subtotal,
                 'is_service': it.isService,
+                'is_promo_bonus': it.isPromoBonus,
+                'promo_id': it.promoId,
+                'promo_name': it.promoName,
               })
           .toList(),
     };

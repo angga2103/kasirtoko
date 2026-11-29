@@ -13,6 +13,8 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.wifi.WifiInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -93,6 +95,126 @@ class PosServerForegroundService : Service() {
             } catch (_: Exception) {
                 "Tidak tersedia"
             }
+        }
+
+        fun collectNetworkProfiles(context: Context): Map<String, Any?> {
+            var routerIp = ""
+            var routerSsid = ""
+            var hotspotIp = ""
+            var hotspotActive = false
+            val allIps = mutableListOf<String>()
+            val details = mutableListOf<Map<String, String>>()
+
+            fun isLikelyHotspotIp(ip: String, intfName: String): Boolean {
+                val n = intfName.lowercase()
+                if (n.contains("ap") || n.contains("swlan") || n.contains("softap") || n.contains("rndis") || n == "wlan1" || n == "wlan2") {
+                    return true
+                }
+                return ip.startsWith("192.168.43.") ||
+                    ip.startsWith("192.168.49.") ||
+                    ip.startsWith("192.168.137.") ||
+                    ip.startsWith("172.20.10.")
+            }
+
+            try {
+                val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                if (wm != null) {
+                    try {
+                        val method = wm.javaClass.getDeclaredMethod("isWifiApEnabled")
+                        method.isAccessible = true
+                        hotspotActive = (method.invoke(wm) as? Boolean) == true
+                    } catch (_: Exception) {}
+                    try {
+                        @Suppress("DEPRECATION")
+                        val rawSsid = wm.connectionInfo?.ssid ?: ""
+                        if (rawSsid.isNotBlank() && rawSsid != "<unknown ssid>") {
+                            routerSsid = rawSsid.trim().removePrefix("\"").removeSuffix("\"")
+                        }
+                    } catch (_: Exception) {}
+                }
+
+                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                if (cm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    @Suppress("DEPRECATION")
+                    for (net in cm.allNetworks) {
+                        val caps = cm.getNetworkCapabilities(net)
+                        val isWifiOrEth = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ||
+                            caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && routerSsid.isEmpty()) {
+                            val tInfo = caps?.transportInfo as? WifiInfo
+                            val ssid = tInfo?.ssid ?: ""
+                            if (ssid.isNotBlank() && ssid != "<unknown ssid>") {
+                                routerSsid = ssid.trim().removePrefix("\"").removeSuffix("\"")
+                            }
+                        }
+                        val lp = cm.getLinkProperties(net)
+                        val ifaceName = lp?.interfaceName ?: ""
+                        lp?.linkAddresses?.forEach { la ->
+                            val addr = la.address
+                            if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                                val host = addr.hostAddress ?: ""
+                                if (host.isNotEmpty() && !allIps.contains(host)) {
+                                    allIps.add(host)
+                                    val role = when {
+                                        isLikelyHotspotIp(host, ifaceName) -> "hotspot"
+                                        isWifiOrEth || ifaceName.lowercase().startsWith("wlan") || ifaceName.lowercase().startsWith("eth") -> "router"
+                                        else -> "other"
+                                    }
+                                    details.add(mapOf("interface" to ifaceName, "ip" to host, "role" to role))
+                                    if (role == "hotspot" && hotspotIp.isEmpty()) {
+                                        hotspotIp = host
+                                        hotspotActive = true
+                                    } else if (role == "router" && routerIp.isEmpty()) {
+                                        routerIp = host
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                val en = java.net.NetworkInterface.getNetworkInterfaces()
+                while (en != null && en.hasMoreElements()) {
+                    val intf = en.nextElement()
+                    if (!intf.isUp || intf.isLoopback) continue
+                    val ifaceName = intf.name ?: ""
+                    val lower = ifaceName.lowercase()
+                    if (lower.startsWith("rmnet") || lower.startsWith("ccmni") || lower.startsWith("tun") || lower.startsWith("ppp")) {
+                        continue
+                    }
+                    val addrs = intf.inetAddresses
+                    while (addrs.hasMoreElements()) {
+                        val addr = addrs.nextElement()
+                        if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                            val host = addr.hostAddress ?: ""
+                            if (host.isNotEmpty() && !allIps.contains(host)) {
+                                allIps.add(host)
+                                val role = when {
+                                    isLikelyHotspotIp(host, ifaceName) -> "hotspot"
+                                    lower.startsWith("wlan") || lower.startsWith("eth") -> "router"
+                                    else -> "other"
+                                }
+                                details.add(mapOf("interface" to ifaceName, "ip" to host, "role" to role))
+                                if (role == "hotspot" && hotspotIp.isEmpty()) {
+                                    hotspotIp = host
+                                    hotspotActive = true
+                                } else if (role == "router" && routerIp.isEmpty()) {
+                                    routerIp = host
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+
+            return mapOf(
+                "routerIp" to routerIp,
+                "routerSsid" to routerSsid,
+                "hotspotIp" to hotspotIp,
+                "hotspotActive" to hotspotActive,
+                "ips" to allIps,
+                "interfaces" to details,
+            )
         }
     }
 

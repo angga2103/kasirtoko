@@ -65,9 +65,22 @@ class _DebtListScreenState extends State<DebtListScreen> with SingleTickerProvid
                   ),
                   const SizedBox(height: 12),
                   DropdownButtonFormField<String>(
-                    value: method,
+                    initialValue: method,
                     isExpanded: true,
-                    decoration: const InputDecoration(labelText: 'Metode Pembayaran'),
+                    isDense: false,
+                    itemHeight: null,
+                    decoration: const InputDecoration(
+                      labelText: 'Metode Pembayaran',
+                      contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    ),
+                    selectedItemBuilder: (_) => const ['Tunai (Masuk Kas Laci)', 'Transfer Bank', 'QRIS']
+                        .map(
+                          (l) => Align(
+                            alignment: AlignmentDirectional.centerStart,
+                            child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                          ),
+                        )
+                        .toList(),
                     items: const [
                       DropdownMenuItem(value: 'tunai', child: Text('Tunai (Masuk Kas Laci)', maxLines: 1, overflow: TextOverflow.ellipsis)),
                       DropdownMenuItem(value: 'transfer', child: Text('Transfer Bank', maxLines: 1, overflow: TextOverflow.ellipsis)),

@@ -401,7 +401,10 @@ void main() {
       expect(integrity.first.values.first.toString().toLowerCase(), 'ok');
 
       // Pre-existing backup created before migration
-      expect(File(p.join(tmpDir.path, 'legacy_v6_pre_v7_backup.db')).existsSync(), isTrue);
+      expect(
+        File(p.join(tmpDir.path, 'legacy_v6_pre_v${DatabaseHelper.dbVersion}_backup.db')).existsSync(),
+        isTrue,
+      );
 
       // Existing rows preserved 100%
       final storeName = await DatabaseHelper.instance.getSetting('store_name');

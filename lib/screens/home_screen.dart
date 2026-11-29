@@ -1168,11 +1168,13 @@ class _HomeScreenState extends State<HomeScreen> {
           ],
         ),
       ),
-    ).then((_) {
-      currCtrl.dispose();
-      passCtrl.dispose();
-      confirmPassCtrl.dispose();
-      pinCtrl.dispose();
+    ).whenComplete(() {
+      Future.delayed(const Duration(milliseconds: 350), () {
+        currCtrl.dispose();
+        passCtrl.dispose();
+        confirmPassCtrl.dispose();
+        pinCtrl.dispose();
+      });
     });
   }
 }

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 
 import '../database/db_helper.dart';
@@ -49,6 +50,12 @@ class PosServerProvider extends ChangeNotifier {
   ActivePairingBanner? _activePairing;
   String? _lastError;
   Timer? _refreshTimer;
+  bool _disposed = false;
+
+  @override
+  void notifyListeners() {
+    if (!_disposed) super.notifyListeners();
+  }
 
   PosServerProvider({
     DatabaseHelper? dbHelper,
@@ -337,6 +344,122 @@ class PosServerProvider extends ChangeNotifier {
     await refreshStatus();
   }
 
+  /// Mendeteksi IP Router Utama & IP Hotspot HP Admin secara otomatis dari
+  /// layer Android ConnectivityManager/WifiManager beserta fallback antarmuka OS.
+  Future<NetworkProfileProbe> detectNetworkProfiles() async {
+    final native = await ServerLifecycleBridge.detectNetworkProfiles();
+    final ips = <String>{...native.ips};
+    String routerIp = native.routerIp.trim();
+    String hotspotIp = native.hotspotIp.trim();
+
+    if (routerIp.isEmpty || hotspotIp.isEmpty || ips.isEmpty) {
+      try {
+        final interfaces = await NetworkInterface.list(
+          type: InternetAddressType.IPv4,
+          includeLinkLocal: false,
+          includeLoopback: false,
+        );
+        for (final intf in interfaces) {
+          final lower = intf.name.toLowerCase();
+          if (lower.startsWith('rmnet') ||
+              lower.startsWith('ccmni') ||
+              lower.startsWith('tun') ||
+              lower.startsWith('ppp')) {
+            continue;
+          }
+          for (final addr in intf.addresses) {
+            final ip = addr.address.trim();
+            if (ip.isEmpty || addr.isLoopback) continue;
+            ips.add(ip);
+            final looksHotspot = lower.contains('ap') ||
+                lower.contains('swlan') ||
+                lower.contains('softap') ||
+                lower.contains('rndis') ||
+                lower == 'wlan1' ||
+                lower == 'wlan2' ||
+                ip.startsWith('192.168.43.') ||
+                ip.startsWith('192.168.49.') ||
+                ip.startsWith('192.168.137.') ||
+                ip.startsWith('172.20.10.');
+            if (looksHotspot) {
+              if (hotspotIp.isEmpty) hotspotIp = ip;
+            } else if (routerIp.isEmpty) {
+              routerIp = ip;
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    return NetworkProfileProbe(
+      routerIp: routerIp,
+      routerSsid: native.routerSsid,
+      hotspotIp: hotspotIp,
+      hotspotActive: native.hotspotActive || hotspotIp.isNotEmpty,
+      ips: ips.toList(),
+    );
+  }
+
+  /// Menguji apakah endpoint HTTPS lokal `[host]:[port]` merespons `/api/v1/health`
+  /// dengan TLS fingerprint server Admin yang sesuai.
+  Future<({bool ok, String message})> testLocalEndpointConnection({
+    required String host,
+    required int port,
+  }) async {
+    final cleanHost = host.trim();
+    if (cleanHost.isEmpty) {
+      return (ok: false, message: 'Masukkan IP terlebih dahulu sebelum menguji koneksi.');
+    }
+    if (!isRunning) {
+      return (
+        ok: false,
+        message: 'Server POS LAN belum dijalankan. Tekan "Jalankan Server POS" terlebih dahulu.',
+      );
+    }
+
+    final expectedSha = _server.identity?.sha256Hex.toLowerCase() ?? '';
+    final effectivePort = port > 0 ? port : _port;
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 4)
+      ..badCertificateCallback = (cert, _, _) {
+        if (expectedSha.isEmpty) return true;
+        final actual = sha256.convert(cert.der).toString().toLowerCase();
+        return actual == expectedSha;
+      };
+
+    try {
+      final uri = Uri.https('$cleanHost:$effectivePort', '/api/v1/health');
+      final req = await client.getUrl(uri).timeout(const Duration(seconds: 4));
+      final res = await req.close().timeout(const Duration(seconds: 4));
+      final bodyText = await utf8.decodeStream(res).timeout(const Duration(seconds: 3));
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        final decoded = jsonDecode(bodyText);
+        if (decoded is Map && (decoded['server_id'] ?? '').toString() == serverId) {
+          return (
+            ok: true,
+            message: 'Koneksi HTTPS terverifikasi ke https://$cleanHost:$effectivePort',
+          );
+        }
+        return (
+          ok: true,
+          message: 'Server merespons pada https://$cleanHost:$effectivePort (HTTP ${res.statusCode}).',
+        );
+      }
+      return (
+        ok: false,
+        message: 'Endpoint merespons status HTTP ${res.statusCode}.',
+      );
+    } catch (e) {
+      return (
+        ok: false,
+        message:
+            'Tidak dapat menjangkau https://$cleanHost:$effectivePort ($e). Pastikan Wi-Fi/Hotspot aktif pada antarmuka IP tersebut.',
+      );
+    } finally {
+      client.close(force: true);
+    }
+  }
+
   Future<void> stageCertificateRotation() async {
     await _server.stageCertificateRotation(extraIpAddresses: _localIps);
     await refreshStatus();
@@ -398,6 +521,7 @@ class PosServerProvider extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     _refreshTimer?.cancel();
     _server.printWorker.dispose();
     super.dispose();

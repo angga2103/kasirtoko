@@ -275,11 +275,13 @@ class _ProductFormScreenState extends State<ProductFormScreen> {
           ],
         );
       },
-    ).then((_) {
-      unitCtrl.dispose();
-      factorCtrl.dispose();
-      priceCtrl.dispose();
-      unitBarcodeCtrl.dispose();
+    ).whenComplete(() {
+      Future.delayed(const Duration(milliseconds: 350), () {
+        unitCtrl.dispose();
+        factorCtrl.dispose();
+        priceCtrl.dispose();
+        unitBarcodeCtrl.dispose();
+      });
     });
   }
 
@@ -332,9 +334,11 @@ class _ProductFormScreenState extends State<ProductFormScreen> {
           ],
         );
       },
-    ).then((_) {
-      minQtyCtrl.dispose();
-      priceCtrl.dispose();
+    ).whenComplete(() {
+      Future.delayed(const Duration(milliseconds: 350), () {
+        minQtyCtrl.dispose();
+        priceCtrl.dispose();
+      });
     });
   }
 
@@ -412,9 +416,11 @@ class _ProductFormScreenState extends State<ProductFormScreen> {
           },
         );
       },
-    ).then((_) {
-      batchCtrl.dispose();
-      stockCtrl.dispose();
+    ).whenComplete(() {
+      Future.delayed(const Duration(milliseconds: 350), () {
+        batchCtrl.dispose();
+        stockCtrl.dispose();
+      });
     });
   }
 
@@ -814,9 +820,22 @@ class _ProductFormScreenState extends State<ProductFormScreen> {
                         minPairWidth: 360,
                         spacing: 8,
                         first: DropdownButtonFormField<String>(
-                          value: _conditionType,
+                          initialValue: _conditionType,
                           isExpanded: true,
-                          decoration: const InputDecoration(labelText: 'Kondisi Produk'),
+                          isDense: false,
+                          itemHeight: null,
+                          decoration: const InputDecoration(
+                            labelText: 'Kondisi Produk',
+                            contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                          ),
+                          selectedItemBuilder: (_) => const ['Baru (New / BNIB)', 'Bekas / Second']
+                              .map(
+                                (l) => Align(
+                                  alignment: AlignmentDirectional.centerStart,
+                                  child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                                ),
+                              )
+                              .toList(),
                           items: const [
                             DropdownMenuItem(value: 'baru', child: Text('Baru (New / BNIB)', maxLines: 1, overflow: TextOverflow.ellipsis)),
                             DropdownMenuItem(value: 'bekas', child: Text('Bekas / Second', maxLines: 1, overflow: TextOverflow.ellipsis)),

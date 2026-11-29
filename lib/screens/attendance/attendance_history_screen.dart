@@ -66,9 +66,22 @@ class _AttendanceHistoryScreenState extends State<AttendanceHistoryScreen>
                   ),
                   const SizedBox(height: 12),
                   DropdownButtonFormField<String>(
-                    value: status,
+                    initialValue: status,
                     isExpanded: true,
-                    decoration: const InputDecoration(labelText: 'Status Kedisiplinan Terkoreksi'),
+                    isDense: false,
+                    itemHeight: null,
+                    decoration: const InputDecoration(
+                      labelText: 'Status Kedisiplinan Terkoreksi',
+                      contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    ),
+                    selectedItemBuilder: (_) => const ['TEPAT WAKTU', 'TERLAMBAT']
+                        .map(
+                          (l) => Align(
+                            alignment: AlignmentDirectional.centerStart,
+                            child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                          ),
+                        )
+                        .toList(),
                     items: const [
                       DropdownMenuItem(value: 'tepat_waktu', child: Text('TEPAT WAKTU', maxLines: 1, overflow: TextOverflow.ellipsis)),
                       DropdownMenuItem(value: 'terlambat', child: Text('TERLAMBAT', maxLines: 1, overflow: TextOverflow.ellipsis)),
@@ -148,9 +161,11 @@ class _AttendanceHistoryScreenState extends State<AttendanceHistoryScreen>
           ],
         ),
       ),
-    ).then((_) {
-      lateCtrl.dispose();
-      noteCtrl.dispose();
+    ).whenComplete(() {
+      Future.delayed(const Duration(milliseconds: 350), () {
+        lateCtrl.dispose();
+        noteCtrl.dispose();
+      });
     });
   }
 

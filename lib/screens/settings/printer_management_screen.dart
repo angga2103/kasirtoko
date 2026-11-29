@@ -371,9 +371,26 @@ class _PrinterFormDialogState extends State<_PrinterFormDialog> {
               ),
               const SizedBox(height: 10),
               DropdownButtonFormField<String>(
-                value: _category,
+                initialValue: _category,
                 isExpanded: true,
-                decoration: const InputDecoration(labelText: 'Kategori Printer'),
+                isDense: false,
+                itemHeight: null,
+                decoration: const InputDecoration(
+                  labelText: 'Kategori Printer',
+                  contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                ),
+                selectedItemBuilder: (_) => const [
+                  'Thermal (Struk / Label)',
+                  'Laser / Inkjet (A4 PDF)',
+                  'Dot Matrix (Continuous ESC/P)',
+                ]
+                    .map(
+                      (l) => Align(
+                        alignment: AlignmentDirectional.centerStart,
+                        child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                      ),
+                    )
+                    .toList(),
                 items: const [
                   DropdownMenuItem(value: PrinterCategory.thermal, child: Text('Thermal (Struk / Label)', maxLines: 1, overflow: TextOverflow.ellipsis)),
                   DropdownMenuItem(value: PrinterCategory.laser, child: Text('Laser / Inkjet (A4 PDF)', maxLines: 1, overflow: TextOverflow.ellipsis)),
@@ -406,9 +423,22 @@ class _PrinterFormDialogState extends State<_PrinterFormDialog> {
                 minPairWidth: 360,
                 spacing: 8,
                 first: DropdownButtonFormField<String>(
-                  value: _connectionType,
+                  initialValue: _connectionType,
                   isExpanded: true,
-                  decoration: const InputDecoration(labelText: 'Koneksi'),
+                  isDense: false,
+                  itemHeight: null,
+                  decoration: const InputDecoration(
+                    labelText: 'Koneksi',
+                    contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  ),
+                  selectedItemBuilder: (_) => const ['Bluetooth', 'USB OTG', 'LAN / Wi-Fi', 'Android Print PDF']
+                      .map(
+                        (l) => Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                        ),
+                      )
+                      .toList(),
                   items: const [
                     DropdownMenuItem(value: PrinterConnectionType.bluetooth, child: Text('Bluetooth', maxLines: 1, overflow: TextOverflow.ellipsis)),
                     DropdownMenuItem(value: PrinterConnectionType.usb, child: Text('USB OTG', maxLines: 1, overflow: TextOverflow.ellipsis)),
@@ -418,9 +448,27 @@ class _PrinterFormDialogState extends State<_PrinterFormDialog> {
                   onChanged: (v) => setState(() => _connectionType = v ?? _connectionType),
                 ),
                 second: DropdownButtonFormField<String>(
-                  value: _paperSize,
+                  initialValue: _paperSize,
                   isExpanded: true,
-                  decoration: const InputDecoration(labelText: 'Ukuran Kertas'),
+                  isDense: false,
+                  itemHeight: null,
+                  decoration: const InputDecoration(
+                    labelText: 'Ukuran Kertas',
+                    contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  ),
+                  selectedItemBuilder: (_) => const [
+                    'Thermal 58 mm',
+                    'Thermal 80 mm',
+                    'A4',
+                    'Continuous 80-col',
+                  ]
+                      .map(
+                        (l) => Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                        ),
+                      )
+                      .toList(),
                   items: const [
                     DropdownMenuItem(value: '58mm', child: Text('Thermal 58 mm', maxLines: 1, overflow: TextOverflow.ellipsis)),
                     DropdownMenuItem(value: '80mm', child: Text('Thermal 80 mm', maxLines: 1, overflow: TextOverflow.ellipsis)),

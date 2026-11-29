@@ -480,9 +480,22 @@ class _WarehouseDocFormScreenState extends State<WarehouseDocFormScreen> {
                             const SizedBox(width: 10),
                             Expanded(
                               child: DropdownButtonFormField<String>(
-                                value: _status,
+                                initialValue: _status,
                                 isExpanded: true,
-                                decoration: const InputDecoration(labelText: 'Status'),
+                                isDense: false,
+                                itemHeight: null,
+                                decoration: const InputDecoration(
+                                  labelText: 'Status',
+                                  contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                                ),
+                                selectedItemBuilder: (_) => const ['Draft', 'Dikirim', 'Selesai']
+                                    .map(
+                                      (l) => Align(
+                                        alignment: AlignmentDirectional.centerStart,
+                                        child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                                      ),
+                                    )
+                                    .toList(),
                                 items: const [
                                   DropdownMenuItem(value: 'draft', child: Text('Draft', overflow: TextOverflow.ellipsis)),
                                   DropdownMenuItem(value: 'dikirim', child: Text('Dikirim', overflow: TextOverflow.ellipsis)),

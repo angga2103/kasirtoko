@@ -889,7 +889,10 @@ void main() {
       tester.view.devicePixelRatio = 1.0;
       tester.view.physicalSize = const Size(320, 640);
       addTearDown(tester.view.reset);
-      await tester.pump();
+      for (var i = 0; i < 30 && find.byType(CircularProgressIndicator).evaluate().isNotEmpty; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 80)));
+        await tester.pump();
+      }
       await tester.ensureVisible(find.text('Pilih Bulan'));
       await tester.pump();
       await tester.tap(find.text('Pilih Bulan'));

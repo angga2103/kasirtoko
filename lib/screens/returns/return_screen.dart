@@ -245,10 +245,13 @@ class _ReturnScreenState extends State<ReturnScreen> with SingleTickerProviderSt
           ? RefundMethods.saldoKredit
           : RefundMethods.tunai;
 
+      final remReturnedByKey = Map<String, double>.from(returnedMap);
       for (int i = 0; i < trx.items.length; i++) {
         final item = trx.items[i];
         final key = '${item.productId}_${item.unitName}';
-        final alreadyReturned = returnedMap[key] ?? 0.0;
+        final alreadyRemaining = remReturnedByKey[key] ?? 0.0;
+        final alreadyReturned = alreadyRemaining.clamp(0.0, item.qty);
+        remReturnedByKey[key] = (alreadyRemaining - alreadyReturned).clamp(0.0, double.infinity);
         final remainingQty = (item.qty - alreadyReturned).clamp(0.0, item.qty);
         final prodMatch = products.where((p) => p.id == item.productId).firstOrNull;
         final tracksStock = !item.isService && (prodMatch == null || prodMatch.managesStock);
@@ -263,6 +266,7 @@ class _ReturnScreenState extends State<ReturnScreen> with SingleTickerProviderSt
           'condition': ReturnConditions.baik,
           'stockTreatment': tracksStock ? StockTreatments.restockSellable : StockTreatments.noStockChange,
           'tracksStock': tracksStock,
+          'isPromoBonus': item.isPromoBonus,
         };
       }
     });
@@ -1184,13 +1188,26 @@ class _ReturnScreenState extends State<ReturnScreen> with SingleTickerProviderSt
                       if (_selectedTransaction!.customerId == null && registeredCustomers.isNotEmpty) ...[
                         const SizedBox(height: 8),
                         DropdownButtonFormField<int?>(
-                          value: _overrideCustomerId,
-                          isDense: true,
+                          initialValue: _overrideCustomerId,
+                          isDense: false,
+                          itemHeight: null,
                           isExpanded: true,
                           decoration: const InputDecoration(
                             labelText: 'Tautkan Pelanggan Terdaftar (Wajib jika Saldo Kredit)',
                             prefixIcon: Icon(Icons.person_search_rounded, size: 18),
+                            contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                           ),
+                          selectedItemBuilder: (_) => [
+                            'Pelanggan Umum (Anonim)',
+                            ...registeredCustomers.map((c) => '${c.name} (${c.phone})'),
+                          ]
+                              .map(
+                                (l) => Align(
+                                  alignment: AlignmentDirectional.centerStart,
+                                  child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                                ),
+                              )
+                              .toList(),
                           items: [
                             const DropdownMenuItem<int?>(value: null, child: Text('Pelanggan Umum (Anonim)')),
                             ...registeredCustomers.map((c) => DropdownMenuItem<int?>(
@@ -1282,18 +1299,41 @@ class _ReturnScreenState extends State<ReturnScreen> with SingleTickerProviderSt
                                   child: Column(
                                     crossAxisAlignment: CrossAxisAlignment.start,
                                     children: [
-                                      Text(
-                                        '${item.productName}${!tracksStock ? " (Jasa/Non-Stok)" : ""}',
-                                        style: TextStyle(
-                                          fontWeight: FontWeight.bold,
-                                          fontSize: 13,
-                                          color: canReturn ? AppTheme.textDark : AppTheme.textMuted,
-                                        ),
+                                      Wrap(
+                                        spacing: 6,
+                                        runSpacing: 4,
+                                        crossAxisAlignment: WrapCrossAlignment.center,
+                                        children: [
+                                          if (item.isPromoBonus)
+                                            Container(
+                                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                              decoration: BoxDecoration(
+                                                color: AppTheme.primaryGreen,
+                                                borderRadius: BorderRadius.circular(4),
+                                              ),
+                                              child: const Text(
+                                                'GRATIS PROMO',
+                                                style: TextStyle(color: Colors.white, fontSize: 9.5, fontWeight: FontWeight.bold),
+                                              ),
+                                            ),
+                                          Text(
+                                            '${item.productName}${!tracksStock ? " (Jasa/Non-Stok)" : ""}',
+                                            style: TextStyle(
+                                              fontWeight: FontWeight.bold,
+                                              fontSize: 13,
+                                              color: canReturn ? AppTheme.textDark : AppTheme.textMuted,
+                                            ),
+                                          ),
+                                        ],
                                       ),
                                       Text(
-                                        alreadyReturned > 0
-                                            ? 'Beli: ${item.qty} • Pernah retur: $alreadyReturned • Sisa maks: $maxQty ${item.unitName} @ ${CurrencyHelper.format(effPrice)}'
-                                            : 'Beli: ${item.qty} ${item.unitName} • Nilai efektif: ${CurrencyHelper.format(effPrice)} / ${item.unitName}',
+                                        item.isPromoBonus
+                                            ? (alreadyReturned > 0
+                                                ? 'Bonus Promo${item.promoName.isNotEmpty ? " (${item.promoName})" : ""} • Qty: ${item.qty} • Pernah retur: $alreadyReturned • Sisa: $maxQty ${item.unitName} (Refund Rp 0)'
+                                                : 'Bonus Promo${item.promoName.isNotEmpty ? " (${item.promoName})" : ""} • Qty: ${item.qty} ${item.unitName} • Nilai refund: Rp 0')
+                                            : (alreadyReturned > 0
+                                                ? 'Beli: ${item.qty} • Pernah retur: $alreadyReturned • Sisa maks: $maxQty ${item.unitName} @ ${CurrencyHelper.format(effPrice)}'
+                                                : 'Beli: ${item.qty} ${item.unitName} • Nilai efektif: ${CurrencyHelper.format(effPrice)} / ${item.unitName}'),
                                         style: TextStyle(
                                           fontSize: 11,
                                           color: canReturn ? AppTheme.textMuted : AppTheme.accentRed,
@@ -1335,10 +1375,28 @@ class _ReturnScreenState extends State<ReturnScreen> with SingleTickerProviderSt
                                   ConstrainedBox(
                                     constraints: const BoxConstraints(minWidth: 180, maxWidth: 250),
                                     child: DropdownButtonFormField<String>(
-                                      value: condition,
+                                      initialValue: condition,
                                       isExpanded: true,
-                                      isDense: true,
-                                      decoration: const InputDecoration(labelText: 'Kondisi Barang'),
+                                      isDense: false,
+                                      itemHeight: null,
+                                      decoration: const InputDecoration(
+                                        labelText: 'Kondisi Barang',
+                                        contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                                      ),
+                                      selectedItemBuilder: (_) => ReturnConditions.all
+                                          .map(
+                                            (c) => Align(
+                                              alignment: AlignmentDirectional.centerStart,
+                                              child: Text(
+                                                ReturnConditions.label(c),
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                softWrap: false,
+                                                style: const TextStyle(fontSize: 12),
+                                              ),
+                                            ),
+                                          )
+                                          .toList(),
                                       items: ReturnConditions.all
                                           .map((c) => DropdownMenuItem(
                                                 value: c,
@@ -1365,10 +1423,29 @@ class _ReturnScreenState extends State<ReturnScreen> with SingleTickerProviderSt
                                   ConstrainedBox(
                                     constraints: const BoxConstraints(minWidth: 180, maxWidth: 260),
                                     child: DropdownButtonFormField<String>(
-                                      value: tracksStock ? treatment : StockTreatments.noStockChange,
+                                      initialValue: tracksStock ? treatment : StockTreatments.noStockChange,
                                       isExpanded: true,
-                                      isDense: true,
-                                      decoration: const InputDecoration(labelText: 'Perlakuan Stok'),
+                                      isDense: false,
+                                      itemHeight: null,
+                                      decoration: const InputDecoration(
+                                        labelText: 'Perlakuan Stok',
+                                        contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                                      ),
+                                      selectedItemBuilder: (_) =>
+                                          (tracksStock ? StockTreatments.all : [StockTreatments.noStockChange])
+                                              .map(
+                                                (t) => Align(
+                                                  alignment: AlignmentDirectional.centerStart,
+                                                  child: Text(
+                                                    StockTreatments.label(t),
+                                                    maxLines: 1,
+                                                    overflow: TextOverflow.ellipsis,
+                                                    softWrap: false,
+                                                    style: const TextStyle(fontSize: 12),
+                                                  ),
+                                                ),
+                                              )
+                                              .toList(),
                                       items: (tracksStock ? StockTreatments.all : [StockTreatments.noStockChange])
                                           .map((t) => DropdownMenuItem(
                                                 value: t,
@@ -1541,7 +1618,7 @@ class _ReturnScreenState extends State<ReturnScreen> with SingleTickerProviderSt
                                 if (_exchangeDifference.abs() > 0.01) ...[
                                   const SizedBox(height: 8),
                                   DropdownButtonFormField<String>(
-                                    value: _exchangeDifference > 0
+                                    initialValue: _exchangeDifference > 0
                                         ? ([RefundMethods.tunai, RefundMethods.transfer, 'qris', RefundMethods.saldoKredit]
                                                 .contains(_diffOrExcessMethod)
                                             ? _diffOrExcessMethod
@@ -1551,12 +1628,34 @@ class _ReturnScreenState extends State<ReturnScreen> with SingleTickerProviderSt
                                             ? _diffOrExcessMethod
                                             : RefundMethods.tunai),
                                     isExpanded: true,
-                                    isDense: true,
+                                    isDense: false,
+                                    itemHeight: null,
                                     decoration: InputDecoration(
                                       labelText: _exchangeDifference > 0
                                           ? 'Metode Bayar Tambahan Pelanggan'
                                           : 'Metode Pengembalian Selisih',
+                                      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                                     ),
+                                    selectedItemBuilder: (_) => (_exchangeDifference > 0
+                                            ? [
+                                                'Tunai (Masuk Laci)',
+                                                'Transfer Bank',
+                                                'QRIS',
+                                                'Potong Saldo Kredit',
+                                              ]
+                                            : [
+                                                'Tunai (Keluar Laci)',
+                                                'Transfer Bank',
+                                                'QRIS / E-Wallet Manual',
+                                                'Simpan ke Saldo Kredit',
+                                              ])
+                                        .map(
+                                          (l) => Align(
+                                            alignment: AlignmentDirectional.centerStart,
+                                            child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                                          ),
+                                        )
+                                        .toList(),
                                     items: _exchangeDifference > 0
                                         ? const [
                                             DropdownMenuItem(value: RefundMethods.tunai, child: Text('Tunai (Masuk Laci)', maxLines: 1, overflow: TextOverflow.ellipsis)),
@@ -1605,13 +1704,30 @@ class _ReturnScreenState extends State<ReturnScreen> with SingleTickerProviderSt
                                 ),
                                 const SizedBox(height: 6),
                                 DropdownButtonFormField<String>(
-                                  value: [RefundMethods.saldoKredit, RefundMethods.tunai, RefundMethods.transfer, RefundMethods.qrisManual]
+                                  initialValue: [RefundMethods.saldoKredit, RefundMethods.tunai, RefundMethods.transfer, RefundMethods.qrisManual]
                                           .contains(_diffOrExcessMethod)
                                       ? _diffOrExcessMethod
                                       : RefundMethods.saldoKredit,
                                   isExpanded: true,
-                                  isDense: true,
-                                  decoration: const InputDecoration(labelText: 'Tujuan Kelebihan Potong Piutang'),
+                                  isDense: false,
+                                  itemHeight: null,
+                                  decoration: const InputDecoration(
+                                    labelText: 'Tujuan Kelebihan Potong Piutang',
+                                    contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                                  ),
+                                  selectedItemBuilder: (_) => const [
+                                    'Saldo Kredit Pelanggan',
+                                    'Tunai (Kas Laci)',
+                                    'Transfer Bank',
+                                    'QRIS Manual',
+                                  ]
+                                      .map(
+                                        (l) => Align(
+                                          alignment: AlignmentDirectional.centerStart,
+                                          child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                                        ),
+                                      )
+                                      .toList(),
                                   items: const [
                                     DropdownMenuItem(value: RefundMethods.saldoKredit, child: Text('Saldo Kredit Pelanggan', maxLines: 1, overflow: TextOverflow.ellipsis)),
                                     DropdownMenuItem(value: RefundMethods.tunai, child: Text('Tunai (Kas Laci)', maxLines: 1, overflow: TextOverflow.ellipsis)),
