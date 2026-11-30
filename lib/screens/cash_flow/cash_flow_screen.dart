@@ -127,15 +127,19 @@ class _CashFlowScreenState extends State<CashFlowScreen> {
     final cashFlow = Provider.of<CashFlowProvider>(context, listen: false);
     final auth = Provider.of<AuthProvider>(context, listen: false);
 
-    if (_type == 'out' && _accountMode == 'kas_laci' && !cashFlow.isShiftOpen) {
+    if (_type == 'out' && _accountMode == 'kas_laci' && !cashFlow.hasActiveCashSession) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Shift kasir harus terbuka untuk mengeluarkan uang dari Laci Kasir.'),
+          content: Text('Shift atau sesi kasir harus terbuka untuk mengeluarkan uang tunai.'),
           backgroundColor: AppTheme.accentRed,
         ),
       );
       return;
     }
+
+    final isAdmin = auth.currentUser?.isOwnerOrAdmin == true;
+    final bool needsAdminApproval =
+        !isAdmin && _type == 'out' && _accountMode == 'kas_laci' && !_isInternalTransfer;
 
     try {
       await cashFlow.recordCashFlow(
@@ -143,16 +147,22 @@ class _CashFlowScreenState extends State<CashFlowScreen> {
         category: _category,
         amount: amount,
         note: _noteCtrl.text.trim(),
+        cashierId: auth.currentUser?.id,
         cashierName: auth.currentUser?.name ?? 'Kasir',
         paymentMethod: _accountMode == 'kas_laci' ? 'tunai' : 'transfer',
         accountName: _accountMode == 'kas_laci' ? 'Laci Kasir' : 'Rekening Bank / QRIS',
-        sourceType: _isInternalTransfer ? 'transfer_internal' : 'manual',
+        sourceType: needsAdminApproval
+            ? 'staff_expense'
+            : (_isInternalTransfer ? 'transfer_internal' : 'manual'),
         isInternalTransfer: _isInternalTransfer,
+        approvalStatus: needsAdminApproval ? 'pending_admin' : 'approved',
       );
 
       await auth.logAction(
-        _type == 'out' ? 'kas_keluar' : 'kas_masuk',
-        '${_type == 'out' ? "Pengeluaran" : "Pemasukan"} $_category: ${CurrencyHelper.format(amount)} (${_accountMode == "kas_laci" ? "Laci Kasir" : "Rekening"})${_isInternalTransfer ? " [Transfer Internal]" : ""}',
+        needsAdminApproval
+            ? 'pengajuan_pengeluaran_staff'
+            : (_type == 'out' ? 'kas_keluar' : 'kas_masuk'),
+        '${needsAdminApproval ? "[Menunggu Admin] Pengeluaran" : (_type == 'out' ? "Pengeluaran" : "Pemasukan")} $_category: ${CurrencyHelper.format(amount)} (${_accountMode == "kas_laci" ? "Laci Kasir" : "Rekening"})${_isInternalTransfer ? " [Transfer Internal]" : ""}',
         module: 'arus_kas',
       );
 
@@ -163,7 +173,11 @@ class _CashFlowScreenState extends State<CashFlowScreen> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: const Text('Catatan arus kas berhasil disimpan!'),
+          content: Text(
+            needsAdminApproval
+                ? 'Pengajuan pengeluaran dicatat (Menunggu Verifikasi Admin — belum mengurangi saldo kas resmi).'
+                : 'Catatan arus kas berhasil disimpan!',
+          ),
           backgroundColor: _type == 'in' ? AppTheme.primaryGreen : AppTheme.accentOrange,
         ),
       );
@@ -276,7 +290,29 @@ class _CashFlowScreenState extends State<CashFlowScreen> {
                         ],
                       ),
                     ),
-                    const SizedBox(height: 14),
+                    if ((_report['unverifiedPendingExpensesCount'] as int? ?? 0) > 0) ...[
+                      Container(
+                        margin: const EdgeInsets.only(bottom: 12),
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: Colors.amber.shade50,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: Colors.amber.shade300),
+                        ),
+                        child: Row(
+                          children: [
+                            const Icon(Icons.hourglass_top_rounded, color: AppTheme.accentOrange),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                '${_report['unverifiedPendingExpensesCount']} pengajuan pengeluaran (${CurrencyHelper.format((_report['unverifiedPendingExpensesTotal'] as num?)?.toDouble() ?? 0.0)}) menunggu verifikasi Admin dan belum mengurangi saldo kas resmi.',
+                                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
                   ],
 
                   // Entry Form Card
@@ -297,19 +333,24 @@ class _CashFlowScreenState extends State<CashFlowScreen> {
                               ),
                             ),
                             const SizedBox(width: 8),
-                            Flexible(
-                              child: Text(
-                                cashFlow.isShiftOpen
-                                    ? 'Laci: ${CurrencyHelper.format(cashFlow.currentShift?.expectedCash ?? 0)}'
-                                    : 'Shift Tertutup',
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.bold,
-                                  color: cashFlow.isShiftOpen ? AppTheme.primaryGreen : AppTheme.accentOrange,
+                              Expanded(
+                                child: Text(
+                                  cashFlow.isShiftOpen
+                                      ? 'Laci: ${CurrencyHelper.format(cashFlow.currentShift?.expectedCash ?? 0)}'
+                                      : (cashFlow.isAccountabilityOpen
+                                          ? 'Sesi Kas: ${CurrencyHelper.format(cashFlow.activeAccountabilitySession?.recognizedExpectedCash ?? 0)}'
+                                          : 'Shift / Sesi Tertutup'),
+                                  textAlign: TextAlign.right,
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.bold,
+                                    color: cashFlow.hasActiveCashSession
+                                        ? AppTheme.primaryGreen
+                                        : AppTheme.accentOrange,
+                                  ),
+                                  overflow: TextOverflow.ellipsis,
                                 ),
-                                overflow: TextOverflow.ellipsis,
                               ),
-                            ),
                           ],
                         ),
                         const SizedBox(height: 12),

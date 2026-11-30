@@ -1,10 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import '../../database/cashier_accountability_dao.dart';
 import '../../database/db_helper.dart';
+import '../../models/cashier_accountability.dart';
 import '../../models/shift.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/cash_flow_provider.dart';
 import '../../providers/settings_provider.dart';
+import '../../services/evidence_photo_service.dart';
 import '../../services/whatsapp_service.dart';
 import '../../utils/app_theme.dart';
 import '../../utils/currency_format.dart';
@@ -505,6 +508,13 @@ class _ShiftScreenState extends State<ShiftScreen> {
                   ),
                 ],
 
+                const SizedBox(height: 16),
+                _buildPersonalAccountabilityCard(
+                  context: context,
+                  cashFlow: cashFlow,
+                  auth: auth,
+                ),
+
                 const SizedBox(height: 24),
                 const Text(
                   'Riwayat Shift Tertutup',
@@ -617,5 +627,554 @@ class _ShiftScreenState extends State<ShiftScreen> {
         ),
       ),
     );
+  }
+
+  Widget _buildPersonalAccountabilityCard({
+    required BuildContext context,
+    required CashFlowProvider cashFlow,
+    required AuthProvider auth,
+  }) {
+    final user = auth.currentUser;
+    final sess = cashFlow.activeAccountabilitySession;
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: AppTheme.cardDecoration(),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Row(
+            children: [
+              Icon(Icons.account_balance_wallet_rounded,
+                  color: AppTheme.primaryGreen, size: 20),
+              SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Pertanggungjawaban Kas Pribadi (Non-Hardware)',
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14.5),
+                ),
+              ),
+            ],
+          ),
+          if (sess != null && sess.isOpen) ...[
+            const SizedBox(height: 6),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+              decoration: BoxDecoration(
+                color: AppTheme.primaryGreenSoft,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Text(
+                sess.sessionCode,
+                style: const TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.bold,
+                  color: AppTheme.primaryGreen,
+                ),
+              ),
+            ),
+          ],
+          const SizedBox(height: 6),
+          const Text(
+            'Kasir dapat membuka sesi kas pribadi memakai tas pinggang, dompet, cash box, atau penyimpanan bersama secara independen tanpa syarat laci fisik.',
+            style: TextStyle(fontSize: 11.5, color: AppTheme.textSecondary),
+          ),
+          const SizedBox(height: 12),
+          if (sess == null || !sess.isOpen) ...[
+            SizedBox(
+              width: double.infinity,
+              child: ElevatedButton.icon(
+                icon: const Icon(Icons.add_circle_outline_rounded),
+                label: const Text('Buka Sesi Kasir Pribadi (Dompet / Cash Box)'),
+                onPressed: user == null
+                    ? null
+                    : () => _showOpenPersonalSessionDialog(context, cashFlow, auth),
+              ),
+            ),
+          ] else ...[
+            _buildShiftRow('Wadah Penyimpanan', sess.storageLabel),
+            _buildShiftRow('Modal Awal', CurrencyHelper.format(sess.openingCash)),
+            _buildShiftRow(
+              'Penjualan Tunai Bersih',
+              CurrencyHelper.format(sess.cashSalesNet),
+              highlightColor: AppTheme.primaryGreen,
+            ),
+            if (sess.adminCashTopup > 0)
+              _buildShiftRow(
+                'Tambahan Kas Admin',
+                CurrencyHelper.format(sess.adminCashTopup),
+                highlightColor: AppTheme.accentBlue,
+              ),
+            if (sess.approvedCashExpenses > 0)
+              _buildShiftRow(
+                'Pengeluaran Disetujui',
+                '-${CurrencyHelper.format(sess.approvedCashExpenses)}',
+                highlightColor: AppTheme.accentRed,
+              ),
+            if (sess.unverifiedCashExpenses > 0)
+              _buildShiftRow(
+                'Pengeluaran Menunggu Admin',
+                CurrencyHelper.format(sess.unverifiedCashExpenses),
+                highlightColor: AppTheme.accentOrange,
+              ),
+            const Divider(height: 14),
+            _buildShiftRow(
+              'Saldo Diakui Harus Disetor',
+              CurrencyHelper.format(sess.remainingRecognizedToDeposit),
+              isBold: true,
+              highlightColor: AppTheme.primaryGreen,
+            ),
+            if (sess.unverifiedCashExpenses > 0)
+              _buildShiftRow(
+                'Provisional (Stlh Pengeluaran Belum Verif)',
+                CurrencyHelper.format(sess.provisionalRemainingAfterUnverified),
+                highlightColor: AppTheme.accentOrange,
+              ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.receipt_long_rounded, size: 17),
+                  label: const Text('Ajukan Pengeluaran'),
+                  onPressed: user == null
+                      ? null
+                      : () => _showExpenseDialog(context, cashFlow, auth, sess),
+                ),
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.payments_outlined, size: 17),
+                  label: const Text('Lapor Setoran'),
+                  onPressed: user == null
+                      ? null
+                      : () => _showDepositDialog(context, cashFlow, auth, sess),
+                ),
+                ElevatedButton.icon(
+                  icon: const Icon(Icons.lock_clock_rounded, size: 17),
+                  label: const Text('Tutup Sesi Kas'),
+                  style: ElevatedButton.styleFrom(backgroundColor: AppTheme.accentOrange),
+                  onPressed: user == null
+                      ? null
+                      : () => _showClosePersonalSessionDialog(context, cashFlow, auth, sess),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Future<void> _showOpenPersonalSessionDialog(
+    BuildContext context,
+    CashFlowProvider cashFlow,
+    AuthProvider auth,
+  ) async {
+    final user = auth.currentUser;
+    if (user == null) return;
+    String selectedType = StorageContainerType.waistBag;
+    final labelCtrl = TextEditingController();
+    final openingCtrl = TextEditingController(text: '0');
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
+          title: const Text('Buka Sesi Pertanggungjawaban Kas'),
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  DropdownButtonFormField<String>(
+                    initialValue: selectedType,
+                    isExpanded: true,
+                    isDense: false,
+                    itemHeight: null,
+                    decoration: const InputDecoration(
+                      labelText: 'Lokasi / Wadah Penyimpanan Uang',
+                      contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    ),
+                    selectedItemBuilder: (_) => StorageContainerType.all
+                        .map((t) => Align(
+                              alignment: AlignmentDirectional.centerStart,
+                              child: Text(StorageContainerType.label(t),
+                                  maxLines: 1, overflow: TextOverflow.ellipsis),
+                            ))
+                        .toList(),
+                    items: StorageContainerType.all
+                        .map((t) => DropdownMenuItem(
+                              value: t,
+                              child: Text(StorageContainerType.label(t),
+                                  maxLines: 1, overflow: TextOverflow.ellipsis),
+                            ))
+                        .toList(),
+                    onChanged: (v) => setDlg(() => selectedType = v ?? StorageContainerType.cashBox),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: labelCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Keterangan Wadah (Opsional, cth. Tas Pinggang)',
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: openingCtrl,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(
+                      labelText: 'Modal Awal Diterima (Rp)',
+                      prefixText: 'Rp ',
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Batal')),
+            ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Buka Sesi')),
+          ],
+        ),
+      ),
+    );
+    if (ok == true) {
+      final openAmt = double.tryParse(openingCtrl.text.replaceAll(RegExp(r'[^0-9]'), '')) ?? 0.0;
+      await cashFlow.startPersonalAccountabilitySession(
+        cashierId: user.id ?? 1,
+        cashierName: user.name,
+        storageType: selectedType,
+        storageLabel: labelCtrl.text.trim().isEmpty ? null : labelCtrl.text.trim(),
+        openingCash: openAmt,
+      );
+    }
+    labelCtrl.dispose();
+    openingCtrl.dispose();
+  }
+
+  Future<void> _showExpenseDialog(
+    BuildContext context,
+    CashFlowProvider cashFlow,
+    AuthProvider auth,
+    CashierAccountabilitySessionModel sess,
+  ) async {
+    final user = auth.currentUser!;
+    final amtCtrl = TextEditingController();
+    final noteCtrl = TextEditingController();
+    const cats = [
+      'Beli Es / Air Galon / Plastik',
+      'Listrik / Internet / Pulsa',
+      'Transportasi & Bensin',
+      'Kebersihan & Perlengkapan',
+      'Operasional Lainnya',
+    ];
+    String category = cats.first;
+    ProcessedEvidencePhoto? pickedPhoto;
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
+          title: const Text('Catat / Ajukan Pengeluaran Kas'),
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  DropdownButtonFormField<String>(
+                    initialValue: category,
+                    isExpanded: true,
+                    isDense: false,
+                    itemHeight: null,
+                    decoration: const InputDecoration(
+                      labelText: 'Kategori Pengeluaran',
+                      contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    ),
+                    selectedItemBuilder: (_) => cats
+                        .map((c) => Align(
+                              alignment: AlignmentDirectional.centerStart,
+                              child: Text(c, maxLines: 1, overflow: TextOverflow.ellipsis),
+                            ))
+                        .toList(),
+                    items: cats
+                        .map((c) => DropdownMenuItem(
+                              value: c,
+                              child: Text(c, maxLines: 1, overflow: TextOverflow.ellipsis),
+                            ))
+                        .toList(),
+                    onChanged: (v) => setDlg(() => category = v ?? cats.first),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: amtCtrl,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(labelText: 'Nominal Pengeluaran *', prefixText: 'Rp '),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: noteCtrl,
+                    decoration: const InputDecoration(labelText: 'Keterangan / Keperluan *'),
+                  ),
+                  const SizedBox(height: 10),
+                  OutlinedButton.icon(
+                    icon: const Icon(Icons.photo_camera_rounded),
+                    label: Text(pickedPhoto == null
+                        ? 'Lampirkan Foto Nota (Kamera / Galeri)'
+                        : 'Foto Terlampir (${pickedPhoto!.sha256Hex.substring(0, 8)}...)'),
+                    onPressed: () async {
+                      final p = await EvidencePhotoService.pickOrCapture(ctx, prefix: 'exp');
+                      if (p != null && ctx.mounted) setDlg(() => pickedPhoto = p);
+                    },
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Batal')),
+            ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Simpan')),
+          ],
+        ),
+      ),
+    );
+    if (ok == true) {
+      final amt = double.tryParse(amtCtrl.text.replaceAll(RegExp(r'[^0-9]'), '')) ?? 0.0;
+      if (amt > 0) {
+        final dao = CashierAccountabilityDao();
+        if (pickedPhoto != null) {
+          await dao.registerEvidencePhoto(
+            photo: EvidencePhotoModel(
+              photoUuid: pickedPhoto!.photoUuid,
+              sha256Hex: pickedPhoto!.sha256Hex,
+              filePath: pickedPhoto!.filePath,
+              sizeBytes: pickedPhoto!.sizeBytes,
+              sourceOrigin: 'admin',
+              uploadedById: user.id ?? 1,
+              uploadedByName: user.name,
+              accountabilitySessionId: sess.id,
+              linkedType: EvidenceLinkType.expense,
+            ),
+          );
+        }
+        await dao.submitCashExpense(
+          cashierId: user.id ?? 1,
+          cashierName: user.name,
+          category: category,
+          amount: amt,
+          note: noteCtrl.text.trim(),
+          accountabilitySessionId: sess.id,
+          submittedByAdmin: user.isOwnerOrAdmin,
+          adminActor: user.isOwnerOrAdmin ? user : null,
+          evidencePhotoUuid: pickedPhoto?.photoUuid ?? '',
+        );
+        await cashFlow.checkOpenShift(cashierId: user.id);
+      }
+    }
+    amtCtrl.dispose();
+    noteCtrl.dispose();
+  }
+
+  Future<void> _showDepositDialog(
+    BuildContext context,
+    CashFlowProvider cashFlow,
+    AuthProvider auth,
+    CashierAccountabilitySessionModel sess,
+  ) async {
+    final user = auth.currentUser!;
+    final amtCtrl =
+        TextEditingController(text: sess.remainingRecognizedToDeposit.toInt().toString());
+    final noteCtrl = TextEditingController();
+    ProcessedEvidencePhoto? pickedPhoto;
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
+          title: const Text('Laporkan Setoran Kasir'),
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  TextField(
+                    controller: amtCtrl,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(labelText: 'Nominal Setoran (Rp) *', prefixText: 'Rp '),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: noteCtrl,
+                    decoration: const InputDecoration(labelText: 'Catatan Penyerahan (Opsional)'),
+                  ),
+                  const SizedBox(height: 10),
+                  OutlinedButton.icon(
+                    icon: const Icon(Icons.photo_camera_rounded),
+                    label: Text(pickedPhoto == null
+                        ? 'Lampirkan Foto Uang / Bukti Setor'
+                        : 'Foto Terlampir (${pickedPhoto!.sizeBytes ~/ 1024} KB)'),
+                    onPressed: () async {
+                      final p = await EvidencePhotoService.pickOrCapture(ctx, prefix: 'dep');
+                      if (p != null && ctx.mounted) setDlg(() => pickedPhoto = p);
+                    },
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Batal')),
+            ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Kirim Laporan Setoran')),
+          ],
+        ),
+      ),
+    );
+    if (ok == true) {
+      final amt = double.tryParse(amtCtrl.text.replaceAll(RegExp(r'[^0-9]'), '')) ?? 0.0;
+      if (amt > 0) {
+        final dao = CashierAccountabilityDao();
+        if (pickedPhoto != null) {
+          await dao.registerEvidencePhoto(
+            photo: EvidencePhotoModel(
+              photoUuid: pickedPhoto!.photoUuid,
+              sha256Hex: pickedPhoto!.sha256Hex,
+              filePath: pickedPhoto!.filePath,
+              sizeBytes: pickedPhoto!.sizeBytes,
+              sourceOrigin: 'admin',
+              uploadedById: user.id ?? 1,
+              uploadedByName: user.name,
+              accountabilitySessionId: sess.id,
+              linkedType: EvidenceLinkType.deposit,
+            ),
+          );
+        }
+        await dao.reportDeposit(
+          accountabilitySessionId: sess.id!,
+          cashierId: user.id ?? 1,
+          cashierName: user.name,
+          reportedAmount: amt,
+          storageLocation: sess.storageLabel,
+          cashierNote: noteCtrl.text.trim(),
+          evidencePhotoUuid: pickedPhoto?.photoUuid ?? '',
+        );
+        await cashFlow.checkOpenShift(cashierId: user.id);
+      }
+    }
+    amtCtrl.dispose();
+    noteCtrl.dispose();
+  }
+
+  Future<void> _showClosePersonalSessionDialog(
+    BuildContext context,
+    CashFlowProvider cashFlow,
+    AuthProvider auth,
+    CashierAccountabilitySessionModel sess,
+  ) async {
+    final user = auth.currentUser!;
+    final countedCtrl = TextEditingController();
+    final depCtrl = TextEditingController();
+    final noteCtrl = TextEditingController();
+    ProcessedEvidencePhoto? pickedPhoto;
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
+          title: const Text('Tutup Sesi Kas Pribadi (Blind Count)'),
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Text(
+                    'Sesi kas Anda dapat ditutup kapan saja tanpa menutup shift kasir lain.',
+                    style: TextStyle(fontSize: 12, color: AppTheme.textSecondary),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: countedCtrl,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(
+                      labelText: 'Uang Fisik Dihitung (Rp) *',
+                      prefixText: 'Rp ',
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: depCtrl,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(
+                      labelText: 'Nominal Setor Penutup (Opsional)',
+                      prefixText: 'Rp ',
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: noteCtrl,
+                    decoration: const InputDecoration(labelText: 'Catatan Penutupan Sesi'),
+                  ),
+                  const SizedBox(height: 10),
+                  OutlinedButton.icon(
+                    icon: const Icon(Icons.photo_camera_rounded),
+                    label: Text(pickedPhoto == null ? 'Foto Bukti Tutup Sesi (Opsional)' : 'Foto Terlampir'),
+                    onPressed: () async {
+                      final p = await EvidencePhotoService.pickOrCapture(ctx, prefix: 'close');
+                      if (p != null && ctx.mounted) setDlg(() => pickedPhoto = p);
+                    },
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Batal')),
+            ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Tutup Sesi Kasir')),
+          ],
+        ),
+      ),
+    );
+    if (ok == true) {
+      final counted = double.tryParse(countedCtrl.text.replaceAll(RegExp(r'[^0-9]'), '')) ?? 0.0;
+      final dep = double.tryParse(depCtrl.text.replaceAll(RegExp(r'[^0-9]'), ''));
+      final dao = CashierAccountabilityDao();
+      if (pickedPhoto != null) {
+        await dao.registerEvidencePhoto(
+          photo: EvidencePhotoModel(
+            photoUuid: pickedPhoto!.photoUuid,
+            sha256Hex: pickedPhoto!.sha256Hex,
+            filePath: pickedPhoto!.filePath,
+            sizeBytes: pickedPhoto!.sizeBytes,
+            sourceOrigin: 'admin',
+            uploadedById: user.id ?? 1,
+            uploadedByName: user.name,
+            accountabilitySessionId: sess.id,
+            linkedType: EvidenceLinkType.deposit,
+          ),
+        );
+      }
+      await dao.closeSession(
+        accountabilitySessionId: sess.id!,
+        actorUserId: user.id ?? 1,
+        actorName: user.name,
+        countedCash: counted,
+        reportedDepositAmount: dep,
+        storageLocation: sess.storageLabel,
+        note: noteCtrl.text.trim(),
+        evidencePhotoUuid: pickedPhoto?.photoUuid ?? '',
+      );
+      await cashFlow.checkOpenShift(cashierId: user.id);
+    }
+    countedCtrl.dispose();
+    depCtrl.dispose();
+    noteCtrl.dispose();
   }
 }

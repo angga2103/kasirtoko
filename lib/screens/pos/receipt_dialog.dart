@@ -251,15 +251,70 @@ class ReceiptDialog extends StatelessWidget {
                                   textAlign: TextAlign.right,
                                   style: const TextStyle(fontSize: 10)),
                             ),
-                          AppBreakpoints.spaceBetweenRow(
-                            Text('Bayar (${transaction.paymentMethod.toUpperCase()})',
-                                style: const TextStyle(fontSize: 10)),
-                            Text(CurrencyHelper.format(transaction.amountPaid), textAlign: TextAlign.right, style: const TextStyle(fontSize: 10)),
-                          ),
-                          AppBreakpoints.spaceBetweenRow(
-                            const Text('Kembali', style: TextStyle(fontSize: 10)),
-                            Text(CurrencyHelper.format(transaction.changeAmount), textAlign: TextAlign.right, style: const TextStyle(fontSize: 10)),
-                          ),
+                          if (transaction.paymentMethod == 'campuran') ...[
+                            AppBreakpoints.spaceBetweenRow(
+                              const Text('Metode', style: TextStyle(fontSize: 10, fontWeight: FontWeight.w600)),
+                              const Text('CAMPURAN',
+                                  textAlign: TextAlign.right,
+                                  style: TextStyle(fontSize: 10, fontWeight: FontWeight.w600)),
+                            ),
+                            if (transaction.netCashCollected > 0)
+                              AppBreakpoints.spaceBetweenRow(
+                                const Text('  Tunai', style: TextStyle(fontSize: 10)),
+                                Text(CurrencyHelper.format(transaction.netCashCollected),
+                                    textAlign: TextAlign.right,
+                                    style: const TextStyle(fontSize: 10)),
+                              ),
+                            if (transaction.effectiveQrisAmount > 0)
+                              AppBreakpoints.spaceBetweenRow(
+                                const Text('  QRIS', style: TextStyle(fontSize: 10)),
+                                Text(CurrencyHelper.format(transaction.effectiveQrisAmount),
+                                    textAlign: TextAlign.right,
+                                    style: const TextStyle(fontSize: 10)),
+                              ),
+                            if (transaction.effectiveTransferAmount > 0)
+                              AppBreakpoints.spaceBetweenRow(
+                                const Text('  Transfer', style: TextStyle(fontSize: 10)),
+                                Text(CurrencyHelper.format(transaction.effectiveTransferAmount),
+                                    textAlign: TextAlign.right,
+                                    style: const TextStyle(fontSize: 10)),
+                              ),
+                            if (transaction.effectiveKasbonAmount > 0)
+                              AppBreakpoints.spaceBetweenRow(
+                                const Text('  Kasbon (Tempo)', style: TextStyle(fontSize: 10)),
+                                Text(CurrencyHelper.format(transaction.effectiveKasbonAmount),
+                                    textAlign: TextAlign.right,
+                                    style: const TextStyle(fontSize: 10)),
+                              ),
+                            if (transaction.netCashCollected > 0) ...[
+                              AppBreakpoints.spaceBetweenRow(
+                                const Text('Uang Tunai Diterima', style: TextStyle(fontSize: 10)),
+                                Text(CurrencyHelper.format(transaction.amountPaid),
+                                    textAlign: TextAlign.right,
+                                    style: const TextStyle(fontSize: 10)),
+                              ),
+                              AppBreakpoints.spaceBetweenRow(
+                                const Text('Kembali', style: TextStyle(fontSize: 10)),
+                                Text(CurrencyHelper.format(transaction.changeAmount),
+                                    textAlign: TextAlign.right,
+                                    style: const TextStyle(fontSize: 10)),
+                              ),
+                            ],
+                          ] else ...[
+                            AppBreakpoints.spaceBetweenRow(
+                              Text('Bayar (${transaction.paymentMethod.toUpperCase()})',
+                                  style: const TextStyle(fontSize: 10)),
+                              Text(CurrencyHelper.format(transaction.amountPaid),
+                                  textAlign: TextAlign.right,
+                                  style: const TextStyle(fontSize: 10)),
+                            ),
+                            AppBreakpoints.spaceBetweenRow(
+                              const Text('Kembali', style: TextStyle(fontSize: 10)),
+                              Text(CurrencyHelper.format(transaction.changeAmount),
+                                  textAlign: TextAlign.right,
+                                  style: const TextStyle(fontSize: 10)),
+                            ),
+                          ],
                         ],
 
                         if (config.showQrInvoice) ...[

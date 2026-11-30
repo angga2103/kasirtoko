@@ -279,22 +279,74 @@ class ThermalPrinterService {
                     ],
                   ),
                 if (config.showPaidAndChange) ...[
-                  pw.Row(
-                    mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-                    children: [
-                      pw.Text('Bayar', style: pw.TextStyle(fontSize: baseFont - 0.5)),
-                      pw.Text(CurrencyHelper.format(transaction.amountPaid),
-                          style: pw.TextStyle(fontSize: baseFont - 0.5)),
-                    ],
-                  ),
-                  pw.Row(
-                    mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-                    children: [
-                      pw.Text('Kembali', style: pw.TextStyle(fontSize: baseFont - 0.5)),
-                      pw.Text(CurrencyHelper.format(transaction.changeAmount),
-                          style: pw.TextStyle(fontSize: baseFont - 0.5)),
-                    ],
-                  ),
+                  if (transaction.creditUsed > 0)
+                    pw.Row(
+                      mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                      children: [
+                        pw.Text('Potong Kredit', style: pw.TextStyle(fontSize: baseFont - 0.5)),
+                        pw.Text('-${CurrencyHelper.format(transaction.creditUsed)}',
+                            style: pw.TextStyle(fontSize: baseFont - 0.5)),
+                      ],
+                    ),
+                  if (transaction.paymentMethod == 'campuran') ...[
+                    if (transaction.netCashCollected > 0)
+                      pw.Row(
+                        mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                        children: [
+                          pw.Text('  Tunai', style: pw.TextStyle(fontSize: baseFont - 0.5)),
+                          pw.Text(CurrencyHelper.format(transaction.netCashCollected),
+                              style: pw.TextStyle(fontSize: baseFont - 0.5)),
+                        ],
+                      ),
+                    if (transaction.effectiveQrisAmount > 0)
+                      pw.Row(
+                        mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                        children: [
+                          pw.Text('  QRIS', style: pw.TextStyle(fontSize: baseFont - 0.5)),
+                          pw.Text(CurrencyHelper.format(transaction.effectiveQrisAmount),
+                              style: pw.TextStyle(fontSize: baseFont - 0.5)),
+                        ],
+                      ),
+                    if (transaction.effectiveTransferAmount > 0)
+                      pw.Row(
+                        mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                        children: [
+                          pw.Text('  Transfer', style: pw.TextStyle(fontSize: baseFont - 0.5)),
+                          pw.Text(CurrencyHelper.format(transaction.effectiveTransferAmount),
+                              style: pw.TextStyle(fontSize: baseFont - 0.5)),
+                        ],
+                      ),
+                    if (transaction.effectiveKasbonAmount > 0)
+                      pw.Row(
+                        mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                        children: [
+                          pw.Text('  Kasbon (Tempo)', style: pw.TextStyle(fontSize: baseFont - 0.5)),
+                          pw.Text(CurrencyHelper.format(transaction.effectiveKasbonAmount),
+                              style: pw.TextStyle(fontSize: baseFont - 0.5)),
+                        ],
+                      ),
+                  ],
+                  if (transaction.paymentMethod != 'campuran' || transaction.netCashCollected > 0) ...[
+                    pw.Row(
+                      mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                      children: [
+                        pw.Text(
+                          transaction.paymentMethod == 'campuran' ? 'Uang Tunai' : 'Bayar',
+                          style: pw.TextStyle(fontSize: baseFont - 0.5),
+                        ),
+                        pw.Text(CurrencyHelper.format(transaction.amountPaid),
+                            style: pw.TextStyle(fontSize: baseFont - 0.5)),
+                      ],
+                    ),
+                    pw.Row(
+                      mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                      children: [
+                        pw.Text('Kembali', style: pw.TextStyle(fontSize: baseFont - 0.5)),
+                        pw.Text(CurrencyHelper.format(transaction.changeAmount),
+                            style: pw.TextStyle(fontSize: baseFont - 0.5)),
+                      ],
+                    ),
+                  ],
                 ],
 
                 if (config.showQrInvoice && transaction.qrCodePayload.isNotEmpty) ...[

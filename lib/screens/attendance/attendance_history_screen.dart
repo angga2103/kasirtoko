@@ -1,14 +1,18 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import '../../database/cashier_accountability_dao.dart';
 import '../../database/db_helper.dart';
 import '../../models/attendance.dart';
+import '../../models/cashier_accountability.dart';
+import '../../models/user.dart';
 import '../../providers/attendance_provider.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/settings_provider.dart';
 import '../../services/whatsapp_service.dart';
 import '../../utils/app_theme.dart';
 import '../../utils/date_format.dart';
+import 'cashier_accountability_tabs.dart';
 
 class AttendanceHistoryScreen extends StatefulWidget {
   const AttendanceHistoryScreen({super.key});
@@ -20,14 +24,125 @@ class AttendanceHistoryScreen extends StatefulWidget {
 class _AttendanceHistoryScreenState extends State<AttendanceHistoryScreen>
     with SingleTickerProviderStateMixin {
   late TabController _tabController;
+  final CashierAccountabilityDao _acctDao = CashierAccountabilityDao();
+
+  bool _loadingSupervision = true;
+  Map<String, dynamic> _supervisionReport = const {};
+  List<UserModel> _cashiers = const [];
+  String _datePreset = 'month';
+  late DateTime _startDate;
+  late DateTime _endDate;
+  String _branchFilter = 'semua';
+  int? _cashierFilter;
+  String _depositStatusFilter = 'semua';
+  String _settlementStatusFilter = 'semua';
+  String _photoSubFilter = 'semua'; // 'semua' | 'absensi' | 'bukti_kasir'
+  int? _loadedForUserId;
+  String? _loadedForUserRole;
+  bool _initialLoaded = false;
 
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 2, vsync: this);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      Provider.of<AttendanceProvider>(context, listen: false).loadAttendances();
-    });
+    final now = DateTime.now();
+    _startDate = DateTime(now.year, now.month, 1);
+    _endDate = DateTime(now.year, now.month, now.day, 23, 59, 59);
+    _tabController = TabController(length: 4, vsync: this);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final user = Provider.of<AuthProvider>(context).currentUser;
+    if (!_initialLoaded ||
+        _loadedForUserId != user?.id ||
+        _loadedForUserRole != user?.role) {
+      final firstTime = !_initialLoaded;
+      _initialLoaded = true;
+      _loadedForUserId = user?.id;
+      _loadedForUserRole = user?.role;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        if (firstTime) {
+          Provider.of<AttendanceProvider>(context, listen: false).loadAttendances();
+        }
+        _loadSupervisionData();
+      });
+    }
+  }
+
+  Future<void> _loadSupervisionData() async {
+    if (!mounted) return;
+    final auth = Provider.of<AuthProvider>(context, listen: false);
+    final user = auth.currentUser;
+    final canViewAll = user?.isOwnerOrAdmin == true;
+    final effectiveCashierId = canViewAll ? _cashierFilter : (user?.id ?? -1);
+
+    setState(() => _loadingSupervision = true);
+    try {
+      final results = await Future.wait([
+        _acctDao.getSupervisionReport(
+          start: _startDate,
+          end: _endDate,
+          branchName: _branchFilter,
+          cashierId: effectiveCashierId,
+          depositStatus: _depositStatusFilter,
+          settlementStatus: _settlementStatusFilter,
+        ),
+        DatabaseHelper.instance.getUsers(),
+      ]);
+      if (!mounted) return;
+      setState(() {
+        _supervisionReport = results[0] as Map<String, dynamic>;
+        _cashiers = (results[1] as List<UserModel>).where((u) => u.isActive).toList();
+        _loadingSupervision = false;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _loadingSupervision = false);
+    }
+  }
+
+  Future<void> _applyDatePreset(String preset) async {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    if (preset == 'custom') {
+      final range = await showDateRangePicker(
+        context: context,
+        firstDate: DateTime(2020),
+        lastDate: DateTime(now.year + 1),
+        initialDateRange: DateTimeRange(
+          start: _startDate,
+          end: _endDate.isAfter(today) ? today : _endDate,
+        ),
+      );
+      if (range == null) return;
+      _datePreset = 'custom';
+      _startDate = DateTime(range.start.year, range.start.month, range.start.day);
+      _endDate = DateTime(range.end.year, range.end.month, range.end.day, 23, 59, 59);
+    } else {
+      _datePreset = preset;
+      switch (preset) {
+        case 'today':
+          _startDate = today;
+          _endDate = DateTime(today.year, today.month, today.day, 23, 59, 59);
+          break;
+        case 'yesterday':
+          final y = today.subtract(const Duration(days: 1));
+          _startDate = y;
+          _endDate = DateTime(y.year, y.month, y.day, 23, 59, 59);
+          break;
+        case 'week':
+          _startDate = today.subtract(const Duration(days: 6));
+          _endDate = DateTime(today.year, today.month, today.day, 23, 59, 59);
+          break;
+        case 'month':
+        default:
+          _startDate = DateTime(today.year, today.month, 1);
+          _endDate = DateTime(today.year, today.month, today.day, 23, 59, 59);
+          break;
+      }
+    }
+    await _loadSupervisionData();
   }
 
   @override
@@ -178,14 +293,18 @@ class _AttendanceHistoryScreenState extends State<AttendanceHistoryScreen>
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Laporan Kedisiplinan Karyawan'),
+        title: const Text('Laporan Kedisiplinan & Setoran Kasir'),
         bottom: TabBar(
           controller: _tabController,
+          isScrollable: true,
+          tabAlignment: TabAlignment.start,
           labelColor: Colors.white,
           unselectedLabelColor: Colors.white70,
           indicatorColor: AppTheme.accentOrange,
           tabs: const [
             Tab(text: 'Rekap Kedisiplinan'),
+            Tab(text: 'Pertanggungjawaban Setoran'),
+            Tab(text: 'Selisih & Penyelesaian'),
             Tab(text: 'Galeri Foto & Hash'),
           ],
         ),
@@ -194,6 +313,43 @@ class _AttendanceHistoryScreenState extends State<AttendanceHistoryScreen>
         controller: _tabController,
         children: [
           _buildDisciplineSummaryTab(attProv),
+          CashierDepositsSupervisionTab(
+            report: _supervisionReport,
+            loading: _loadingSupervision,
+            datePreset: _datePreset,
+            startDate: _startDate,
+            endDate: _endDate,
+            branchFilter: _branchFilter,
+            cashierFilter: isOwnerOrAdmin ? _cashierFilter : auth.currentUser?.id,
+            depositStatusFilter: _depositStatusFilter,
+            settlementStatusFilter: _settlementStatusFilter,
+            cashiers: _cashiers,
+            canAdminVerify: isOwnerOrAdmin,
+            onDatePresetChanged: _applyDatePreset,
+            onBranchChanged: (v) {
+              _branchFilter = v;
+              _loadSupervisionData();
+            },
+            onCashierChanged: (id) {
+              _cashierFilter = id;
+              _loadSupervisionData();
+            },
+            onDepositStatusChanged: (s) {
+              _depositStatusFilter = s;
+              _loadSupervisionData();
+            },
+            onSettlementStatusChanged: (s) {
+              _settlementStatusFilter = s;
+              _loadSupervisionData();
+            },
+            onRefresh: _loadSupervisionData,
+          ),
+          DiscrepancySettlementTab(
+            report: _supervisionReport,
+            loading: _loadingSupervision,
+            canAdminDecide: isOwnerOrAdmin,
+            onRefresh: _loadSupervisionData,
+          ),
           _buildPhotoLogsTab(attProv, settings, isOwnerOrAdmin),
         ],
       ),
@@ -287,17 +443,78 @@ class _AttendanceHistoryScreenState extends State<AttendanceHistoryScreen>
   }
 
   Widget _buildPhotoLogsTab(AttendanceProvider attProv, SettingsProvider settings, bool isOwnerOrAdmin) {
-    if (attProv.attendances.isEmpty) {
-      return const Center(child: Text('Belum ada foto absensi yang tersimpan.'));
-    }
+    final allEvidence =
+        (_supervisionReport['evidencePhotos'] as List<EvidencePhotoModel>?) ?? const [];
+    final currentUserId = Provider.of<AuthProvider>(context, listen: false).currentUser?.id;
+    final evidencePhotos = isOwnerOrAdmin
+        ? allEvidence
+        : allEvidence.where((e) => e.uploadedById == currentUserId).toList();
+    final attendances = isOwnerOrAdmin
+        ? attProv.attendances
+        : attProv.attendances.where((a) => a.employeeId == currentUserId).toList();
 
-    return ListView.separated(
-      padding: const EdgeInsets.all(12),
-      itemCount: attProv.attendances.length,
-      separatorBuilder: (_, __) => const SizedBox(height: 10),
-      itemBuilder: (context, index) {
-        final a = attProv.attendances[index];
-        final photoFile = File(a.photoPath);
+    return RefreshIndicator(
+      onRefresh: () async {
+        await attProv.loadAttendances();
+        await _loadSupervisionData();
+      },
+      child: ListView(
+        padding: const EdgeInsets.all(12),
+        children: [
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final opt in const {
+                'semua': 'Semua Foto',
+                'bukti_kasir': 'Bukti Setoran / Kasir',
+                'absensi': 'Foto Absensi Selfie',
+              }.entries)
+                ChoiceChip(
+                  label: Text(
+                    opt.value,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: _photoSubFilter == opt.key ? Colors.white : AppTheme.textDark,
+                    ),
+                  ),
+                  selected: _photoSubFilter == opt.key,
+                  selectedColor: AppTheme.primaryGreen,
+                  onSelected: (_) => setState(() => _photoSubFilter = opt.key),
+                ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          if (_photoSubFilter == 'semua' || _photoSubFilter == 'bukti_kasir')
+            EvidencePhotoGallerySection(photos: evidencePhotos),
+          if (_photoSubFilter == 'semua' || _photoSubFilter == 'absensi') ...[
+            if (attendances.isEmpty)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 20),
+                child: Center(child: Text('Belum ada foto absensi yang tersimpan.')),
+              )
+            else ...[
+              const Padding(
+                padding: EdgeInsets.only(bottom: 8),
+                child: Text(
+                  'Foto Absensi Selfie & Hash',
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5),
+                ),
+              ),
+              for (final a in attendances) ...[
+                _buildAttendancePhotoCard(a, settings, isOwnerOrAdmin),
+                const SizedBox(height: 10),
+              ],
+            ],
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAttendancePhotoCard(
+      AttendanceModel a, SettingsProvider settings, bool isOwnerOrAdmin) {
+    final photoFile = File(a.photoPath);
 
         return Card(
           child: Padding(
@@ -401,7 +618,5 @@ class _AttendanceHistoryScreenState extends State<AttendanceHistoryScreen>
             ),
           ),
         );
-      },
-    );
   }
 }

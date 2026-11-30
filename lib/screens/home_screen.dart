@@ -792,8 +792,8 @@ class _HomeScreenState extends State<HomeScreen> {
         onTap: () => _pushAndRefresh(const AttendanceCameraScreen()),
       ),
       _ModuleItem(
-        title: 'Disiplin Staf',
-        subtitle: 'Rekap Mingguan',
+        title: 'Disiplin & Setoran',
+        subtitle: 'Absensi & Kasir',
         icon: Icons.badge_rounded,
         color: Colors.brown,
         onTap: () => _pushAndRefresh(const AttendanceHistoryScreen()),

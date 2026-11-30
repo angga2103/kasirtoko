@@ -35,7 +35,9 @@ import '../models/transaction_item.dart';
 import '../models/transaction_void.dart';
 import '../models/user.dart';
 import '../models/warehouse_doc.dart';
+import '../models/cashier_accountability.dart';
 import '../utils/security_helper.dart';
+import 'cashier_accountability_dao.dart';
 
 enum AuthAttemptStatus {
   success,
@@ -85,7 +87,7 @@ class BarcodeConflictResult {
 }
 
 class DatabaseHelper {
-  static const int dbVersion = 8;
+  static const int dbVersion = 9;
   static final DatabaseHelper instance = DatabaseHelper._init();
   static Database? _database;
   static String? _testDbPath;
@@ -325,6 +327,7 @@ class DatabaseHelper {
     String definition,
   ) async {
     final cols = await db.rawQuery('PRAGMA table_info($table)');
+    if (cols.isEmpty) return;
     final exists = cols.any((c) => c['name'] == columnName);
     if (!exists) {
       await db.execute('ALTER TABLE $table ADD COLUMN $columnName $definition');
@@ -691,6 +694,342 @@ class DatabaseHelper {
 
     if (oldVersion < 8) {
       await _applyV8Upgrade(db);
+    }
+    if (oldVersion < 9) {
+      await _applyV9Upgrade(db, isMigratingExistingData: true);
+    }
+  }
+
+  /// V9 migration: Per-cashier accountability, mixed/split payment breakdown,
+  /// approval-tracked cash expenses, investigation-first discrepancy cases,
+  /// staged deposits/repayments, and SHA-256 linked evidence photos.
+  /// Legacy v1-v8 rows remain intact without synthetic sessions or fake attribution.
+  Future<void> _applyV9Upgrade(
+    DatabaseExecutor db, {
+    bool isMigratingExistingData = false,
+  }) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS transaction_payments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        transaction_id INTEGER NOT NULL,
+        payment_method TEXT NOT NULL,
+        amount REAL NOT NULL DEFAULT 0.0,
+        tendered_amount REAL NOT NULL DEFAULT 0.0,
+        change_amount REAL NOT NULL DEFAULT 0.0,
+        reference_no TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (transaction_id) REFERENCES transactions (id) ON DELETE CASCADE
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_trx_payments_trx ON transaction_payments (transaction_id)',
+    );
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS cashier_accountability_sessions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_code TEXT NOT NULL UNIQUE,
+        cashier_id INTEGER NOT NULL,
+        cashier_name TEXT NOT NULL,
+        terminal_id TEXT NOT NULL DEFAULT 'ADMIN',
+        shift_id INTEGER,
+        cash_register_id INTEGER,
+        branch_name TEXT NOT NULL DEFAULT 'Cabang Utama',
+        storage_type TEXT NOT NULL DEFAULT 'cash_box',
+        storage_label TEXT NOT NULL DEFAULT 'Cash Box / Dompet',
+        opened_at TEXT NOT NULL,
+        closed_at TEXT,
+        session_state TEXT NOT NULL DEFAULT 'open',
+        opening_cash REAL NOT NULL DEFAULT 0.0,
+        cash_sales_net REAL NOT NULL DEFAULT 0.0,
+        other_cash_in REAL NOT NULL DEFAULT 0.0,
+        admin_cash_topup REAL NOT NULL DEFAULT 0.0,
+        non_cash_sales_total REAL NOT NULL DEFAULT 0.0,
+        cash_refunds REAL NOT NULL DEFAULT 0.0,
+        approved_cash_expenses REAL NOT NULL DEFAULT 0.0,
+        unverified_cash_expenses REAL NOT NULL DEFAULT 0.0,
+        recognized_expected_cash REAL NOT NULL DEFAULT 0.0,
+        provisional_expected_after_unverified REAL NOT NULL DEFAULT 0.0,
+        cashier_counted_cash REAL,
+        cashier_reported_deposit REAL NOT NULL DEFAULT 0.0,
+        admin_verified_deposit REAL NOT NULL DEFAULT 0.0,
+        recognized_difference REAL NOT NULL DEFAULT 0.0,
+        deposit_status TEXT NOT NULL DEFAULT 'unsubmitted',
+        discrepancy_status TEXT NOT NULL DEFAULT 'none',
+        settlement_status TEXT NOT NULL DEFAULT 'unsettled',
+        close_idempotency_key TEXT,
+        notes TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (shift_id) REFERENCES shifts (id) ON DELETE SET NULL,
+        FOREIGN KEY (cash_register_id) REFERENCES cash_registers (id) ON DELETE SET NULL
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_acct_sessions_cashier_state ON cashier_accountability_sessions (cashier_id, session_state, opened_at)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_acct_sessions_shift ON cashier_accountability_sessions (shift_id)',
+    );
+    await db.execute(
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_acct_sessions_close_idem ON cashier_accountability_sessions (close_idempotency_key) WHERE close_idempotency_key IS NOT NULL',
+    );
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS evidence_photos (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        photo_uuid TEXT NOT NULL UNIQUE,
+        sha256_hex TEXT NOT NULL,
+        file_path TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL DEFAULT 0,
+        source_origin TEXT NOT NULL DEFAULT 'admin',
+        uploaded_by_id INTEGER NOT NULL DEFAULT 0,
+        uploaded_by_name TEXT NOT NULL DEFAULT '',
+        terminal_id TEXT NOT NULL DEFAULT 'ADMIN',
+        accountability_session_id INTEGER,
+        linked_type TEXT NOT NULL DEFAULT '',
+        linked_id TEXT NOT NULL DEFAULT '',
+        caption TEXT NOT NULL DEFAULT '',
+        idempotency_key TEXT,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (accountability_session_id) REFERENCES cashier_accountability_sessions (id) ON DELETE SET NULL
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_evidence_photos_session ON evidence_photos (accountability_session_id, linked_type)',
+    );
+    await db.execute(
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_evidence_photos_idem ON evidence_photos (idempotency_key) WHERE idempotency_key IS NOT NULL',
+    );
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS cashier_deposits (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        deposit_code TEXT NOT NULL UNIQUE,
+        accountability_session_id INTEGER NOT NULL,
+        cashier_id INTEGER NOT NULL,
+        cashier_name TEXT NOT NULL,
+        shift_id INTEGER,
+        terminal_id TEXT NOT NULL DEFAULT 'ADMIN',
+        deposit_stage TEXT NOT NULL DEFAULT 'partial',
+        reported_amount REAL NOT NULL DEFAULT 0.0,
+        verified_amount REAL,
+        reported_at TEXT NOT NULL,
+        verified_at TEXT,
+        received_by_admin_id INTEGER,
+        received_by_admin_name TEXT NOT NULL DEFAULT '',
+        storage_location TEXT NOT NULL DEFAULT '',
+        custody_holder_name TEXT NOT NULL DEFAULT '',
+        cashier_note TEXT NOT NULL DEFAULT '',
+        admin_note TEXT NOT NULL DEFAULT '',
+        evidence_photo_uuid TEXT NOT NULL DEFAULT '',
+        evidence_photo_path TEXT NOT NULL DEFAULT '',
+        evidence_hash TEXT NOT NULL DEFAULT '',
+        verification_status TEXT NOT NULL DEFAULT 'pending_admin',
+        idempotency_key TEXT,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (accountability_session_id) REFERENCES cashier_accountability_sessions (id) ON DELETE CASCADE
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_cashier_deposits_session ON cashier_deposits (accountability_session_id, verification_status)',
+    );
+    await db.execute(
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_cashier_deposits_idem ON cashier_deposits (idempotency_key) WHERE idempotency_key IS NOT NULL',
+    );
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS cashier_discrepancy_cases (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        case_code TEXT NOT NULL UNIQUE,
+        accountability_session_id INTEGER NOT NULL,
+        cashier_id INTEGER NOT NULL,
+        cashier_name TEXT NOT NULL,
+        discrepancy_type TEXT NOT NULL DEFAULT 'shortage',
+        discrepancy_status TEXT NOT NULL DEFAULT 'under_investigation',
+        settlement_status TEXT NOT NULL DEFAULT 'unsettled',
+        liability_decision TEXT NOT NULL DEFAULT 'pending_review',
+        liability_confirmed INTEGER NOT NULL DEFAULT 0,
+        initial_discrepancy_amount REAL NOT NULL DEFAULT 0.0,
+        recognized_liability_amount REAL NOT NULL DEFAULT 0.0,
+        paid_amount REAL NOT NULL DEFAULT 0.0,
+        adjusted_amount REAL NOT NULL DEFAULT 0.0,
+        remaining_obligation REAL NOT NULL DEFAULT 0.0,
+        investigation_category TEXT NOT NULL DEFAULT 'unknown',
+        investigation_note TEXT NOT NULL DEFAULT '',
+        investigated_by INTEGER,
+        investigated_by_name TEXT NOT NULL DEFAULT '',
+        investigated_at TEXT,
+        adjustment_reason TEXT NOT NULL DEFAULT '',
+        adjusted_by INTEGER,
+        adjusted_by_name TEXT NOT NULL DEFAULT '',
+        adjusted_at TEXT,
+        evidence_photo_uuid TEXT NOT NULL DEFAULT '',
+        evidence_photo_path TEXT NOT NULL DEFAULT '',
+        evidence_hash TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (accountability_session_id) REFERENCES cashier_accountability_sessions (id) ON DELETE CASCADE
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_discrepancy_cases_session ON cashier_discrepancy_cases (accountability_session_id, cashier_id)',
+    );
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS cashier_shortage_payments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        payment_code TEXT NOT NULL UNIQUE,
+        discrepancy_case_id INTEGER NOT NULL,
+        accountability_session_id INTEGER NOT NULL,
+        cashier_id INTEGER NOT NULL,
+        cashier_name TEXT NOT NULL,
+        amount REAL NOT NULL DEFAULT 0.0,
+        payment_method TEXT NOT NULL DEFAULT 'tunai',
+        submitted_by_user_id INTEGER NOT NULL DEFAULT 0,
+        submitted_by_name TEXT NOT NULL DEFAULT '',
+        submitted_at TEXT NOT NULL,
+        confirmation_status TEXT NOT NULL DEFAULT 'pending_admin',
+        confirmed_by_admin_id INTEGER,
+        confirmed_by_admin_name TEXT NOT NULL DEFAULT '',
+        confirmed_at TEXT,
+        evidence_photo_uuid TEXT NOT NULL DEFAULT '',
+        evidence_photo_path TEXT NOT NULL DEFAULT '',
+        evidence_hash TEXT NOT NULL DEFAULT '',
+        note TEXT NOT NULL DEFAULT '',
+        idempotency_key TEXT,
+        FOREIGN KEY (discrepancy_case_id) REFERENCES cashier_discrepancy_cases (id) ON DELETE CASCADE,
+        FOREIGN KEY (accountability_session_id) REFERENCES cashier_accountability_sessions (id) ON DELETE CASCADE
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_shortage_payments_case ON cashier_shortage_payments (discrepancy_case_id, accountability_session_id)',
+    );
+    await db.execute(
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_shortage_payments_idem ON cashier_shortage_payments (idempotency_key) WHERE idempotency_key IS NOT NULL',
+    );
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS cashier_accountability_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        accountability_session_id INTEGER NOT NULL,
+        event_type TEXT NOT NULL,
+        actor_user_id INTEGER NOT NULL DEFAULT 0,
+        actor_name TEXT NOT NULL DEFAULT '',
+        confirmer_user_id INTEGER,
+        confirmer_name TEXT NOT NULL DEFAULT '',
+        reference_type TEXT NOT NULL DEFAULT '',
+        reference_id TEXT NOT NULL DEFAULT '',
+        amount REAL NOT NULL DEFAULT 0.0,
+        note TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (accountability_session_id) REFERENCES cashier_accountability_sessions (id) ON DELETE CASCADE
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_acct_events_session ON cashier_accountability_events (accountability_session_id, created_at)',
+    );
+
+    final hasTransactions = await _tableExists(db, 'transactions');
+    if (hasTransactions) {
+      await _addColumnIfMissing(db, 'transactions', 'cash_amount', 'REAL NOT NULL DEFAULT 0.0');
+      await _addColumnIfMissing(db, 'transactions', 'qris_amount', 'REAL NOT NULL DEFAULT 0.0');
+      await _addColumnIfMissing(db, 'transactions', 'transfer_amount', 'REAL NOT NULL DEFAULT 0.0');
+      await _addColumnIfMissing(db, 'transactions', 'kasbon_amount', 'REAL NOT NULL DEFAULT 0.0');
+      await _addColumnIfMissing(db, 'transactions', 'payment_breakdown_json', "TEXT NOT NULL DEFAULT ''");
+      await _addColumnIfMissing(db, 'transactions', 'accountability_session_id', 'INTEGER');
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_trx_acct_session ON transactions (accountability_session_id)',
+      );
+    }
+
+    final hasCashFlows = await _tableExists(db, 'cash_flows');
+    if (hasCashFlows) {
+      await _addColumnIfMissing(db, 'cash_flows', 'cashier_id', 'INTEGER');
+      await _addColumnIfMissing(db, 'cash_flows', 'accountability_session_id', 'INTEGER');
+      await _addColumnIfMissing(
+        db,
+        'cash_flows',
+        'approval_status',
+        "TEXT NOT NULL DEFAULT 'legacy_pre_v9'",
+      );
+      await _addColumnIfMissing(db, 'cash_flows', 'approved_by', 'INTEGER');
+      await _addColumnIfMissing(db, 'cash_flows', 'approved_by_name', "TEXT NOT NULL DEFAULT ''");
+      await _addColumnIfMissing(db, 'cash_flows', 'approved_at', 'TEXT');
+      await _addColumnIfMissing(db, 'cash_flows', 'rejection_reason', "TEXT NOT NULL DEFAULT ''");
+      await _addColumnIfMissing(db, 'cash_flows', 'evidence_photo_uuid', "TEXT NOT NULL DEFAULT ''");
+      await _addColumnIfMissing(db, 'cash_flows', 'evidence_photo_path', "TEXT NOT NULL DEFAULT ''");
+      await _addColumnIfMissing(db, 'cash_flows', 'evidence_hash', "TEXT NOT NULL DEFAULT ''");
+      await _addColumnIfMissing(db, 'cash_flows', 'idempotency_key', 'TEXT');
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_cash_flows_acct_session ON cash_flows (accountability_session_id, approval_status)',
+      );
+      await db.execute(
+        'CREATE UNIQUE INDEX IF NOT EXISTS idx_cash_flows_idem ON cash_flows (idempotency_key) WHERE idempotency_key IS NOT NULL',
+      );
+    }
+
+    if (await _tableExists(db, 'return_orders')) {
+      await _addColumnIfMissing(db, 'return_orders', 'accountability_session_id', 'INTEGER');
+    }
+    if (await _tableExists(db, 'transaction_voids')) {
+      await _addColumnIfMissing(db, 'transaction_voids', 'accountability_session_id', 'INTEGER');
+    }
+    if (await _tableExists(db, 'customer_debt_payments')) {
+      await _addColumnIfMissing(db, 'customer_debt_payments', 'cashier_id', 'INTEGER');
+      await _addColumnIfMissing(db, 'customer_debt_payments', 'accountability_session_id', 'INTEGER');
+    }
+
+    if (isMigratingExistingData) {
+      // Deterministic payment method breakdown backfill ONLY (never fabricate missing sessions/cashiers/deposits)
+      if (hasTransactions) {
+        await db.execute('''
+          UPDATE transactions
+          SET cash_amount = MAX(0.0, MIN(grand_total, grand_total - COALESCE(credit_used, 0.0)))
+          WHERE payment_method = 'tunai'
+            AND COALESCE(payment_breakdown_json, '') = ''
+            AND cash_amount = 0.0
+            AND qris_amount = 0.0
+            AND transfer_amount = 0.0
+            AND kasbon_amount = 0.0
+        ''');
+        await db.execute('''
+          UPDATE transactions
+          SET qris_amount = MAX(0.0, MIN(grand_total, grand_total - COALESCE(credit_used, 0.0)))
+          WHERE payment_method = 'qris'
+            AND COALESCE(payment_breakdown_json, '') = ''
+            AND cash_amount = 0.0
+            AND qris_amount = 0.0
+            AND transfer_amount = 0.0
+            AND kasbon_amount = 0.0
+        ''');
+        await db.execute('''
+          UPDATE transactions
+          SET transfer_amount = MAX(0.0, MIN(grand_total, grand_total - COALESCE(credit_used, 0.0)))
+          WHERE payment_method = 'transfer'
+            AND COALESCE(payment_breakdown_json, '') = ''
+            AND cash_amount = 0.0
+            AND qris_amount = 0.0
+            AND transfer_amount = 0.0
+            AND kasbon_amount = 0.0
+        ''');
+        await db.execute('''
+          UPDATE transactions
+          SET kasbon_amount = MAX(0.0, MIN(grand_total, grand_total - COALESCE(credit_used, 0.0)))
+          WHERE payment_method = 'kasbon'
+            AND COALESCE(payment_breakdown_json, '') = ''
+            AND cash_amount = 0.0
+            AND qris_amount = 0.0
+            AND transfer_amount = 0.0
+            AND kasbon_amount = 0.0
+        ''');
+      }
+      if (hasCashFlows) {
+        await db.execute('''
+          UPDATE cash_flows
+          SET approval_status = 'legacy_pre_v9'
+          WHERE approval_status IS NULL OR TRIM(approval_status) = ''
+        ''');
+      }
     }
   }
 
@@ -1938,6 +2277,7 @@ class DatabaseHelper {
     await _applyV6Upgrade(db);
     await _applyV7Upgrade(db);
     await _applyV8Upgrade(db);
+    await _applyV9Upgrade(db);
     await _seedInitialData(db);
   }
 
@@ -3326,8 +3666,34 @@ class DatabaseHelper {
   }
 
   // ================= TRANSACTIONS & SHIFT SYNC =================
-  Future<void> _ensureSufficientShiftCash(Transaction txn, int? shiftId, double amount) async {
+  Future<void> _ensureSufficientShiftCash(
+    Transaction txn,
+    int? shiftId,
+    double amount, {
+    int? accountabilitySessionId,
+  }) async {
     if (amount <= 0) return;
+    if (shiftId == null && accountabilitySessionId != null) {
+      final acctRows = await txn.query(
+        'cashier_accountability_sessions',
+        where: 'id = ?',
+        whereArgs: [accountabilitySessionId],
+        limit: 1,
+      );
+      if (acctRows.isEmpty) {
+        throw StateError('Data sesi kasir aktif tidak ditemukan.');
+      }
+      final acct = CashierAccountabilitySessionModel.fromMap(acctRows.first);
+      if (!acct.isOpen) {
+        throw StateError('Sesi kasir sudah ditutup dan tidak dapat digunakan untuk transaksi kas.');
+      }
+      if (acct.remainingRecognizedToDeposit + 0.001 < amount) {
+        throw StateError(
+          'Saldo kas yang diakui pada sesi ${acct.sessionCode} tidak mencukupi (Tersedia: Rp ${acct.remainingRecognizedToDeposit.toInt()}, Dibutuhkan: Rp ${amount.toInt()}).',
+        );
+      }
+      return;
+    }
     if (shiftId == null) {
       throw StateError('Shift kasir harus dibuka sebelum mengeluarkan uang tunai dari laci.');
     }
@@ -3346,11 +3712,37 @@ class DatabaseHelper {
     }
   }
 
+  Future<int?> _resolveOpenAccountabilityIdTxn(
+    Transaction txn, {
+    int? requestedId,
+    int? cashierId,
+  }) async {
+    if (requestedId != null) {
+      final rows = await txn.query(
+        'cashier_accountability_sessions',
+        columns: ['id'],
+        where: "id = ? AND session_state = 'open'",
+        whereArgs: [requestedId],
+        limit: 1,
+      );
+      if (rows.isNotEmpty) return (rows.first['id'] as num).toInt();
+    }
+    if (cashierId != null && cashierId > 0) {
+      final open = await CashierAccountabilityDao.getOpenSessionForCashierTxn(
+        txn,
+        cashierId,
+      );
+      return open?.id;
+    }
+    return null;
+  }
+
   Future<int> insertTransaction(
     TransactionModel trx, {
     int? shiftId,
     String? terminalId,
     int? cashRegisterId,
+    int? accountabilitySessionId,
   }) async {
     final db = await database;
     final targetShiftId = shiftId ?? trx.shiftId;
@@ -3370,48 +3762,98 @@ class DatabaseHelper {
         }
       }
 
-      // 1. Strict Shift Enforcement
-      if (targetShiftId == null) {
+      // 1. Shift / Personal Accountability Session Enforcement
+      final reqAcctId = accountabilitySessionId ?? trx.accountabilitySessionId;
+      CashierAccountabilitySessionModel? openPersonalAcct;
+      if (reqAcctId != null) {
+        final acctRows = await txn.query(
+          'cashier_accountability_sessions',
+          where: "id = ? AND session_state = 'open'",
+          whereArgs: [reqAcctId],
+          limit: 1,
+        );
+        if (acctRows.isNotEmpty) {
+          final cand = CashierAccountabilitySessionModel.fromMap(acctRows.first);
+          if (cand.cashierId == trx.cashierId) {
+            openPersonalAcct = cand;
+          }
+        }
+      }
+      openPersonalAcct ??= await CashierAccountabilityDao.getOpenSessionForCashierTxn(
+        txn,
+        trx.cashierId,
+      );
+
+      if (targetShiftId == null && openPersonalAcct == null) {
         throw StateError('Kasir wajib membuka shift terlebih dahulu sebelum melakukan transaksi.');
       }
-      final shiftRows = await txn.query('shifts', where: 'id = ?', whereArgs: [targetShiftId], limit: 1);
-      if (shiftRows.isEmpty || ShiftModel.fromMap(shiftRows.first).status != 'open') {
-        throw StateError('Shift tidak valid atau sudah ditutup. Silakan buka shift aktif terlebih dahulu.');
-      }
-      final activeShift = ShiftModel.fromMap(shiftRows.first);
 
-      // 1b. Deterministic Cash Register & Assignment Enforcement
-      final effectiveTerminal = (terminalId != null && terminalId.trim().isNotEmpty)
-          ? terminalId.trim()
-          : (trx.terminalId.trim().isNotEmpty ? trx.terminalId.trim() : activeShift.terminalId);
-      final requestedRegId = cashRegisterId ?? trx.cashRegisterId;
-      final authorizedReg = await resolveAuthorizedCashRegisterTxn(
-        txn,
-        cashierId: trx.cashierId,
-        terminalId: effectiveTerminal,
-        requestedRegisterId: requestedRegId,
-      );
-      if (activeShift.cashRegisterId != authorizedReg.id) {
-        throw StateError(
-          'Shift aktif #${activeShift.id} terikat pada laci kas #${activeShift.cashRegisterId}, bukan laci #${authorizedReg.id} (${authorizedReg.registerCode}).',
+      int? effectiveShiftId;
+      late String effectiveTerminal;
+      late int effectiveRegId;
+
+      if (targetShiftId != null) {
+        final shiftRows = await txn.query('shifts', where: 'id = ?', whereArgs: [targetShiftId], limit: 1);
+        if (shiftRows.isEmpty || ShiftModel.fromMap(shiftRows.first).status != 'open') {
+          throw StateError('Shift tidak valid atau sudah ditutup. Silakan buka shift aktif terlebih dahulu.');
+        }
+        final activeShift = ShiftModel.fromMap(shiftRows.first);
+
+        // 1b. Deterministic Cash Register & Assignment Enforcement
+        effectiveTerminal = (terminalId != null && terminalId.trim().isNotEmpty)
+            ? terminalId.trim()
+            : (trx.terminalId.trim().isNotEmpty ? trx.terminalId.trim() : activeShift.terminalId);
+        final requestedRegId = cashRegisterId ?? trx.cashRegisterId;
+        final authorizedReg = await resolveAuthorizedCashRegisterTxn(
+          txn,
+          cashierId: trx.cashierId,
+          terminalId: effectiveTerminal,
+          requestedRegisterId: requestedRegId,
         );
-      }
-      if (activeShift.drawerMode == DrawerMode.individualDrawer &&
-          activeShift.cashierId != trx.cashierId) {
-        throw StateError(
-          'Mode INDIVIDUAL_DRAWER: kasir #${trx.cashierId} (${trx.cashierName}) tidak diizinkan bertransaksi pada shift milik kasir #${activeShift.cashierId} (${activeShift.cashierName}).',
-        );
+        if (activeShift.cashRegisterId != authorizedReg.id) {
+          throw StateError(
+            'Shift aktif #${activeShift.id} terikat pada laci kas #${activeShift.cashRegisterId}, bukan laci #${authorizedReg.id} (${authorizedReg.registerCode}).',
+          );
+        }
+        if (activeShift.drawerMode == DrawerMode.individualDrawer &&
+            activeShift.cashierId != trx.cashierId) {
+          throw StateError(
+            'Mode INDIVIDUAL_DRAWER: kasir #${trx.cashierId} (${trx.cashierName}) tidak diizinkan bertransaksi pada shift milik kasir #${activeShift.cashierId} (${activeShift.cashierName}).',
+          );
+        }
+        effectiveShiftId = targetShiftId;
+        effectiveRegId = authorizedReg.id!;
+      } else {
+        // Hardware-free accountability session mode (cashier may operate independently)
+        if (openPersonalAcct!.shiftId != null) {
+          final linkedShift = await txn.query(
+            'shifts',
+            columns: ['id', 'status'],
+            where: 'id = ?',
+            whereArgs: [openPersonalAcct.shiftId],
+            limit: 1,
+          );
+          if (linkedShift.isNotEmpty && linkedShift.first['status'] == 'open') {
+            effectiveShiftId = (linkedShift.first['id'] as num).toInt();
+          }
+        }
+        effectiveTerminal = (terminalId != null && terminalId.trim().isNotEmpty)
+            ? terminalId.trim()
+            : (trx.terminalId.trim().isNotEmpty ? trx.terminalId.trim() : openPersonalAcct.terminalId);
+        effectiveRegId = cashRegisterId ?? openPersonalAcct.cashRegisterId ?? trx.cashRegisterId;
       }
 
       // 2. Strict Registered Customer Rule for Kasbon or Saldo Kredit
-      final needsRegisteredCust = trx.paymentMethod == 'kasbon' ||
+      final bool hasKasbonComponent =
+          trx.paymentMethod == 'kasbon' || (trx.paymentMethod == 'campuran' && trx.kasbonAmount > 0.001);
+      final needsRegisteredCust = hasKasbonComponent ||
           trx.paymentMethod == 'saldo_kredit' ||
           trx.creditUsed > 0;
       String resolvedCustomerName = trx.customerName;
       if (needsRegisteredCust) {
         if (trx.customerId == null) {
           throw StateError(
-            trx.paymentMethod == 'kasbon'
+            hasKasbonComponent
                 ? 'Kasbon hanya diperbolehkan untuk pelanggan yang sudah terdaftar.'
                 : 'Penggunaan Saldo Kredit hanya diperbolehkan untuk pelanggan yang sudah terdaftar.',
           );
@@ -3481,16 +3923,122 @@ class DatabaseHelper {
           ? (branchRows.first['value'] ?? 'Cabang Utama').toString()
           : 'Cabang Utama';
 
+      final remainingDue = (trx.grandTotal - normalizedCreditUsed).clamp(0.0, double.infinity);
+      double cashAmt = 0.0;
+      double qrisAmt = 0.0;
+      double transferAmt = 0.0;
+      double kasbonAmt = 0.0;
+      if (trx.paymentMethod == 'campuran') {
+        cashAmt = trx.cashAmount.clamp(0.0, double.infinity);
+        qrisAmt = trx.qrisAmount.clamp(0.0, double.infinity);
+        transferAmt = trx.transferAmount.clamp(0.0, double.infinity);
+        kasbonAmt = trx.kasbonAmount.clamp(0.0, double.infinity);
+        final partSum = cashAmt + qrisAmt + transferAmt + kasbonAmt;
+        if ((partSum - remainingDue).abs() > 1.0) {
+          throw StateError(
+            'Rincian pembayaran campuran (Rp ${partSum.toInt()}) tidak sesuai dengan sisa tagihan (Rp ${remainingDue.toInt()}).',
+          );
+        }
+      } else if (trx.paymentMethod == 'tunai') {
+        cashAmt = remainingDue;
+      } else if (trx.paymentMethod == 'qris') {
+        qrisAmt = remainingDue;
+      } else if (trx.paymentMethod == 'transfer') {
+        transferAmt = remainingDue;
+      } else if (trx.paymentMethod == 'kasbon') {
+        kasbonAmt = remainingDue;
+      }
+
+      final existingRefs = <String, String>{};
+      for (final b in trx.paymentBreakdown) {
+        final m = (b['method'] ?? '').toString();
+        final r = (b['reference_no'] ?? '').toString().trim();
+        if (m.isNotEmpty && r.isNotEmpty) existingRefs[m] = r;
+      }
+      final breakdownEntries = <Map<String, dynamic>>[];
+      if (normalizedCreditUsed > 0.001) {
+        breakdownEntries.add({
+          'method': 'saldo_kredit',
+          'amount': normalizedCreditUsed,
+          if (existingRefs['saldo_kredit'] != null) 'reference_no': existingRefs['saldo_kredit'],
+        });
+      }
+      if (cashAmt > 0.001) {
+        final tendered = trx.amountPaid >= cashAmt ? trx.amountPaid : cashAmt + trx.changeAmount;
+        breakdownEntries.add({
+          'method': 'tunai',
+          'amount': cashAmt,
+          'tendered': tendered,
+          'change': trx.changeAmount,
+        });
+      }
+      if (qrisAmt > 0.001) {
+        breakdownEntries.add({
+          'method': 'qris',
+          'amount': qrisAmt,
+          if (existingRefs['qris'] != null) 'reference_no': existingRefs['qris'],
+        });
+      }
+      if (transferAmt > 0.001) {
+        breakdownEntries.add({
+          'method': 'transfer',
+          'amount': transferAmt,
+          if (existingRefs['transfer'] != null) 'reference_no': existingRefs['transfer'],
+        });
+      }
+      if (kasbonAmt > 0.001) {
+        breakdownEntries.add({
+          'method': 'kasbon',
+          'amount': kasbonAmt,
+          if (trx.paymentMethod == 'kasbon' && trx.amountPaid > 0.001) 'dp_tunai': trx.amountPaid,
+        });
+      }
+      final breakdownJson = jsonEncode(breakdownEntries);
+
+      final resolvedAcct = await CashierAccountabilityDao.resolveOrCreateActiveSessionTxn(
+        txn,
+        cashierId: trx.cashierId,
+        cashierName: trx.cashierName,
+        terminalId: effectiveTerminal,
+        shiftId: effectiveShiftId,
+        cashRegisterId: effectiveRegId,
+        requestedSessionId: reqAcctId,
+      );
+
       final trxMap = trx.toMap();
-      trxMap['shift_id'] = targetShiftId;
+      if (effectiveShiftId != null) {
+        trxMap['shift_id'] = effectiveShiftId;
+      } else {
+        trxMap.remove('shift_id');
+      }
+      trxMap['accountability_session_id'] = resolvedAcct.id;
       trxMap['terminal_id'] = effectiveTerminal;
-      trxMap['cash_register_id'] = authorizedReg.id;
+      trxMap['cash_register_id'] = effectiveRegId;
+      trxMap['cash_amount'] = cashAmt;
+      trxMap['qris_amount'] = qrisAmt;
+      trxMap['transfer_amount'] = transferAmt;
+      trxMap['kasbon_amount'] = kasbonAmt;
+      trxMap['payment_breakdown_json'] = breakdownJson;
       if (cleanIdemKey != null && cleanIdemKey.isNotEmpty) {
         trxMap['idempotency_key'] = cleanIdemKey;
       }
       trxMap['credit_used'] = normalizedCreditUsed;
+      trxMap['customer_name'] = resolvedCustomerName;
       if (trx.customerId != null) trxMap['customer_id'] = trx.customerId;
       final trxId = await txn.insert('transactions', trxMap);
+
+      final trxNowIso = trx.date.toIso8601String();
+      for (final pb in breakdownEntries) {
+        await txn.insert('transaction_payments', {
+          'transaction_id': trxId,
+          'payment_method': pb['method'],
+          'amount': (pb['amount'] as num).toDouble(),
+          'tendered_amount': (pb['tendered'] as num?)?.toDouble() ?? (pb['amount'] as num).toDouble(),
+          'change_amount': (pb['change'] as num?)?.toDouble() ?? 0.0,
+          'reference_no': (pb['reference_no'] ?? '').toString(),
+          'created_at': trxNowIso,
+        });
+      }
 
       for (final item in trx.items) {
         await txn.insert('transaction_items', {
@@ -3615,39 +4163,45 @@ class DatabaseHelper {
           userName: trx.cashierName,
           note: 'Dipakai belanja Nota #${trx.invoiceNumber}',
         );
-        await txn.rawUpdate(
-          'UPDATE shifts SET total_sales_credit = total_sales_credit + ? WHERE id = ?',
-          [normalizedCreditUsed, targetShiftId],
-        );
+        if (effectiveShiftId != null) {
+          await txn.rawUpdate(
+            'UPDATE shifts SET total_sales_credit = total_sales_credit + ? WHERE id = ?',
+            [normalizedCreditUsed, effectiveShiftId],
+          );
+        }
       }
 
-      // 5. Sync active shift sales totals for remaining net due after credit
-      final remainingDue = (trx.grandTotal - normalizedCreditUsed).clamp(0.0, double.infinity);
-      if (trx.paymentMethod == 'tunai' && remainingDue > 0) {
-        await txn.rawUpdate(
-          'UPDATE shifts SET total_sales_cash = total_sales_cash + ? WHERE id = ?',
-          [remainingDue, targetShiftId],
-        );
-      } else if (trx.paymentMethod == 'qris' && remainingDue > 0) {
-        await txn.rawUpdate(
-          'UPDATE shifts SET total_sales_qris = total_sales_qris + ? WHERE id = ?',
-          [remainingDue, targetShiftId],
-        );
-      } else if (trx.paymentMethod == 'transfer' && remainingDue > 0) {
-        await txn.rawUpdate(
-          'UPDATE shifts SET total_sales_transfer = total_sales_transfer + ? WHERE id = ?',
-          [remainingDue, targetShiftId],
-        );
-      } else if (trx.paymentMethod == 'kasbon' && remainingDue > 0) {
-        await txn.rawUpdate(
-          'UPDATE shifts SET total_sales_kasbon = total_sales_kasbon + ? WHERE id = ?',
-          [remainingDue, targetShiftId],
-        );
-        if (trx.amountPaid > 0) {
+      // 5. Sync active shift sales totals for remaining net due after credit (handles single & campuran)
+      if (effectiveShiftId != null) {
+        if (cashAmt > 0.001) {
           await txn.rawUpdate(
-            'UPDATE shifts SET total_cash_in = total_cash_in + ? WHERE id = ?',
-            [trx.amountPaid, targetShiftId],
+            'UPDATE shifts SET total_sales_cash = total_sales_cash + ? WHERE id = ?',
+            [cashAmt, effectiveShiftId],
           );
+        }
+        if (qrisAmt > 0.001) {
+          await txn.rawUpdate(
+            'UPDATE shifts SET total_sales_qris = total_sales_qris + ? WHERE id = ?',
+            [qrisAmt, effectiveShiftId],
+          );
+        }
+        if (transferAmt > 0.001) {
+          await txn.rawUpdate(
+            'UPDATE shifts SET total_sales_transfer = total_sales_transfer + ? WHERE id = ?',
+            [transferAmt, effectiveShiftId],
+          );
+        }
+        if (kasbonAmt > 0.001) {
+          await txn.rawUpdate(
+            'UPDATE shifts SET total_sales_kasbon = total_sales_kasbon + ? WHERE id = ?',
+            [kasbonAmt, effectiveShiftId],
+          );
+          if (trx.paymentMethod == 'kasbon' && trx.amountPaid > 0) {
+            await txn.rawUpdate(
+              'UPDATE shifts SET total_cash_in = total_cash_in + ? WHERE id = ?',
+              [trx.amountPaid, effectiveShiftId],
+            );
+          }
         }
       }
 
@@ -3656,7 +4210,7 @@ class DatabaseHelper {
         final dueDate = DateTime.now().add(const Duration(days: 30));
         final debtId = await txn.insert('customer_debts', {
           'customer_id': trx.customerId,
-          'customer_name': trx.customerName,
+          'customer_name': resolvedCustomerName,
           'customer_phone': trx.customerPhone,
           'invoice_number': trx.invoiceNumber,
           'total_debt': remainingDue,
@@ -3671,17 +4225,21 @@ class DatabaseHelper {
           await txn.insert('customer_debt_payments', {
             'debt_id': debtId,
             'customer_id': trx.customerId,
+            'cashier_id': trx.cashierId,
+            'accountability_session_id': resolvedAcct.id,
             'amount': trx.amountPaid,
             'payment_method': 'tunai',
-            'shift_id': targetShiftId,
+            'shift_id': effectiveShiftId,
             'cashier_name': trx.cashierName,
             'date': trx.date.toIso8601String(),
             'note': 'DP / Uang Muka Kasbon #${trx.invoiceNumber}',
           });
           await txn.insert('cash_flows', {
-            'shift_id': targetShiftId,
+            'shift_id': effectiveShiftId,
+            'cashier_id': trx.cashierId,
+            'accountability_session_id': resolvedAcct.id,
             'terminal_id': effectiveTerminal,
-            'cash_register_id': authorizedReg.id,
+            'cash_register_id': effectiveRegId,
             'type': 'in',
             'category': 'DP Kasbon',
             'amount': trx.amountPaid,
@@ -3690,11 +4248,33 @@ class DatabaseHelper {
             'source_type': 'kasbon_bayar',
             'source_id': trx.invoiceNumber,
             'is_internal_transfer': 0,
-            'note': 'DP Kasbon ${trx.customerName} (#${trx.invoiceNumber})',
+            'approval_status': CashFlowApprovalStatus.approved,
+            'approved_by': trx.cashierId,
+            'approved_by_name': trx.cashierName,
+            'approved_at': trx.date.toIso8601String(),
+            'note': 'DP Kasbon $resolvedCustomerName (#${trx.invoiceNumber})',
             'date': trx.date.toIso8601String(),
             'cashier_name': trx.cashierName,
           });
         }
+      } else if (trx.paymentMethod == 'campuran' && kasbonAmt > 0.001) {
+        final dueDate = DateTime.now().add(const Duration(days: 30));
+        await txn.insert('customer_debts', {
+          'customer_id': trx.customerId,
+          'customer_name': resolvedCustomerName,
+          'customer_phone': trx.customerPhone,
+          'invoice_number': trx.invoiceNumber,
+          'total_debt': kasbonAmt,
+          'paid_debt': 0.0,
+          'transaction_date': trx.date.toIso8601String(),
+          'due_date': dueDate.toIso8601String(),
+          'last_payment_date': null,
+          'note': '${trx.note} [Sisa Kasbon Campuran]'.trim(),
+        });
+      }
+
+      if (resolvedAcct.id != null) {
+        await CashierAccountabilityDao.recalculateSessionTotalsTxn(txn, resolvedAcct.id!);
       }
 
       return trxId;
@@ -3706,12 +4286,14 @@ class DatabaseHelper {
     int? shiftId,
     String? terminalId,
     int? cashRegisterId,
+    int? accountabilitySessionId,
   }) async {
     final trxId = await insertTransaction(
       trx,
       shiftId: shiftId,
       terminalId: terminalId,
       cashRegisterId: cashRegisterId,
+      accountabilitySessionId: accountabilitySessionId,
     );
     final ids = trx.items.where((i) => !i.isService).map((i) => i.productId).toSet().toList();
     onMultiDeviceEvent?.call('stock_updated', {
@@ -3776,9 +4358,9 @@ class DatabaseHelper {
           AND rs.method = 'tunai'
       ''', [trxId]);
       final alreadyReturnedCash = (returnedCashRows.first['ret_cash'] as num?)?.toDouble() ?? 0.0;
-      final netDue = (trx.grandTotal - trx.creditUsed).clamp(0.0, double.infinity);
-      final refundableCash = (effectiveVoidType == VoidTypes.postPaymentReversal && trx.paymentMethod == 'tunai')
-          ? (netDue - alreadyReturnedCash).clamp(0.0, netDue)
+      final netCashPortion = trx.netCashCollected;
+      final refundableCash = effectiveVoidType == VoidTypes.postPaymentReversal
+          ? (netCashPortion - alreadyReturnedCash).clamp(0.0, netCashPortion)
           : 0.0;
 
       // Determine settlement shift strictly
@@ -3809,20 +4391,48 @@ class DatabaseHelper {
         }
       }
 
-      final bool isSameOpenOrigShift =
-          origShift != null && origShift.isOpen && settlementShift != null && settlementShift.id == origShift.id;
+      final actingCashierId = voidedBy ?? trx.cashierId;
+      final openActorAcctId = await _resolveOpenAccountabilityIdTxn(
+        txn,
+        cashierId: actingCashierId,
+      );
+      final bool origAcctOpen = trx.accountabilitySessionId != null &&
+          (await txn.query(
+            'cashier_accountability_sessions',
+            columns: ['id'],
+            where: "id = ? AND session_state = 'open'",
+            whereArgs: [trx.accountabilitySessionId],
+            limit: 1,
+          ))
+              .isNotEmpty;
+      final int? settlementAcctId = openActorAcctId ?? (origAcctOpen ? trx.accountabilitySessionId : null);
 
-      // CRITICAL: Closed-shift cash reversal MUST be held/blocked if no valid open settlement shift exists!
+      final bool isSameOpenOrigShift =
+          (origShift != null && origShift.isOpen && settlementShift != null && settlementShift.id == origShift.id) ||
+              (origShift == null &&
+                  trx.accountabilitySessionId != null &&
+                  origAcctOpen &&
+                  settlementShift == null);
+
+      // CRITICAL: Closed-shift cash reversal MUST be held/blocked if no valid open settlement shift exists
+      // (unless original trx was created hardware-free and settles in an open accountability session)!
       if (!isSameOpenOrigShift &&
           effectiveVoidType == VoidTypes.postPaymentReversal &&
-          trx.paymentMethod == 'tunai' &&
           refundableCash > 0.001) {
-        if (settlementShift == null || !settlementShift.isOpen) {
+        if (settlementShift != null && settlementShift.isOpen) {
+          await _ensureSufficientShiftCash(txn, settlementShift.id, refundableCash);
+        } else if (origShift == null && settlementAcctId != null) {
+          await _ensureSufficientShiftCash(
+            txn,
+            null,
+            refundableCash,
+            accountabilitySessionId: settlementAcctId,
+          );
+        } else {
           throw StateError(
             'Tidak ada shift aktif yang sah untuk refund tunai Nota #${trx.invoiceNumber}. Refund tunai ditahan hingga ada shift kasir terbuka.',
           );
         }
-        await _ensureSufficientShiftCash(txn, settlementShift.id, refundableCash);
       }
 
       // 1. Restore unreturned inventory safely
@@ -3925,43 +4535,51 @@ class DatabaseHelper {
       int? cashFlowId;
 
       if (isSameOpenOrigShift) {
-        // Void inside the SAME open shift: adjust live open shift totals consistently
-        final targetShiftId = origShift.id!;
-        if (trx.creditUsed > 0) {
-          await txn.rawUpdate(
-            'UPDATE shifts SET total_sales_credit = MAX(0, total_sales_credit - ?) WHERE id = ?',
-            [trx.creditUsed, targetShiftId],
-          );
-        }
-        if (trx.paymentMethod == 'tunai' && netDue > 0) {
-          await txn.rawUpdate(
-            'UPDATE shifts SET total_sales_cash = MAX(0, total_sales_cash - ?) WHERE id = ?',
-            [netDue, targetShiftId],
-          );
-        } else if (trx.paymentMethod == 'qris' && netDue > 0) {
-          await txn.rawUpdate(
-            'UPDATE shifts SET total_sales_qris = MAX(0, total_sales_qris - ?) WHERE id = ?',
-            [netDue, targetShiftId],
-          );
-        } else if (trx.paymentMethod == 'transfer' && netDue > 0) {
-          await txn.rawUpdate(
-            'UPDATE shifts SET total_sales_transfer = MAX(0, total_sales_transfer - ?) WHERE id = ?',
-            [netDue, targetShiftId],
-          );
-        } else if (trx.paymentMethod == 'kasbon' && netDue > 0) {
-          await txn.rawUpdate(
-            'UPDATE shifts SET total_sales_kasbon = MAX(0, total_sales_kasbon - ?) WHERE id = ?',
-            [netDue, targetShiftId],
-          );
+        // Void inside the SAME open shift/session: adjust live open totals consistently (handles single & campuran)
+        final targetShiftId = origShift?.id;
+        if (targetShiftId != null) {
+          if (trx.creditUsed > 0) {
+            await txn.rawUpdate(
+              'UPDATE shifts SET total_sales_credit = MAX(0, total_sales_credit - ?) WHERE id = ?',
+              [trx.creditUsed, targetShiftId],
+            );
+          }
+          if (trx.netCashCollected > 0.001) {
+            await txn.rawUpdate(
+              'UPDATE shifts SET total_sales_cash = MAX(0, total_sales_cash - ?) WHERE id = ?',
+              [trx.netCashCollected, targetShiftId],
+            );
+          }
+          if (trx.effectiveQrisAmount > 0.001) {
+            await txn.rawUpdate(
+              'UPDATE shifts SET total_sales_qris = MAX(0, total_sales_qris - ?) WHERE id = ?',
+              [trx.effectiveQrisAmount, targetShiftId],
+            );
+          }
+          if (trx.effectiveTransferAmount > 0.001) {
+            await txn.rawUpdate(
+              'UPDATE shifts SET total_sales_transfer = MAX(0, total_sales_transfer - ?) WHERE id = ?',
+              [trx.effectiveTransferAmount, targetShiftId],
+            );
+          }
+          if (trx.effectiveKasbonAmount > 0.001) {
+            await txn.rawUpdate(
+              'UPDATE shifts SET total_sales_kasbon = MAX(0, total_sales_kasbon - ?) WHERE id = ?',
+              [trx.effectiveKasbonAmount, targetShiftId],
+            );
+          }
         }
       } else if (effectiveVoidType == VoidTypes.postPaymentReversal) {
         // CLOSED original shift (or cross-shift void): NEVER touch closed original shift!
-        if (trx.paymentMethod == 'tunai' && refundableCash > 0.001 && settlementShift?.id != null) {
+        if (refundableCash > 0.001 &&
+            (settlementShift?.id != null || settlementAcctId != null)) {
           cashFlowId = await _insertCashFlowInTxn(
             txn,
-            shiftId: settlementShift!.id,
-            terminalId: settlementShift.terminalId,
-            cashRegisterId: settlementShift.cashRegisterId,
+            shiftId: settlementShift?.id,
+            cashierId: actingCashierId,
+            accountabilitySessionId: settlementAcctId,
+            terminalId: settlementShift?.terminalId ?? effectiveTerm,
+            cashRegisterId: settlementShift?.cashRegisterId ?? trx.cashRegisterId,
             type: 'out',
             category: 'Refund Void Nota Shift Tertutup',
             amount: refundableCash,
@@ -3972,31 +4590,57 @@ class DatabaseHelper {
             note: 'Refund tunai void Nota #${trx.invoiceNumber} (shift asal #${trx.shiftId ?? "-"}): ${reason.trim()}',
             cashierName: effectiveVoidedByName,
           );
-          await txn.rawUpdate(
-            'UPDATE shifts SET total_return_cash = total_return_cash + ? WHERE id = ?',
-            [refundableCash, settlementShift.id],
-          );
-        } else if ((trx.paymentMethod == 'qris' || trx.paymentMethod == 'transfer') && netDue > 0.001) {
-          cashFlowId = await _insertCashFlowInTxn(
+          if (settlementShift?.id != null) {
+            await txn.rawUpdate(
+              'UPDATE shifts SET total_return_cash = total_return_cash + ? WHERE id = ?',
+              [refundableCash, settlementShift!.id],
+            );
+          }
+        }
+        if (trx.effectiveQrisAmount > 0.001) {
+          final qCf = await _insertCashFlowInTxn(
             txn,
             shiftId: null,
+            cashierId: actingCashierId,
+            accountabilitySessionId: settlementAcctId,
             terminalId: effectiveTerm,
             cashRegisterId: settlementShift?.cashRegisterId ?? trx.cashRegisterId,
             type: 'out',
             category: 'Reversal Void Non-Tunai',
-            amount: netDue,
-            paymentMethod: trx.paymentMethod,
-            accountName: trx.paymentMethod == 'transfer' ? 'Rekening Bank' : 'QRIS / E-Wallet',
+            amount: trx.effectiveQrisAmount,
+            paymentMethod: 'qris',
+            accountName: 'QRIS / E-Wallet',
             sourceType: 'void_reversal',
             sourceId: trx.invoiceNumber,
-            note: 'Reversal non-tunai void Nota #${trx.invoiceNumber}: ${reason.trim()}',
+            note: 'Reversal QRIS void Nota #${trx.invoiceNumber}: ${reason.trim()}',
             cashierName: effectiveVoidedByName,
           );
+          cashFlowId ??= qCf;
+        }
+        if (trx.effectiveTransferAmount > 0.001) {
+          final tCf = await _insertCashFlowInTxn(
+            txn,
+            shiftId: null,
+            cashierId: actingCashierId,
+            accountabilitySessionId: settlementAcctId,
+            terminalId: effectiveTerm,
+            cashRegisterId: settlementShift?.cashRegisterId ?? trx.cashRegisterId,
+            type: 'out',
+            category: 'Reversal Void Non-Tunai',
+            amount: trx.effectiveTransferAmount,
+            paymentMethod: 'transfer',
+            accountName: 'Rekening Bank',
+            sourceType: 'void_reversal',
+            sourceId: trx.invoiceNumber,
+            note: 'Reversal transfer void Nota #${trx.invoiceNumber}: ${reason.trim()}',
+            cashierName: effectiveVoidedByName,
+          );
+          cashFlowId ??= tCf;
         }
       }
 
       // 4. Preserve debt payment history cleanly if a kasbon transaction is voided
-      if (trx.paymentMethod == 'kasbon') {
+      if (trx.paymentMethod == 'kasbon' || trx.effectiveKasbonAmount > 0.001) {
         final debtRows = await txn.query(
           'customer_debts',
           where: 'invoice_number = ?',
@@ -4023,7 +4667,7 @@ class DatabaseHelper {
           : (trx.paymentMethod == 'kasbon' ? 'kasbon_cancel' : trx.paymentMethod);
       final double recordedRefundAmount = effectiveVoidType == VoidTypes.prePaymentVoid
           ? 0.0
-          : (trx.paymentMethod == 'tunai' ? refundableCash : netDue);
+          : (trx.paymentMethod == 'tunai' ? refundableCash : (refundableCash + trx.effectiveQrisAmount + trx.effectiveTransferAmount));
 
       final voidModel = TransactionVoidModel(
         originalTransactionId: trxId,
@@ -4043,7 +4687,18 @@ class DatabaseHelper {
         settlementTerminalId: effectiveTerm,
         cashFlowId: cashFlowId,
       );
-      return await txn.insert('transaction_voids', voidModel.toMap());
+      final voidMap = voidModel.toMap();
+      if (settlementAcctId != null) {
+        voidMap['accountability_session_id'] = settlementAcctId;
+      }
+      final voidRowId = await txn.insert('transaction_voids', voidMap);
+      if (trx.accountabilitySessionId != null && origAcctOpen) {
+        await CashierAccountabilityDao.recalculateSessionTotalsTxn(txn, trx.accountabilitySessionId!);
+      }
+      if (settlementAcctId != null && settlementAcctId != trx.accountabilitySessionId) {
+        await CashierAccountabilityDao.recalculateSessionTotalsTxn(txn, settlementAcctId);
+      }
+      return voidRowId;
     });
   }
 
@@ -4258,7 +4913,23 @@ class DatabaseHelper {
     return name.isNotEmpty && name != 'pelanggan umum';
   }
 
-  Future<void> _ensureOpenShiftTxn(Transaction txn, int? shiftId) async {
+  Future<void> _ensureOpenShiftTxn(
+    Transaction txn,
+    int? shiftId, {
+    int? accountabilitySessionId,
+  }) async {
+    if (shiftId == null && accountabilitySessionId != null) {
+      final acctRows = await txn.query(
+        'cashier_accountability_sessions',
+        columns: ['session_state'],
+        where: 'id = ?',
+        whereArgs: [accountabilitySessionId],
+        limit: 1,
+      );
+      if (acctRows.isNotEmpty && acctRows.first['session_state'] == 'open') {
+        return;
+      }
+    }
     if (shiftId == null) {
       throw StateError('Shift kasir harus terbuka untuk memproses mutasi uang tunai laci.');
     }
@@ -4271,6 +4942,8 @@ class DatabaseHelper {
   Future<int> _insertCashFlowInTxn(
     Transaction txn, {
     int? shiftId,
+    int? cashierId,
+    int? accountabilitySessionId,
     String? terminalId,
     int? cashRegisterId,
     required String type,
@@ -4282,6 +4955,7 @@ class DatabaseHelper {
     required String sourceId,
     required String note,
     required String cashierName,
+    String approvalStatus = CashFlowApprovalStatus.approved,
   }) async {
     String resolvedTerm = (terminalId != null && terminalId.trim().isNotEmpty) ? terminalId.trim() : 'ADMIN';
     int resolvedReg = cashRegisterId ?? 1;
@@ -4298,8 +4972,12 @@ class DatabaseHelper {
         resolvedReg = cashRegisterId ?? ((sRows.first['cash_register_id'] as num?)?.toInt() ?? 1);
       }
     }
+    final nowIso = DateTime.now().toIso8601String();
     return await txn.insert('cash_flows', {
       'shift_id': shiftId,
+      if (cashierId != null) 'cashier_id': cashierId,
+      if (accountabilitySessionId != null)
+        'accountability_session_id': accountabilitySessionId,
       'terminal_id': resolvedTerm,
       'cash_register_id': resolvedReg,
       'type': type,
@@ -4310,8 +4988,14 @@ class DatabaseHelper {
       'source_type': sourceType,
       'source_id': sourceId,
       'is_internal_transfer': 0,
+      'approval_status': approvalStatus,
+      if (approvalStatus == CashFlowApprovalStatus.approved) ...{
+        if (cashierId != null) 'approved_by': cashierId,
+        'approved_by_name': cashierName,
+        'approved_at': nowIso,
+      },
       'note': note,
-      'date': DateTime.now().toIso8601String(),
+      'date': nowIso,
       'cashier_name': cashierName,
     });
   }
@@ -4323,6 +5007,7 @@ class DatabaseHelper {
     required String method,
     required double amount,
     required int? shiftId,
+    int? accountabilitySessionId,
     required int? resolvedCustomerId,
     required String resolvedCustomerName,
     String? excessFallbackMethod,
@@ -4333,7 +5018,12 @@ class DatabaseHelper {
 
     switch (method) {
       case RefundMethods.tunai:
-        await _ensureSufficientShiftCash(txn, shiftId, amount);
+        await _ensureSufficientShiftCash(
+          txn,
+          shiftId,
+          amount,
+          accountabilitySessionId: accountabilitySessionId,
+        );
         int? settlementRegId;
         if (shiftId != null) {
           final sRows = await txn.query(
@@ -4350,6 +5040,8 @@ class DatabaseHelper {
         final cfId = await _insertCashFlowInTxn(
           txn,
           shiftId: shiftId,
+          cashierId: ret.cashierId,
+          accountabilitySessionId: accountabilitySessionId,
           cashRegisterId: settlementRegId,
           type: 'out',
           category: '$labelPrefix Penjualan',
@@ -4389,6 +5081,8 @@ class DatabaseHelper {
         final cfId = await _insertCashFlowInTxn(
           txn,
           shiftId: null,
+          cashierId: ret.cashierId,
+          accountabilitySessionId: accountabilitySessionId,
           type: 'out',
           category: '$labelPrefix Transfer',
           amount: amount,
@@ -4419,6 +5113,8 @@ class DatabaseHelper {
         final cfId = await _insertCashFlowInTxn(
           txn,
           shiftId: null,
+          cashierId: ret.cashierId,
+          accountabilitySessionId: accountabilitySessionId,
           type: 'out',
           category: '$labelPrefix QRIS/E-Wallet',
           amount: amount,
@@ -4751,6 +5447,11 @@ class DatabaseHelper {
       final double differenceAmount =
           ret.refundMethod == RefundMethods.tukarBarang ? (effectiveExchangeTotal - effectiveReturnTotal) : 0.0;
 
+      final settlementAcctId = await _resolveOpenAccountabilityIdTxn(
+        txn,
+        cashierId: ret.cashierId,
+      );
+
       // Insert parent return_orders row
       final insertMap = ReturnOrderModel(
         returnNumber: ret.returnNumber,
@@ -4771,6 +5472,9 @@ class DatabaseHelper {
         differencePaymentMethod: ret.differencePaymentMethod,
         idempotencyKey: idem,
       ).toMap();
+      if (settlementAcctId != null) {
+        insertMap['accountability_session_id'] = settlementAcctId;
+      }
       final retId = await txn.insert('return_orders', insertMap);
 
       // Process returned item records & inventory movements FIRST (so same-SKU restock precedes exchange_out cleanly)
@@ -4892,10 +5596,16 @@ class DatabaseHelper {
           final payDiffMethod =
               ret.differencePaymentMethod.trim().isNotEmpty ? ret.differencePaymentMethod.trim() : RefundMethods.tunai;
           if (payDiffMethod == RefundMethods.tunai) {
-            await _ensureOpenShiftTxn(txn, shiftId);
+            await _ensureOpenShiftTxn(
+              txn,
+              shiftId,
+              accountabilitySessionId: settlementAcctId,
+            );
             final cfId = await _insertCashFlowInTxn(
               txn,
               shiftId: shiftId,
+              cashierId: ret.cashierId,
+              accountabilitySessionId: settlementAcctId,
               type: 'in',
               category: 'Selisih Tukar Barang',
               amount: differenceAmount,
@@ -4906,10 +5616,12 @@ class DatabaseHelper {
               note: 'Tambahan bayar tukar barang #${ret.returnNumber} (Nota #${ret.invoiceNumber})',
               cashierName: ret.cashierName,
             );
-            await txn.rawUpdate(
-              'UPDATE shifts SET total_cash_in = total_cash_in + ? WHERE id = ?',
-              [differenceAmount, shiftId],
-            );
+            if (shiftId != null) {
+              await txn.rawUpdate(
+                'UPDATE shifts SET total_cash_in = total_cash_in + ? WHERE id = ?',
+                [differenceAmount, shiftId],
+              );
+            }
             await txn.insert('return_settlements', {
               'return_order_id': retId,
               'settlement_type': 'tukar_bayar_selisih',
@@ -4933,6 +5645,8 @@ class DatabaseHelper {
             final cfId = await _insertCashFlowInTxn(
               txn,
               shiftId: null,
+              cashierId: ret.cashierId,
+              accountabilitySessionId: settlementAcctId,
               type: 'in',
               category: 'Selisih Tukar Barang ($pm)',
               amount: differenceAmount,
@@ -5000,6 +5714,7 @@ class DatabaseHelper {
             method: diffOutMethod,
             amount: refundDiff,
             shiftId: shiftId,
+            accountabilitySessionId: settlementAcctId,
             resolvedCustomerId: resolvedCustomerId,
             resolvedCustomerName: resolvedCustomerName,
             labelPrefix: 'Selisih Tukar Lebih Murah',
@@ -5013,10 +5728,15 @@ class DatabaseHelper {
           method: ret.refundMethod,
           amount: effectiveReturnTotal,
           shiftId: shiftId,
+          accountabilitySessionId: settlementAcctId,
           resolvedCustomerId: resolvedCustomerId,
           resolvedCustomerName: resolvedCustomerName,
           excessFallbackMethod: ret.differencePaymentMethod,
         );
+      }
+
+      if (settlementAcctId != null) {
+        await CashierAccountabilityDao.recalculateSessionTotalsTxn(txn, settlementAcctId);
       }
 
       return retId;
@@ -5107,6 +5827,7 @@ class DatabaseHelper {
 
       // 3. Reverse financial settlements
       final nowIso = DateTime.now().toIso8601String();
+      final voidAcctId = await _resolveOpenAccountabilityIdTxn(txn, cashierId: userId);
       for (final st in ro.settlements) {
         if (st.amount <= 0.001) continue;
         if (st.direction == 'credit_issued') {
@@ -5172,10 +5893,12 @@ class DatabaseHelper {
         } else if (st.direction == 'out_to_customer') {
           final targetShiftId = shiftId ?? st.shiftId;
           if (st.method == RefundMethods.tunai) {
-            await _ensureOpenShiftTxn(txn, targetShiftId);
+            await _ensureOpenShiftTxn(txn, targetShiftId, accountabilitySessionId: voidAcctId);
             await _insertCashFlowInTxn(
               txn,
               shiftId: targetShiftId,
+              cashierId: userId,
+              accountabilitySessionId: voidAcctId,
               type: 'in',
               category: 'Pembalikan Refund Retur Void',
               amount: st.amount,
@@ -5203,6 +5926,8 @@ class DatabaseHelper {
             await _insertCashFlowInTxn(
               txn,
               shiftId: null,
+              cashierId: userId,
+              accountabilitySessionId: voidAcctId,
               type: 'in',
               category: 'Pembalikan Refund Non-Tunai Void',
               amount: st.amount,
@@ -5217,10 +5942,17 @@ class DatabaseHelper {
         } else if (st.direction == 'in_from_customer') {
           final targetShiftId = shiftId ?? st.shiftId;
           if (st.method == RefundMethods.tunai) {
-            await _ensureSufficientShiftCash(txn, targetShiftId, st.amount);
+            await _ensureSufficientShiftCash(
+              txn,
+              targetShiftId,
+              st.amount,
+              accountabilitySessionId: voidAcctId,
+            );
             await _insertCashFlowInTxn(
               txn,
               shiftId: targetShiftId,
+              cashierId: userId,
+              accountabilitySessionId: voidAcctId,
               type: 'out',
               category: 'Pembalikan Selisih Tukar Void',
               amount: st.amount,
@@ -5242,6 +5974,8 @@ class DatabaseHelper {
             await _insertCashFlowInTxn(
               txn,
               shiftId: null,
+              cashierId: userId,
+              accountabilitySessionId: voidAcctId,
               type: 'out',
               category: 'Pembalikan Selisih Tukar Non-Tunai Void',
               amount: st.amount,
@@ -5254,6 +5988,10 @@ class DatabaseHelper {
             );
           }
         }
+      }
+
+      if (voidAcctId != null) {
+        await CashierAccountabilityDao.recalculateSessionTotalsTxn(txn, voidAcctId);
       }
 
       // 4. Mark return_order voided (immutable history kept intact)
@@ -5678,7 +6416,16 @@ class DatabaseHelper {
       shiftMap['terminal_id'] = cleanTerm;
       shiftMap['cash_register_id'] = authReg.id;
       shiftMap['drawer_mode'] = drawerMode;
-      return await txn.insert('shifts', shiftMap);
+      final newShiftId = await txn.insert('shifts', shiftMap);
+      await CashierAccountabilityDao.resolveOrCreateActiveSessionTxn(
+        txn,
+        cashierId: shift.cashierId,
+        cashierName: shift.cashierName,
+        terminalId: cleanTerm,
+        shiftId: newShiftId,
+        cashRegisterId: authReg.id,
+      );
+      return newShiftId;
     });
   }
 
@@ -5818,10 +6565,28 @@ class DatabaseHelper {
   Future<int> insertCashFlow(CashFlowModel flow) async {
     final db = await database;
     return await db.transaction((txn) async {
-      if (flow.isOut && flow.paymentMethod == 'tunai' && flow.accountName == 'Laci Kasir') {
-        await _ensureSufficientShiftCash(txn, flow.shiftId, flow.amount);
+      final resolvedAcctId = flow.isInternalTransfer
+          ? flow.accountabilitySessionId
+          : await _resolveOpenAccountabilityIdTxn(
+              txn,
+              requestedId: flow.accountabilitySessionId,
+              cashierId: flow.cashierId,
+            );
+      if (flow.isOut &&
+          flow.isApprovedOrLegacy &&
+          flow.paymentMethod == 'tunai' &&
+          flow.accountName == 'Laci Kasir') {
+        await _ensureSufficientShiftCash(
+          txn,
+          flow.shiftId,
+          flow.amount,
+          accountabilitySessionId: resolvedAcctId,
+        );
       }
       final flowMap = flow.toMap();
+      if (resolvedAcctId != null) {
+        flowMap['accountability_session_id'] = resolvedAcctId;
+      }
       if (flow.shiftId != null) {
         final sRows = await txn.query(
           'shifts',
@@ -5840,7 +6605,10 @@ class DatabaseHelper {
         }
       }
       final id = await txn.insert('cash_flows', flowMap);
-      if (flow.shiftId != null && flow.paymentMethod == 'tunai' && flow.accountName == 'Laci Kasir') {
+      if (flow.shiftId != null &&
+          flow.isApprovedOrLegacy &&
+          flow.paymentMethod == 'tunai' &&
+          flow.accountName == 'Laci Kasir') {
         if (flow.isIn) {
           await txn.rawUpdate(
             'UPDATE shifts SET total_cash_in = total_cash_in + ? WHERE id = ?',
@@ -5852,6 +6620,11 @@ class DatabaseHelper {
             [flow.amount, flow.shiftId],
           );
         }
+      }
+      if (resolvedAcctId != null &&
+          !flow.isInternalTransfer &&
+          flow.paymentMethod == 'tunai') {
+        await CashierAccountabilityDao.recalculateSessionTotalsTxn(txn, resolvedAcctId);
       }
       return id;
     });
@@ -5884,21 +6657,28 @@ class DatabaseHelper {
     final startIso = startBoundary.toIso8601String();
     final endIso = endBoundary.toIso8601String();
 
-    // Opening cash balance prior to startBoundary (from shifts starting cash + cash sales + cash_in - cash_out - cash_returns)
+    // Opening cash balance prior to startBoundary (from shifts starting cash + cash sales + cash_in - cash_out)
     final prevShiftStartRes = await db.rawQuery(
       'SELECT COALESCE(SUM(starting_cash), 0) as s FROM shifts WHERE start_time < ?',
       [startIso],
     );
-    final prevSalesCashRes = await db.rawQuery(
-      "SELECT COALESCE(SUM(MAX(0, grand_total - COALESCE(credit_used, 0))), 0) as s FROM transactions WHERE status != 'voided' AND payment_method = 'tunai' AND date < ?",
-      [startIso],
-    );
+    final prevSalesCashRes = await db.rawQuery('''
+      SELECT COALESCE(SUM(
+        CASE
+          WHEN payment_method = 'tunai' AND COALESCE(cash_amount, 0) = 0 AND COALESCE(payment_breakdown_json, '') = ''
+            THEN MAX(0, grand_total - COALESCE(credit_used, 0))
+          ELSE COALESCE(cash_amount, 0)
+        END
+      ), 0) as s
+      FROM transactions
+      WHERE status != 'voided' AND date < ?
+    ''', [startIso]);
     final prevCashInRes = await db.rawQuery(
-      "SELECT COALESCE(SUM(amount), 0) as s FROM cash_flows WHERE type = 'in' AND payment_method = 'tunai' AND date < ?",
+      "SELECT COALESCE(SUM(amount), 0) as s FROM cash_flows WHERE type = 'in' AND payment_method = 'tunai' AND COALESCE(approval_status, 'legacy_pre_v9') IN ('approved', 'legacy_pre_v9') AND date < ?",
       [startIso],
     );
     final prevCashOutRes = await db.rawQuery(
-      "SELECT COALESCE(SUM(amount), 0) as s FROM cash_flows WHERE type = 'out' AND payment_method = 'tunai' AND date < ?",
+      "SELECT COALESCE(SUM(amount), 0) as s FROM cash_flows WHERE type = 'out' AND payment_method = 'tunai' AND COALESCE(approval_status, 'legacy_pre_v9') IN ('approved', 'legacy_pre_v9') AND date < ?",
       [startIso],
     );
 
@@ -5946,14 +6726,17 @@ class DatabaseHelper {
     double totalSalesNonCash = 0.0;
     for (final row in txInRange) {
       final t = TransactionModel.fromMap(row);
-      final netCashOrBank = (t.grandTotal - t.creditUsed).clamp(0.0, t.grandTotal);
-      if (t.paymentMethod == 'tunai' && netCashOrBank > 0) {
-        totalSalesCash += netCashOrBank;
+      final cashPart = t.netCashCollected;
+      final qrisPart = t.effectiveQrisAmount;
+      final transferPart = t.effectiveTransferAmount;
+      final mixNoteSuffix = t.paymentMethod == 'campuran' ? ' [Campuran]' : '';
+      if (cashPart > 0.001) {
+        totalSalesCash += cashPart;
         entries.add({
           'date': t.date,
           'type': 'in',
-          'category': 'Penjualan Tunai',
-          'amount': netCashOrBank,
+          'category': 'Penjualan Tunai$mixNoteSuffix',
+          'amount': cashPart,
           'paymentMethod': 'tunai',
           'accountName': 'Laci Kasir',
           'sourceType': 'penjualan',
@@ -5963,21 +6746,41 @@ class DatabaseHelper {
               ? 'Nota #${t.invoiceNumber} (${t.customerName}) - Potong Kredit Rp ${t.creditUsed.toInt()}'
               : 'Nota #${t.invoiceNumber} (${t.customerName})',
           'isInternalTransfer': false,
+          'approvalStatus': CashFlowApprovalStatus.approved,
         });
-      } else if ((t.paymentMethod == 'qris' || t.paymentMethod == 'transfer') && netCashOrBank > 0) {
-        totalSalesNonCash += netCashOrBank;
+      }
+      if (qrisPart > 0.001) {
+        totalSalesNonCash += qrisPart;
         entries.add({
           'date': t.date,
           'type': 'in',
-          'category': 'Penjualan ${t.paymentMethod.toUpperCase()}',
-          'amount': netCashOrBank,
-          'paymentMethod': t.paymentMethod,
-          'accountName': t.paymentMethod == 'qris' ? 'QRIS' : 'Rekening Bank',
+          'category': 'Penjualan QRIS$mixNoteSuffix',
+          'amount': qrisPart,
+          'paymentMethod': 'qris',
+          'accountName': 'QRIS',
           'sourceType': 'penjualan',
           'sourceId': t.invoiceNumber,
           'cashierName': t.cashierName,
           'note': 'Nota #${t.invoiceNumber} (${t.customerName})',
           'isInternalTransfer': false,
+          'approvalStatus': CashFlowApprovalStatus.approved,
+        });
+      }
+      if (transferPart > 0.001) {
+        totalSalesNonCash += transferPart;
+        entries.add({
+          'date': t.date,
+          'type': 'in',
+          'category': 'Penjualan TRANSFER$mixNoteSuffix',
+          'amount': transferPart,
+          'paymentMethod': 'transfer',
+          'accountName': 'Rekening Bank',
+          'sourceType': 'penjualan',
+          'sourceId': t.invoiceNumber,
+          'cashierName': t.cashierName,
+          'note': 'Nota #${t.invoiceNumber} (${t.customerName})',
+          'isInternalTransfer': false,
+          'approvalStatus': CashFlowApprovalStatus.approved,
         });
       }
     }
@@ -5998,9 +6801,47 @@ class DatabaseHelper {
     double totalInternalTransfers = 0.0;
     double cashInDrawerRange = totalShiftModal + totalSalesCash;
     double cashOutDrawerRange = 0.0;
+    int unverifiedPendingExpensesCount = 0;
+    double unverifiedPendingExpensesTotal = 0.0;
 
     for (final row in cfRows) {
       final f = CashFlowModel.fromMap(row);
+      if (f.isRejected) {
+        entries.add({
+          'date': f.date,
+          'type': f.type,
+          'category': '${f.category} [DITOLAK]',
+          'amount': f.amount,
+          'paymentMethod': f.paymentMethod,
+          'accountName': f.accountName,
+          'sourceType': f.sourceType,
+          'sourceId': f.sourceId,
+          'cashierName': f.cashierName,
+          'note': f.rejectionReason.isNotEmpty ? '${f.note} (Alasan tolak: ${f.rejectionReason})' : f.note,
+          'isInternalTransfer': f.isInternalTransfer,
+          'approvalStatus': f.approvalStatus,
+        });
+        continue;
+      }
+      if (f.isPendingAdmin) {
+        unverifiedPendingExpensesCount++;
+        unverifiedPendingExpensesTotal += f.amount;
+        entries.add({
+          'date': f.date,
+          'type': f.type,
+          'category': '${f.category} [Menunggu Admin]',
+          'amount': f.amount,
+          'paymentMethod': f.paymentMethod,
+          'accountName': f.accountName,
+          'sourceType': f.sourceType,
+          'sourceId': f.sourceId,
+          'cashierName': f.cashierName,
+          'note': '${f.note} [Belum mengurangi kas resmi]'.trim(),
+          'isInternalTransfer': f.isInternalTransfer,
+          'approvalStatus': f.approvalStatus,
+        });
+        continue;
+      }
       if (f.isInternalTransfer) {
         totalInternalTransfers += f.amount;
         if (f.accountName == 'Laci Kasir' && f.paymentMethod == 'tunai') {
@@ -6051,6 +6892,7 @@ class DatabaseHelper {
         'cashierName': f.cashierName,
         'note': f.note,
         'isInternalTransfer': f.isInternalTransfer,
+        'approvalStatus': f.approvalStatus,
       });
     }
 
@@ -6077,6 +6919,8 @@ class DatabaseHelper {
       'totalInternalTransfers': totalInternalTransfers,
       'totalOperationalIn': totalOperationalIn,
       'totalOperationalOut': totalOperationalOut,
+      'unverifiedPendingExpensesCount': unverifiedPendingExpensesCount,
+      'unverifiedPendingExpensesTotal': unverifiedPendingExpensesTotal,
       'entries': entries,
     };
   }
@@ -6372,6 +7216,8 @@ class DatabaseHelper {
     double amountPaid, {
     String paymentMethod = 'tunai',
     int? shiftId,
+    int? cashierId,
+    int? accountabilitySessionId,
     String cashierName = 'Kasir',
     String note = '',
   }) async {
@@ -6388,7 +7234,12 @@ class DatabaseHelper {
       if (actualPayment <= 0) {
         throw StateError('Nominal pembayaran harus lebih dari Rp 0.');
       }
-      if (paymentMethod == 'tunai' && shiftId == null) {
+      final resolvedAcctId = await _resolveOpenAccountabilityIdTxn(
+        txn,
+        requestedId: accountabilitySessionId,
+        cashierId: cashierId,
+      );
+      if (paymentMethod == 'tunai' && shiftId == null && resolvedAcctId == null) {
         throw StateError('Buka shift kasir terlebih dahulu untuk menerima pembayaran kasbon tunai.');
       }
       final newPaid = debt.paidDebt + actualPayment;
@@ -6407,6 +7258,8 @@ class DatabaseHelper {
       await txn.insert('customer_debt_payments', {
         'debt_id': debtId,
         'customer_id': debt.customerId,
+        if (cashierId != null) 'cashier_id': cashierId,
+        if (resolvedAcctId != null) 'accountability_session_id': resolvedAcctId,
         'amount': actualPayment,
         'payment_method': paymentMethod,
         'shift_id': shiftId,
@@ -6417,6 +7270,8 @@ class DatabaseHelper {
 
       await txn.insert('cash_flows', {
         'shift_id': paymentMethod == 'tunai' ? shiftId : null,
+        if (cashierId != null) 'cashier_id': cashierId,
+        if (resolvedAcctId != null) 'accountability_session_id': resolvedAcctId,
         'type': 'in',
         'category': 'Pelunasan Kasbon',
         'amount': actualPayment,
@@ -6425,6 +7280,10 @@ class DatabaseHelper {
         'source_type': 'kasbon_bayar',
         'source_id': debt.invoiceNumber,
         'is_internal_transfer': 0,
+        'approval_status': CashFlowApprovalStatus.approved,
+        if (cashierId != null) 'approved_by': cashierId,
+        'approved_by_name': cashierName,
+        'approved_at': nowIso,
         'note': 'Pelunasan dari ${debt.customerName} (#${debt.invoiceNumber})',
         'date': nowIso,
         'cashier_name': cashierName,
@@ -6435,6 +7294,9 @@ class DatabaseHelper {
           'UPDATE shifts SET total_cash_in = total_cash_in + ? WHERE id = ?',
           [actualPayment, shiftId],
         );
+      }
+      if (resolvedAcctId != null && paymentMethod == 'tunai') {
+        await CashierAccountabilityDao.recalculateSessionTotalsTxn(txn, resolvedAcctId);
       }
     });
   }
@@ -6520,11 +7382,18 @@ class DatabaseHelper {
   Future<int> insertPurchase(
     PurchaseModel purchase, {
     int? shiftId,
+    int? cashierId,
+    int? accountabilitySessionId,
     bool updateProductCostPrice = true,
   }) async {
     final db = await database;
     final targetShiftId = shiftId ?? purchase.shiftId;
     return await db.transaction((txn) async {
+      final resolvedAcctId = await _resolveOpenAccountabilityIdTxn(
+        txn,
+        requestedId: accountabilitySessionId,
+        cashierId: cashierId,
+      );
       final paidSum = purchase.cashPaid + purchase.transferPaid + purchase.creditAmount;
       if ((paidSum - purchase.totalAmount).abs() > 0.01) {
         throw StateError(
@@ -6532,7 +7401,12 @@ class DatabaseHelper {
         );
       }
       if (purchase.cashPaid > 0) {
-        await _ensureSufficientShiftCash(txn, targetShiftId, purchase.cashPaid);
+        await _ensureSufficientShiftCash(
+          txn,
+          targetShiftId,
+          purchase.cashPaid,
+          accountabilitySessionId: resolvedAcctId,
+        );
       }
       if (purchase.transferPaid > 0 && purchase.transferAccount.trim().isEmpty) {
         throw StateError('Pilih atau isi rekening pembayaran untuk komponen transfer.');
@@ -6582,6 +7456,8 @@ class DatabaseHelper {
       if (purchase.cashPaid > 0) {
         await txn.insert('cash_flows', {
           'shift_id': targetShiftId,
+          if (cashierId != null) 'cashier_id': cashierId,
+          if (resolvedAcctId != null) 'accountability_session_id': resolvedAcctId,
           'type': 'out',
           'category': 'Pembelian Stok Tunai',
           'amount': purchase.cashPaid,
@@ -6590,19 +7466,29 @@ class DatabaseHelper {
           'source_type': 'pembelian',
           'source_id': purchase.purchaseNumber,
           'is_internal_transfer': 0,
+          'approval_status': CashFlowApprovalStatus.approved,
+          if (cashierId != null) 'approved_by': cashierId,
+          'approved_by_name': purchase.createdBy,
+          'approved_at': purchase.date.toIso8601String(),
           'note': 'Pembelian #${purchase.purchaseNumber} (${purchase.supplierName})',
           'date': purchase.date.toIso8601String(),
           'cashier_name': purchase.createdBy,
         });
-        await txn.rawUpdate(
-          'UPDATE shifts SET total_cash_out = total_cash_out + ? WHERE id = ?',
-          [purchase.cashPaid, targetShiftId],
-        );
+        if (targetShiftId != null) {
+          await txn.rawUpdate(
+            'UPDATE shifts SET total_cash_out = total_cash_out + ? WHERE id = ?',
+            [purchase.cashPaid, targetShiftId],
+          );
+        }
+        if (resolvedAcctId != null) {
+          await CashierAccountabilityDao.recalculateSessionTotalsTxn(txn, resolvedAcctId);
+        }
       }
 
       if (purchase.transferPaid > 0) {
         await txn.insert('cash_flows', {
           'shift_id': null,
+          if (cashierId != null) 'cashier_id': cashierId,
           'type': 'out',
           'category': 'Pembelian Stok Transfer',
           'amount': purchase.transferPaid,
@@ -6611,6 +7497,7 @@ class DatabaseHelper {
           'source_type': 'pembelian',
           'source_id': purchase.purchaseNumber,
           'is_internal_transfer': 0,
+          'approval_status': CashFlowApprovalStatus.approved,
           'note':
               'Transfer ke ${purchase.supplierName} (#${purchase.purchaseNumber}) Ref: ${purchase.transferRef.isEmpty ? "-" : purchase.transferRef}',
           'date': purchase.date.toIso8601String(),
@@ -6739,6 +7626,8 @@ class DatabaseHelper {
     String accountName = 'Laci Kasir',
     String referenceNumber = '',
     int? shiftId,
+    int? cashierId,
+    int? accountabilitySessionId,
     String paidBy = 'Admin',
     String note = '',
   }) async {
@@ -6753,8 +7642,19 @@ class DatabaseHelper {
       final actualPay = amount > debt.remainingDebt ? debt.remainingDebt : amount;
       if (actualPay <= 0) throw StateError('Nominal pembayaran harus lebih dari Rp 0.');
 
+      final resolvedAcctId = await _resolveOpenAccountabilityIdTxn(
+        txn,
+        requestedId: accountabilitySessionId,
+        cashierId: cashierId,
+      );
+
       if (paymentSource == 'kas_laci') {
-        await _ensureSufficientShiftCash(txn, shiftId, actualPay);
+        await _ensureSufficientShiftCash(
+          txn,
+          shiftId,
+          actualPay,
+          accountabilitySessionId: resolvedAcctId,
+        );
       }
 
       final newPaid = debt.paidDebt + actualPay;
@@ -6786,6 +7686,9 @@ class DatabaseHelper {
 
       await txn.insert('cash_flows', {
         'shift_id': paymentSource == 'kas_laci' ? shiftId : null,
+        if (cashierId != null) 'cashier_id': cashierId,
+        if (paymentSource == 'kas_laci' && resolvedAcctId != null)
+          'accountability_session_id': resolvedAcctId,
         'type': 'out',
         'category': 'Pembayaran Utang Supplier',
         'amount': actualPay,
@@ -6794,6 +7697,10 @@ class DatabaseHelper {
         'source_type': 'utang_supplier_bayar',
         'source_id': debt.purchaseNumber,
         'is_internal_transfer': 0,
+        'approval_status': CashFlowApprovalStatus.approved,
+        if (cashierId != null) 'approved_by': cashierId,
+        'approved_by_name': paidBy,
+        'approved_at': nowIso,
         'note':
             'Bayar utang ${debt.supplierName} (#${debt.purchaseNumber})${referenceNumber.isNotEmpty ? " Ref: $referenceNumber" : ""}',
         'date': nowIso,
@@ -6805,6 +7712,9 @@ class DatabaseHelper {
           'UPDATE shifts SET total_cash_out = total_cash_out + ? WHERE id = ?',
           [actualPay, shiftId],
         );
+      }
+      if (paymentSource == 'kas_laci' && resolvedAcctId != null) {
+        await CashierAccountabilityDao.recalculateSessionTotalsTxn(txn, resolvedAcctId);
       }
     });
   }
@@ -7299,10 +8209,17 @@ class DatabaseHelper {
   Future<int> insertServiceOrder(
     ServiceOrderModel order, {
     int? shiftId,
+    int? cashierId,
+    int? accountabilitySessionId,
     String cashierName = 'Kasir',
   }) async {
     final db = await database;
     return await db.transaction((txn) async {
+      final resolvedAcctId = await _resolveOpenAccountabilityIdTxn(
+        txn,
+        requestedId: accountabilitySessionId,
+        cashierId: cashierId,
+      );
       final id = await txn.insert('service_orders', order.toMap());
       for (final part in order.parts) {
         await txn.insert('service_parts', {
@@ -7325,13 +8242,24 @@ class DatabaseHelper {
       }
 
       if (order.downPayment > 0) {
+        final nowIso = DateTime.now().toIso8601String();
         await txn.insert('cash_flows', {
           'shift_id': shiftId,
+          if (cashierId != null) 'cashier_id': cashierId,
+          if (resolvedAcctId != null) 'accountability_session_id': resolvedAcctId,
           'type': 'in',
           'category': 'DP Servis',
           'amount': order.downPayment,
+          'payment_method': 'tunai',
+          'account_name': 'Laci Kasir',
+          'source_type': 'servis',
+          'source_id': order.ticketNumber,
+          'approval_status': CashFlowApprovalStatus.approved,
+          if (cashierId != null) 'approved_by': cashierId,
+          'approved_by_name': cashierName,
+          'approved_at': nowIso,
           'note': 'DP Servis #${order.ticketNumber} (${order.customerName})',
-          'date': DateTime.now().toIso8601String(),
+          'date': nowIso,
           'cashier_name': cashierName,
         });
         if (shiftId != null) {
@@ -7339,6 +8267,9 @@ class DatabaseHelper {
             'UPDATE shifts SET total_cash_in = total_cash_in + ? WHERE id = ?',
             [order.downPayment, shiftId],
           );
+        }
+        if (resolvedAcctId != null) {
+          await CashierAccountabilityDao.recalculateSessionTotalsTxn(txn, resolvedAcctId);
         }
       }
       return id;
@@ -7458,6 +8389,8 @@ class DatabaseHelper {
     required double amount,
     required String paymentMethod, // 'tunai' | 'qris' | 'transfer'
     int? shiftId,
+    int? cashierId,
+    int? accountabilitySessionId,
     String cashierName = 'Kasir',
   }) async {
     final db = await database;
@@ -7466,12 +8399,18 @@ class DatabaseHelper {
       if (rows.isEmpty) return;
       final order = ServiceOrderModel.fromMap(rows.first);
       final newPaid = order.paidAmount + amount;
+      final resolvedAcctId = await _resolveOpenAccountabilityIdTxn(
+        txn,
+        requestedId: accountabilitySessionId,
+        cashierId: cashierId,
+      );
+      final nowIso = DateTime.now().toIso8601String();
 
       await txn.update(
         'service_orders',
         {
           'paid_amount': newPaid,
-          'updated_at': DateTime.now().toIso8601String(),
+          'updated_at': nowIso,
         },
         where: 'id = ?',
         whereArgs: [orderId],
@@ -7479,11 +8418,24 @@ class DatabaseHelper {
 
       await txn.insert('cash_flows', {
         'shift_id': paymentMethod == 'tunai' ? shiftId : null,
+        if (cashierId != null) 'cashier_id': cashierId,
+        if (paymentMethod == 'tunai' && resolvedAcctId != null)
+          'accountability_session_id': resolvedAcctId,
         'type': 'in',
         'category': 'Pembayaran Servis (${paymentMethod.toUpperCase()})',
         'amount': amount,
+        'payment_method': paymentMethod,
+        'account_name': paymentMethod == 'tunai'
+            ? 'Laci Kasir'
+            : (paymentMethod == 'qris' ? 'QRIS' : 'Rekening Bank'),
+        'source_type': 'servis',
+        'source_id': order.ticketNumber,
+        'approval_status': CashFlowApprovalStatus.approved,
+        if (cashierId != null) 'approved_by': cashierId,
+        'approved_by_name': cashierName,
+        'approved_at': nowIso,
         'note': 'Servis #${order.ticketNumber} (${order.customerName})',
-        'date': DateTime.now().toIso8601String(),
+        'date': nowIso,
         'cashier_name': cashierName,
       });
 
@@ -7504,6 +8456,9 @@ class DatabaseHelper {
             [amount, shiftId],
           );
         }
+      }
+      if (paymentMethod == 'tunai' && resolvedAcctId != null) {
+        await CashierAccountabilityDao.recalculateSessionTotalsTxn(txn, resolvedAcctId);
       }
     });
   }
@@ -7531,7 +8486,12 @@ class DatabaseHelper {
     for (final row in todayTxRows) {
       final trx = TransactionModel.fromMap(row);
       todayRevenue += trx.grandTotal;
-      if (trx.paymentMethod == 'tunai') {
+      if (trx.paymentMethod == 'campuran') {
+        todayCashSales += trx.netCashCollected;
+        todayQrisSales += trx.effectiveQrisAmount;
+        todayOtherSales +=
+            trx.effectiveTransferAmount + trx.effectiveKasbonAmount + trx.creditUsed;
+      } else if (trx.paymentMethod == 'tunai') {
         todayCashSales += trx.grandTotal;
       } else if (trx.paymentMethod == 'qris') {
         todayQrisSales += trx.grandTotal;
@@ -7553,7 +8513,10 @@ class DatabaseHelper {
 
     final expenseRows = await db.rawQuery('''
       SELECT SUM(amount) as total_out FROM cash_flows
-      WHERE type = 'out' AND date >= ? AND date <= ?
+      WHERE type = 'out'
+        AND is_internal_transfer = 0
+        AND COALESCE(approval_status, 'legacy_pre_v9') IN ('approved', 'legacy_pre_v9')
+        AND date >= ? AND date <= ?
     ''', [startOfDay, endOfDay]);
     final todayExpense = (expenseRows.first['total_out'] as num?)?.toDouble() ?? 0.0;
 
@@ -7644,20 +8607,27 @@ class DatabaseHelper {
       final dayKey = '${t.date.year}-${t.date.month.toString().padLeft(2, '0')}-${t.date.day.toString().padLeft(2, '0')}';
       dailyTrend[dayKey] = (dailyTrend[dayKey] ?? 0.0) + t.grandTotal;
 
-      final netCollectedMethod = (t.grandTotal - t.creditUsed).clamp(0.0, t.grandTotal);
-      switch (t.paymentMethod) {
-        case 'tunai':
-          cashSales += netCollectedMethod;
-          break;
-        case 'transfer':
-          transferSales += netCollectedMethod;
-          break;
-        case 'qris':
-          qrisSales += netCollectedMethod;
-          break;
-        case 'kasbon':
-          kasbonSales += netCollectedMethod;
-          break;
+      if (t.paymentMethod == 'campuran') {
+        cashSales += t.netCashCollected;
+        transferSales += t.effectiveTransferAmount;
+        qrisSales += t.effectiveQrisAmount;
+        kasbonSales += t.effectiveKasbonAmount;
+      } else {
+        final netCollectedMethod = (t.grandTotal - t.creditUsed).clamp(0.0, t.grandTotal);
+        switch (t.paymentMethod) {
+          case 'tunai':
+            cashSales += netCollectedMethod;
+            break;
+          case 'transfer':
+            transferSales += netCollectedMethod;
+            break;
+          case 'qris':
+            qrisSales += netCollectedMethod;
+            break;
+          case 'kasbon':
+            kasbonSales += netCollectedMethod;
+            break;
+        }
       }
 
       // Customer breakdown

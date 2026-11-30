@@ -21,8 +21,14 @@ class TransactionModel {
   final String promoName;
   final String promoSnapshotJson;
   final double grandTotal;
-  final String paymentMethod; // 'tunai', 'qris', 'transfer', 'kasbon', 'saldo_kredit'
+  final String paymentMethod; // 'tunai', 'qris', 'transfer', 'kasbon', 'saldo_kredit', 'campuran'
   final double creditUsed;
+  final double cashAmount;
+  final double qrisAmount;
+  final double transferAmount;
+  final double kasbonAmount;
+  final String paymentBreakdownJson;
+  final int? accountabilitySessionId;
   final double amountPaid;
   final double changeAmount;
   final String status; // 'completed', 'voided', 'returned', 'partial_return'
@@ -42,6 +48,7 @@ class TransactionModel {
     this.idempotencyKey,
     this.customerId,
     this.shiftId,
+    this.accountabilitySessionId,
     this.customerName = 'Pelanggan Umum',
     this.customerPhone = '',
     required this.subtotal,
@@ -53,6 +60,11 @@ class TransactionModel {
     required this.grandTotal,
     this.paymentMethod = 'tunai',
     this.creditUsed = 0.0,
+    double? cashAmount,
+    double? qrisAmount,
+    double? transferAmount,
+    double? kasbonAmount,
+    this.paymentBreakdownJson = '',
     required this.amountPaid,
     this.changeAmount = 0.0,
     this.status = 'completed',
@@ -60,8 +72,67 @@ class TransactionModel {
     this.note = '',
     this.printerSnapshotJson = '',
     List<TransactionItemModel>? items,
-  })  : qrCodePayload = qrCodePayload ?? 'TRX|$invoiceNumber|${grandTotal.toInt()}',
+  })  : cashAmount = cashAmount ??
+            (paymentMethod == 'tunai'
+                ? (grandTotal - creditUsed).clamp(0.0, grandTotal)
+                : 0.0),
+        qrisAmount = qrisAmount ??
+            (paymentMethod == 'qris'
+                ? (grandTotal - creditUsed).clamp(0.0, grandTotal)
+                : 0.0),
+        transferAmount = transferAmount ??
+            (paymentMethod == 'transfer'
+                ? (grandTotal - creditUsed).clamp(0.0, grandTotal)
+                : 0.0),
+        kasbonAmount = kasbonAmount ??
+            (paymentMethod == 'kasbon'
+                ? (grandTotal - creditUsed).clamp(0.0, grandTotal)
+                : 0.0),
+        qrCodePayload = qrCodePayload ?? 'TRX|$invoiceNumber|${grandTotal.toInt()}',
         items = items ?? [];
+
+  /// Net physical cash received into cashier custody for this sale (never double-counting change or Kasbon remainder).
+  double get netCashCollected {
+    if (paymentMethod == 'campuran' || paymentBreakdownJson.trim().isNotEmpty) {
+      return cashAmount.clamp(0.0, grandTotal);
+    }
+    if (paymentMethod == 'tunai') {
+      return cashAmount > 0 ? cashAmount : (grandTotal - creditUsed).clamp(0.0, grandTotal);
+    }
+    return 0.0;
+  }
+
+  double get effectiveQrisAmount {
+    if (paymentMethod == 'campuran' || paymentBreakdownJson.trim().isNotEmpty) {
+      return qrisAmount.clamp(0.0, grandTotal);
+    }
+    return paymentMethod == 'qris' ? (grandTotal - creditUsed).clamp(0.0, grandTotal) : 0.0;
+  }
+
+  double get effectiveTransferAmount {
+    if (paymentMethod == 'campuran' || paymentBreakdownJson.trim().isNotEmpty) {
+      return transferAmount.clamp(0.0, grandTotal);
+    }
+    return paymentMethod == 'transfer' ? (grandTotal - creditUsed).clamp(0.0, grandTotal) : 0.0;
+  }
+
+  double get effectiveKasbonAmount {
+    if (paymentMethod == 'campuran' || paymentBreakdownJson.trim().isNotEmpty) {
+      return kasbonAmount.clamp(0.0, grandTotal);
+    }
+    return paymentMethod == 'kasbon' ? (grandTotal - creditUsed).clamp(0.0, grandTotal) : 0.0;
+  }
+
+  List<Map<String, dynamic>> get paymentBreakdown {
+    if (paymentBreakdownJson.trim().isEmpty) return const [];
+    try {
+      final decoded = jsonDecode(paymentBreakdownJson);
+      if (decoded is List) {
+        return decoded.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+      }
+    } catch (_) {}
+    return const [];
+  }
 
   Map<String, dynamic>? get snapshotMap {
     if (printerSnapshotJson.isEmpty) return null;
@@ -98,6 +169,7 @@ class TransactionModel {
       if (idempotencyKey != null && idempotencyKey!.isNotEmpty) 'idempotency_key': idempotencyKey,
       if (customerId != null) 'customer_id': customerId,
       if (shiftId != null) 'shift_id': shiftId,
+      if (accountabilitySessionId != null) 'accountability_session_id': accountabilitySessionId,
       'customer_name': customerName,
       'customer_phone': customerPhone,
       'subtotal': subtotal,
@@ -109,6 +181,11 @@ class TransactionModel {
       'grand_total': grandTotal,
       'payment_method': paymentMethod,
       'credit_used': creditUsed,
+      'cash_amount': cashAmount,
+      'qris_amount': qrisAmount,
+      'transfer_amount': transferAmount,
+      'kasbon_amount': kasbonAmount,
+      'payment_breakdown_json': paymentBreakdownJson,
       'amount_paid': amountPaid,
       'change_amount': changeAmount,
       'status': status,
@@ -131,6 +208,7 @@ class TransactionModel {
       idempotencyKey: map['idempotency_key'] as String?,
       customerId: (map['customer_id'] as num?)?.toInt(),
       shiftId: (map['shift_id'] as num?)?.toInt(),
+      accountabilitySessionId: (map['accountability_session_id'] as num?)?.toInt(),
       customerName: (map['customer_name'] ?? 'Pelanggan Umum').toString(),
       customerPhone: (map['customer_phone'] ?? '').toString(),
       subtotal: (map['subtotal'] as num).toDouble(),
@@ -142,6 +220,11 @@ class TransactionModel {
       grandTotal: (map['grand_total'] as num).toDouble(),
       paymentMethod: (map['payment_method'] ?? 'tunai').toString(),
       creditUsed: (map['credit_used'] as num?)?.toDouble() ?? 0.0,
+      cashAmount: (map['cash_amount'] as num?)?.toDouble(),
+      qrisAmount: (map['qris_amount'] as num?)?.toDouble(),
+      transferAmount: (map['transfer_amount'] as num?)?.toDouble(),
+      kasbonAmount: (map['kasbon_amount'] as num?)?.toDouble(),
+      paymentBreakdownJson: (map['payment_breakdown_json'] ?? '').toString(),
       amountPaid: (map['amount_paid'] as num).toDouble(),
       changeAmount: (map['change_amount'] as num?)?.toDouble() ?? 0.0,
       status: (map['status'] ?? 'completed').toString(),

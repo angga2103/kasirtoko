@@ -246,8 +246,27 @@ class EscPosGenerator {
       if (transaction.creditUsed > 0) {
         _addLine(out, _lr('Potong Kredit', '-${CurrencyHelper.format(transaction.creditUsed)}', charWidth));
       }
-      _addLine(out, _lr('Bayar', CurrencyHelper.format(transaction.amountPaid), charWidth));
-      _addLine(out, _lr('Kembali', CurrencyHelper.format(transaction.changeAmount), charWidth));
+      if (transaction.paymentMethod == 'campuran') {
+        if (transaction.netCashCollected > 0) {
+          _addLine(out, _lr('  Tunai', CurrencyHelper.format(transaction.netCashCollected), charWidth));
+        }
+        if (transaction.effectiveQrisAmount > 0) {
+          _addLine(out, _lr('  QRIS', CurrencyHelper.format(transaction.effectiveQrisAmount), charWidth));
+        }
+        if (transaction.effectiveTransferAmount > 0) {
+          _addLine(out, _lr('  Transfer', CurrencyHelper.format(transaction.effectiveTransferAmount), charWidth));
+        }
+        if (transaction.effectiveKasbonAmount > 0) {
+          _addLine(out, _lr('  Kasbon', CurrencyHelper.format(transaction.effectiveKasbonAmount), charWidth));
+        }
+        if (transaction.netCashCollected > 0) {
+          _addLine(out, _lr('Uang Tunai', CurrencyHelper.format(transaction.amountPaid), charWidth));
+          _addLine(out, _lr('Kembali', CurrencyHelper.format(transaction.changeAmount), charWidth));
+        }
+      } else {
+        _addLine(out, _lr('Bayar', CurrencyHelper.format(transaction.amountPaid), charWidth));
+        _addLine(out, _lr('Kembali', CurrencyHelper.format(transaction.changeAmount), charWidth));
+      }
     }
 
     // Native ESC/POS QR Code (GS ( k)

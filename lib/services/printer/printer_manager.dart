@@ -149,7 +149,7 @@ class PrinterManager {
     }
 
     final shouldOpenDrawer = !isReprint &&
-        transaction.paymentMethod == 'tunai' &&
+        transaction.netCashCollected > 0.001 &&
         (overrideOpenDrawer ?? target.openDrawer);
 
     final adapter = adapterFor(target);
