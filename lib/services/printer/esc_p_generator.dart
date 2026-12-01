@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 import '../../models/customer_debt.dart';
 import '../../models/service_order.dart';
+import '../../models/stock_transfer.dart';
 import '../../models/warehouse_doc.dart';
 import '../../utils/currency_format.dart';
 import '../../utils/date_format.dart';
@@ -162,6 +163,115 @@ class EscPGenerator {
     _line(out, _lr('SISA PEMBAYARAN', CurrencyHelper.format(order.remainingPayment), width));
     out.addAll(_cmdBoldOff);
     _line(out, '=' * width);
+    out.addAll(_cmdFormFeed);
+    return Uint8List.fromList(out);
+  }
+
+  /// Generates 80-column ESC/P byte payload for Inter-Branch Transfer / Internal Usage docs.
+  static Uint8List buildStockTransfer({
+    required StockTransferModel transfer,
+    required String storeName,
+    required String storeAddress,
+    required String storePhone,
+  }) {
+    const width = 80;
+    final out = <int>[];
+    out.addAll(_cmdInit);
+    out.addAll(_cmdBoldOn);
+    _line(
+      out,
+      _lr(
+        storeName.toUpperCase(),
+        TransferTypes.label(transfer.transferType).toUpperCase(),
+        width,
+      ),
+    );
+    out.addAll(_cmdBoldOff);
+    _line(out, _lr(storeAddress, 'No. Dok: ${transfer.docNumber}', width));
+    _line(
+      out,
+      _lr(
+        'Telp: $storePhone',
+        'Status: ${TransferStatuses.label(transfer.status)}',
+        width,
+      ),
+    );
+    _line(out, '=' * width);
+    _line(out, 'Pengirim  : ${transfer.sourceBranchName}');
+    _line(out, 'Tujuan    : ${transfer.targetBranchName}');
+    if (transfer.targetBranchAddress.isNotEmpty) {
+      _line(out, 'Alamat    : ${transfer.targetBranchAddress}');
+    }
+    if (transfer.driverName.isNotEmpty || transfer.vehicleNumber.isNotEmpty) {
+      _line(
+        out,
+        'Pembawa   : ${transfer.driverName} (${transfer.vehicleNumber})',
+      );
+    }
+    _line(
+      out,
+      'Tanggal   : ${DateHelper.formatFull(transfer.createdAt)} | UUID: ${transfer.transferUuid}',
+    );
+    _line(out, '-' * width);
+
+    final isReceiveOrAck = transfer.transferType == TransferTypes.transferIn ||
+        transfer.ackApplied;
+    if (isReceiveOrAck) {
+      _line(
+        out,
+        '${_padRight("NO", 4)} ${_padRight("NAMA BARANG", 34)} ${_padRight("KIRIM", 10)} ${_padRight("TERIMA", 10)} ${_padRight("RSK/HLG", 12)} ${_padRight("SAT", 6)}',
+      );
+    } else {
+      _line(
+        out,
+        '${_padRight("NO", 4)} ${_padRight("NAMA BARANG", 44)} ${_padRight("QTY", 12)} ${_padRight("SATUAN", 16)}',
+      );
+    }
+    _line(out, '-' * width);
+
+    for (var i = 0; i < transfer.items.length; i++) {
+      final item = transfer.items[i];
+      final no = '${i + 1}.';
+      final qtySentStr = item.qtySent == item.qtySent.roundToDouble()
+          ? item.qtySent.toInt().toString()
+          : item.qtySent.toStringAsFixed(1);
+
+      if (isReceiveOrAck) {
+        final goodStr = item.qtyReceivedGood == item.qtyReceivedGood.roundToDouble()
+            ? item.qtyReceivedGood.toInt().toString()
+            : item.qtyReceivedGood.toStringAsFixed(1);
+        final issue = item.qtyDamaged + item.qtyMissing;
+        final issueStr = issue > 0 ? issue.toStringAsFixed(issue == issue.roundToDouble() ? 0 : 1) : '-';
+        _line(
+          out,
+          '${_padRight(no, 4)} ${_padRight(item.productName, 34)} ${_padRight(qtySentStr, 10)} ${_padRight(goodStr, 10)} ${_padRight(issueStr, 12)} ${_padRight(item.unitName, 6)}',
+        );
+      } else {
+        _line(
+          out,
+          '${_padRight(no, 4)} ${_padRight(item.productName, 44)} ${_padRight(qtySentStr, 12)} ${_padRight(item.unitName, 16)}',
+        );
+      }
+    }
+
+    _line(out, '-' * width);
+    if (transfer.note.isNotEmpty) {
+      _line(out, 'Catatan: ${transfer.note}');
+    }
+    if (transfer.discrepancyNote.isNotEmpty) {
+      _line(out, 'Catatan Selisih: ${transfer.discrepancyNote}');
+    }
+    _line(out, '');
+    _line(
+      out,
+      '    Pengirim / Gudang           Pembawa / Ekspedisi             Penerima Cabang',
+    );
+    _line(out, '');
+    _line(out, '');
+    _line(
+      out,
+      '   (_________________)          (_________________)          (_________________)',
+    );
     out.addAll(_cmdFormFeed);
     return Uint8List.fromList(out);
   }

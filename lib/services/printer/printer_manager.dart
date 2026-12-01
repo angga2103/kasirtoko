@@ -3,6 +3,7 @@ import '../../models/customer_debt.dart';
 import '../../models/printer_device.dart';
 import '../../models/receipt_config.dart';
 import '../../models/service_order.dart';
+import '../../models/stock_transfer.dart';
 import '../../models/transaction.dart';
 import '../../models/warehouse_doc.dart';
 import '../document_service.dart';
@@ -359,6 +360,42 @@ class PrinterManager {
       message: isA4StickerGrid
           ? 'Lembar stiker PDF A4 dibuka lewat Print Service.'
           : 'Label stiker PDF dibuka lewat Print Service.',
+    );
+  }
+
+  static Future<PrinterOperationResult> printStockTransfer({
+    required PrinterDeviceModel? printer,
+    required StockTransferModel transfer,
+    required String storeName,
+    required String storeAddress,
+    required String storePhone,
+    String? qrPacketData,
+    String? logoPath,
+  }) async {
+    if (printer != null &&
+        printer.connectionType != PrinterConnectionType.system &&
+        (printer.protocol == PrinterProtocol.escP ||
+            printer.category == PrinterCategory.dotMatrix)) {
+      final bytes = EscPGenerator.buildStockTransfer(
+        transfer: transfer,
+        storeName: storeName,
+        storeAddress: storeAddress,
+        storePhone: storePhone,
+      );
+      return await adapterFor(printer).printRawBytes(bytes);
+    }
+
+    await DocumentService.printStockTransferDoc(
+      transfer: transfer,
+      storeName: storeName,
+      storeAddress: storeAddress,
+      storePhone: storePhone,
+      qrPacketData: qrPacketData,
+      logoPath: logoPath,
+    );
+    return PrinterOperationResult(
+      success: true,
+      message: 'Dokumen Transfer A4 dibuka via Print Service.',
     );
   }
 

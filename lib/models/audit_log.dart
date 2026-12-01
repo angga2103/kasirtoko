@@ -51,7 +51,12 @@ class AuditLogModel {
     }
     if (actionType.contains('pembelian') || actionType.contains('supplier')) return 'Pembelian & Supplier';
     if (actionType.contains('retur')) return 'Retur';
-    if (actionType.contains('stok') || actionType.contains('opname') || actionType.contains('produk')) {
+    if (actionType.contains('stok') ||
+        actionType.contains('opname') ||
+        actionType.contains('produk') ||
+        actionType.contains('transfer') ||
+        actionType.contains('pemakaian_internal') ||
+        actionType.contains('surat_jalan')) {
       return 'Inventori';
     }
     if (actionType.contains('kasbon') || actionType.contains('pelanggan')) return 'Pelanggan & Kasbon';
@@ -144,6 +149,16 @@ class AuditLogModel {
         return 'Konfirmasi Pembayaran Kekurangan Admin';
       case 'unggah_foto_bukti':
         return 'Unggah Foto Bukti SHA-256';
+      case 'transfer_kirim':
+        return 'Kirim Barang ke Cabang';
+      case 'transfer_terima':
+        return 'Terima Barang dari Cabang';
+      case 'transfer_void':
+        return 'Pembatalan Transfer Stok';
+      case 'pemakaian_internal':
+        return 'Pemakaian Internal Stok';
+      case 'surat_jalan':
+        return 'Surat Jalan Pengiriman';
       default:
         return actionType;
     }

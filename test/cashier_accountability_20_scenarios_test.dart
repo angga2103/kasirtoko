@@ -1113,8 +1113,11 @@ void main() {
       );
       expect(await upgraded.getVersion(), DatabaseHelper.dbVersion);
 
-      // Verify pre-v9 backup exists
-      expect(File(p.join(tmpDir.path, 'legacy_v8_pre_v9_backup.db')).existsSync(), isTrue);
+      // Verify pre-migration backup exists
+      expect(
+        File(p.join(tmpDir.path, 'legacy_v8_pre_v${DatabaseHelper.dbVersion}_backup.db')).existsSync(),
+        isTrue,
+      );
 
       // Verify NO synthetic history fabricated!
       final legacyTx = await upgraded.query('transactions', where: "invoice_number = 'INV-LEGACY-001'");

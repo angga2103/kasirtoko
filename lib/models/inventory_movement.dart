@@ -12,6 +12,10 @@ class MovementTypes {
   static const String purchaseIn = 'purchase_in';
   static const String purchaseVoidOut = 'purchase_void_out';
   static const String opnameAdjust = 'opname_adjust';
+  static const String transferOut = 'transfer_out';
+  static const String transferIn = 'transfer_in';
+  static const String transferVoidReverse = 'transfer_void_reverse';
+  static const String internalOut = 'internal_out';
 
   static String label(String type) {
     switch (type) {
@@ -41,6 +45,14 @@ class MovementTypes {
         return 'Void Pembelian';
       case opnameAdjust:
         return 'Penyesuaian Stok Opname';
+      case transferOut:
+        return 'Kirim Cabang (Keluar)';
+      case transferIn:
+        return 'Terima Cabang (Masuk)';
+      case transferVoidReverse:
+        return 'Pembatalan Transfer Stok';
+      case internalOut:
+        return 'Pemakaian Internal';
       default:
         return type;
     }

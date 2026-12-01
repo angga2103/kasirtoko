@@ -1,12 +1,15 @@
+import 'dart:typed_data';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 import '../models/customer_debt.dart';
 import '../models/service_order.dart';
+import '../models/stock_transfer.dart';
 import '../models/warehouse_doc.dart';
 import '../utils/currency_format.dart';
 import '../utils/date_format.dart';
 import 'printer/esc_pos_image_helper.dart';
+import 'transfer_packet_service.dart';
 
 class DocumentService {
   static Future<pw.MemoryImage?> _loadLogo(String? logoPath) async {
@@ -661,6 +664,267 @@ class DocumentService {
     await Printing.layoutPdf(
       onLayout: (PdfPageFormat format) async => doc.save(),
       name: 'Laporan_Bisnis_$periodLabel',
+    );
+  }
+
+  /// Menyusun dokumen PDF A4 untuk Transfer Stok Antar Cabang & Pemakaian Internal.
+  static Future<Uint8List> buildStockTransferPdfBytes({
+    required StockTransferModel transfer,
+    required String storeName,
+    required String storeAddress,
+    required String storePhone,
+    String? qrPacketData,
+    String? logoPath,
+  }) async {
+    final doc = pw.Document();
+    final logoImg = await _loadLogo(logoPath);
+    final isReceiveOrAck =
+        transfer.transferType == TransferTypes.transferIn || transfer.ackApplied;
+    final showQr = qrPacketData != null &&
+        qrPacketData.isNotEmpty &&
+        qrPacketData.length <= TransferPacketService.qrSafeThresholdChars;
+
+    String fmtQty(double v) =>
+        v == v.roundToDouble() ? v.toInt().toString() : v.toStringAsFixed(2);
+
+    doc.addPage(
+      pw.MultiPage(
+        pageFormat: PdfPageFormat.a4,
+        margin: const pw.EdgeInsets.all(28),
+        build: (pw.Context context) {
+          return [
+            pw.Row(
+              mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+              crossAxisAlignment: pw.CrossAxisAlignment.start,
+              children: [
+                pw.Row(
+                  crossAxisAlignment: pw.CrossAxisAlignment.start,
+                  children: [
+                    if (logoImg != null)
+                      pw.Container(
+                        width: 42,
+                        height: 42,
+                        margin: const pw.EdgeInsets.only(right: 10),
+                        child: pw.Image(logoImg, fit: pw.BoxFit.contain),
+                      ),
+                    pw.Column(
+                      crossAxisAlignment: pw.CrossAxisAlignment.start,
+                      children: [
+                        pw.Text(
+                          storeName.toUpperCase(),
+                          style: pw.TextStyle(
+                            fontSize: 15,
+                            fontWeight: pw.FontWeight.bold,
+                          ),
+                        ),
+                        if (storeAddress.isNotEmpty)
+                          pw.Text(storeAddress, style: const pw.TextStyle(fontSize: 9)),
+                        if (storePhone.isNotEmpty)
+                          pw.Text('Telp: $storePhone',
+                              style: const pw.TextStyle(fontSize: 9)),
+                      ],
+                    ),
+                  ],
+                ),
+                pw.Column(
+                  crossAxisAlignment: pw.CrossAxisAlignment.end,
+                  children: [
+                    pw.Text(
+                      TransferTypes.label(transfer.transferType).toUpperCase(),
+                      style: pw.TextStyle(
+                        fontSize: 13,
+                        fontWeight: pw.FontWeight.bold,
+                        color: PdfColors.blue900,
+                      ),
+                    ),
+                    pw.Text(
+                      'No: ${transfer.docNumber}',
+                      style: pw.TextStyle(fontSize: 10, fontWeight: pw.FontWeight.bold),
+                    ),
+                    pw.Text(
+                      'Status: ${TransferStatuses.label(transfer.status)}',
+                      style: const pw.TextStyle(fontSize: 9),
+                    ),
+                    pw.Text(
+                      DateHelper.formatFull(transfer.createdAt),
+                      style: const pw.TextStyle(fontSize: 8.5),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+            pw.Divider(thickness: 1.4, height: 18),
+            pw.Row(
+              crossAxisAlignment: pw.CrossAxisAlignment.start,
+              children: [
+                pw.Expanded(
+                  child: pw.Column(
+                    crossAxisAlignment: pw.CrossAxisAlignment.start,
+                    children: [
+                      pw.Text(
+                        'Asal: ${transfer.sourceBranchName}',
+                        style: pw.TextStyle(fontSize: 9.5, fontWeight: pw.FontWeight.bold),
+                      ),
+                      pw.Text(
+                        'Tujuan: ${transfer.targetBranchName}',
+                        style: pw.TextStyle(fontSize: 10, fontWeight: pw.FontWeight.bold),
+                      ),
+                      if (transfer.targetBranchAddress.isNotEmpty)
+                        pw.Text(
+                          'Alamat: ${transfer.targetBranchAddress}',
+                          style: const pw.TextStyle(fontSize: 9),
+                        ),
+                      if (transfer.targetBranchPhone.isNotEmpty)
+                        pw.Text(
+                          'Telp: ${transfer.targetBranchPhone}',
+                          style: const pw.TextStyle(fontSize: 9),
+                        ),
+                      if (transfer.driverName.isNotEmpty ||
+                          transfer.vehicleNumber.isNotEmpty)
+                        pw.Text(
+                          'Pembawa / PIC: ${transfer.driverName}'
+                          '${transfer.vehicleNumber.isNotEmpty ? ' (${transfer.vehicleNumber})' : ''}',
+                          style: const pw.TextStyle(fontSize: 9),
+                        ),
+                    ],
+                  ),
+                ),
+                if (showQr)
+                  pw.Container(
+                    padding: const pw.EdgeInsets.all(4),
+                    decoration: pw.BoxDecoration(
+                      border: pw.Border.all(color: PdfColors.grey400),
+                      borderRadius: pw.BorderRadius.circular(4),
+                    ),
+                    child: pw.Column(
+                      children: [
+                        pw.BarcodeWidget(
+                          barcode: pw.Barcode.qrCode(),
+                          data: qrPacketData,
+                          width: 72,
+                          height: 72,
+                        ),
+                        pw.SizedBox(height: 2),
+                        pw.Text(
+                          'Scan di KasirToko',
+                          style: const pw.TextStyle(fontSize: 7),
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+            pw.SizedBox(height: 12),
+            pw.TableHelper.fromTextArray(
+              headers: isReceiveOrAck
+                  ? ['No', 'SKU / Barcode', 'Nama Barang', 'Satuan', 'Kirim', 'Bagus', 'Rusak', 'Hilang']
+                  : ['No', 'SKU / Barcode', 'Nama Barang', 'Satuan', 'Qty', 'Ket'],
+              data: [
+                for (var i = 0; i < transfer.items.length; i++)
+                  if (isReceiveOrAck)
+                    [
+                      '${i + 1}',
+                      transfer.items[i].productBarcode.isNotEmpty
+                          ? transfer.items[i].productBarcode
+                          : transfer.items[i].productSku,
+                      transfer.items[i].productName,
+                      transfer.items[i].unitName,
+                      fmtQty(transfer.items[i].qtySent),
+                      fmtQty(transfer.items[i].qtyReceivedGood),
+                      fmtQty(transfer.items[i].qtyDamaged),
+                      fmtQty(transfer.items[i].qtyMissing),
+                    ]
+                  else
+                    [
+                      '${i + 1}',
+                      transfer.items[i].productBarcode.isNotEmpty
+                          ? transfer.items[i].productBarcode
+                          : transfer.items[i].productSku,
+                      transfer.items[i].productName,
+                      transfer.items[i].unitName,
+                      fmtQty(transfer.items[i].qtySent),
+                      transfer.items[i].itemNote.isNotEmpty ? transfer.items[i].itemNote : '-',
+                    ],
+              ],
+              headerStyle: pw.TextStyle(fontSize: 8.5, fontWeight: pw.FontWeight.bold),
+              cellStyle: const pw.TextStyle(fontSize: 8.5),
+              headerDecoration: const pw.BoxDecoration(color: PdfColors.grey200),
+            ),
+            if (transfer.note.isNotEmpty) ...[
+              pw.SizedBox(height: 10),
+              pw.Text('Catatan: ${transfer.note}', style: const pw.TextStyle(fontSize: 9)),
+            ],
+            if (transfer.discrepancyNote.isNotEmpty) ...[
+              pw.SizedBox(height: 4),
+              pw.Text(
+                'Catatan Selisih: ${transfer.discrepancyNote}',
+                style: pw.TextStyle(fontSize: 9, color: PdfColors.red900),
+              ),
+            ],
+            pw.SizedBox(height: 24),
+            pw.Row(
+              mainAxisAlignment: pw.MainAxisAlignment.spaceAround,
+              children: [
+                pw.Column(
+                  children: [
+                    pw.Text('Pengirim', style: const pw.TextStyle(fontSize: 9)),
+                    pw.SizedBox(height: 36),
+                    pw.Text(
+                      '(${transfer.sentByName.isNotEmpty ? transfer.sentByName : transfer.createdByName})',
+                      style: const pw.TextStyle(fontSize: 9),
+                    ),
+                  ],
+                ),
+                pw.Column(
+                  children: [
+                    pw.Text('Pembawa / Driver', style: const pw.TextStyle(fontSize: 9)),
+                    pw.SizedBox(height: 36),
+                    pw.Text(
+                      '(${transfer.driverName.isNotEmpty ? transfer.driverName : '__________________'})',
+                      style: const pw.TextStyle(fontSize: 9),
+                    ),
+                  ],
+                ),
+                pw.Column(
+                  children: [
+                    pw.Text('Penerima Cabang', style: const pw.TextStyle(fontSize: 9)),
+                    pw.SizedBox(height: 36),
+                    pw.Text(
+                      '(${transfer.receivedByName.isNotEmpty ? transfer.receivedByName : '__________________'})',
+                      style: const pw.TextStyle(fontSize: 9),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ];
+        },
+      ),
+    );
+
+    return doc.save();
+  }
+
+  /// Mencetak atau menyimpan PDF dokumen Transfer Stok Antar Cabang / Pemakaian Internal.
+  static Future<void> printStockTransferDoc({
+    required StockTransferModel transfer,
+    required String storeName,
+    required String storeAddress,
+    required String storePhone,
+    String? qrPacketData,
+    String? logoPath,
+  }) async {
+    final bytes = await buildStockTransferPdfBytes(
+      transfer: transfer,
+      storeName: storeName,
+      storeAddress: storeAddress,
+      storePhone: storePhone,
+      qrPacketData: qrPacketData,
+      logoPath: logoPath,
+    );
+    await Printing.layoutPdf(
+      onLayout: (PdfPageFormat format) async => bytes,
+      name: '${transfer.docNumber}.pdf',
     );
   }
 }

@@ -78,6 +78,11 @@ class _AuditLogScreenState extends State<AuditLogScreen> {
     {'value': 'backup_gagal', 'label': 'Backup Gagal / Peringatan'},
     {'value': 'restore_database', 'label': 'Restore Database'},
     {'value': 'failover_jaringan', 'label': 'Profil Jaringan / Failover'},
+    {'value': 'transfer_kirim', 'label': 'Kirim Barang ke Cabang'},
+    {'value': 'transfer_terima', 'label': 'Terima Barang dari Cabang'},
+    {'value': 'transfer_void', 'label': 'Pembatalan Transfer Stok'},
+    {'value': 'pemakaian_internal', 'label': 'Pemakaian Internal Stok'},
+    {'value': 'surat_jalan', 'label': 'Surat Jalan Pengiriman'},
   ];
 
   @override

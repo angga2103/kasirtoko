@@ -770,13 +770,15 @@ class _HomeScreenState extends State<HomeScreen> {
           color: Colors.amber.shade800,
           onTap: () => _pushAndRefresh(const ExpiryTrackingScreen()),
         ),
-      _ModuleItem(
-        title: 'Surat Jalan',
-        subtitle: 'Kirim / Gudang',
-        icon: Icons.local_shipping_rounded,
-        color: Colors.deepPurple,
-        onTap: () => _pushAndRefresh(const WarehouseDocsScreen()),
-      ),
+      if (auth.hasPermission(AppPermissions.manageStock) ||
+          auth.hasPermission(AppPermissions.accessPos))
+        _ModuleItem(
+          title: 'Kirim / Terima',
+          subtitle: 'Cabang & SJ Nota',
+          icon: Icons.local_shipping_rounded,
+          color: Colors.deepPurple,
+          onTap: () => _pushAndRefresh(const WarehouseDocsScreen()),
+        ),
       _ModuleItem(
         title: 'Cetak Label',
         subtitle: 'Barcode & QR',

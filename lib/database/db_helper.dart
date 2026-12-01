@@ -29,6 +29,7 @@ import '../models/return_settlement.dart';
 import '../models/service_order.dart';
 import '../models/shift.dart';
 import '../models/stock_opname.dart';
+import '../models/stock_transfer.dart';
 import '../models/tiered_price.dart';
 import '../models/transaction.dart';
 import '../models/transaction_item.dart';
@@ -36,6 +37,7 @@ import '../models/transaction_void.dart';
 import '../models/user.dart';
 import '../models/warehouse_doc.dart';
 import '../models/cashier_accountability.dart';
+import '../services/transfer_packet_service.dart';
 import '../utils/security_helper.dart';
 import 'cashier_accountability_dao.dart';
 
@@ -86,8 +88,50 @@ class BarcodeConflictResult {
   });
 }
 
+class TransferReceiveItemPreview {
+  final StockTransferItemModel packetItem;
+  final ProductModel? localProduct;
+  final String matchMethod; // 'barcode' | 'sku' | 'name' | 'new'
+  final bool willCreateProduct;
+  final bool willUpdateCostPrice;
+  final double currentCostPrice;
+  final double newCostPrice;
+  final double previousStock;
+
+  TransferReceiveItemPreview({
+    required this.packetItem,
+    this.localProduct,
+    required this.matchMethod,
+    required this.willCreateProduct,
+    required this.willUpdateCostPrice,
+    required this.currentCostPrice,
+    required this.newCostPrice,
+    required this.previousStock,
+  });
+}
+
+class TransferReceivePreview {
+  final TransferOutPacketData packet;
+  final bool alreadyReceived;
+  final String existingReceiveDocNumber;
+  final bool isOwnOutgoingTransfer;
+  final List<TransferReceiveItemPreview> items;
+
+  TransferReceivePreview({
+    required this.packet,
+    required this.alreadyReceived,
+    this.existingReceiveDocNumber = '',
+    this.isOwnOutgoingTransfer = false,
+    required this.items,
+  });
+
+  bool get canConfirm => !alreadyReceived && !isOwnOutgoingTransfer && items.isNotEmpty;
+  int get newProductsCount => items.where((i) => i.willCreateProduct).length;
+  int get costUpdatesCount => items.where((i) => i.willUpdateCostPrice).length;
+}
+
 class DatabaseHelper {
-  static const int dbVersion = 9;
+  static const int dbVersion = 10;
   static final DatabaseHelper instance = DatabaseHelper._init();
   static Database? _database;
   static String? _testDbPath;
@@ -697,6 +741,9 @@ class DatabaseHelper {
     }
     if (oldVersion < 9) {
       await _applyV9Upgrade(db, isMigratingExistingData: true);
+    }
+    if (oldVersion < 10) {
+      await _applyV10Upgrade(db);
     }
   }
 
@@ -1399,6 +1446,134 @@ class DatabaseHelper {
     await db.execute('''
       CREATE INDEX IF NOT EXISTS idx_promo_usages_promo_date
       ON promo_usages (promo_id, created_at)
+    ''');
+  }
+
+  Future<void> _applyV10Upgrade(DatabaseExecutor db) async {
+    if (await _tableExists(db, 'warehouse_docs')) {
+      await _addColumnIfMissing(db, 'warehouse_docs', 'transaction_id', 'INTEGER');
+      await _addColumnIfMissing(
+        db,
+        'warehouse_docs',
+        'invoice_number',
+        "TEXT NOT NULL DEFAULT ''",
+      );
+      await _addColumnIfMissing(db, 'warehouse_docs', 'created_by_id', 'INTEGER');
+      await _addColumnIfMissing(
+        db,
+        'warehouse_docs',
+        'created_by_name',
+        "TEXT NOT NULL DEFAULT ''",
+      );
+      await _addColumnIfMissing(db, 'warehouse_docs', 'sent_at', 'TEXT');
+      await _addColumnIfMissing(db, 'warehouse_docs', 'completed_at', 'TEXT');
+      await _addColumnIfMissing(db, 'warehouse_docs', 'cancelled_at', 'TEXT');
+      await _addColumnIfMissing(
+        db,
+        'warehouse_docs',
+        'cancelled_by_name',
+        "TEXT NOT NULL DEFAULT ''",
+      );
+      await _addColumnIfMissing(
+        db,
+        'warehouse_docs',
+        'cancel_reason',
+        "TEXT NOT NULL DEFAULT ''",
+      );
+      await db.execute('''
+        CREATE INDEX IF NOT EXISTS idx_warehouse_docs_invoice
+        ON warehouse_docs (invoice_number)
+      ''');
+      await db.execute('''
+        CREATE INDEX IF NOT EXISTS idx_warehouse_docs_trx_id
+        ON warehouse_docs (transaction_id)
+      ''');
+    }
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS store_branches (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        branch_code TEXT NOT NULL DEFAULT '',
+        branch_name TEXT NOT NULL,
+        phone TEXT NOT NULL DEFAULT '',
+        address TEXT NOT NULL DEFAULT '',
+        is_active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+      )
+    ''');
+    await db.execute('''
+      CREATE INDEX IF NOT EXISTS idx_store_branches_active
+      ON store_branches (is_active, branch_name)
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS stock_transfers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        transfer_uuid TEXT NOT NULL,
+        doc_number TEXT NOT NULL UNIQUE,
+        transfer_type TEXT NOT NULL,
+        source_branch_name TEXT NOT NULL DEFAULT '',
+        source_branch_phone TEXT NOT NULL DEFAULT '',
+        target_branch_name TEXT NOT NULL DEFAULT '',
+        target_branch_phone TEXT NOT NULL DEFAULT '',
+        target_branch_address TEXT NOT NULL DEFAULT '',
+        driver_name TEXT NOT NULL DEFAULT '',
+        vehicle_number TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'dikirim',
+        packet_checksum TEXT NOT NULL DEFAULT '',
+        ack_applied INTEGER NOT NULL DEFAULT 0,
+        discrepancy_note TEXT NOT NULL DEFAULT '',
+        note TEXT NOT NULL DEFAULT '',
+        created_by_id INTEGER NOT NULL DEFAULT 1,
+        created_by_name TEXT NOT NULL DEFAULT 'Admin',
+        sent_by_id INTEGER,
+        sent_by_name TEXT NOT NULL DEFAULT '',
+        received_by_id INTEGER,
+        received_by_name TEXT NOT NULL DEFAULT '',
+        voided_by_id INTEGER,
+        voided_by_name TEXT NOT NULL DEFAULT '',
+        void_reason TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        sent_at TEXT,
+        received_at TEXT,
+        voided_at TEXT
+      )
+    ''');
+    await db.execute('''
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_stock_transfers_uuid_type
+      ON stock_transfers (transfer_uuid, transfer_type)
+      WHERE status != 'dibatalkan'
+    ''');
+    await db.execute('''
+      CREATE INDEX IF NOT EXISTS idx_stock_transfers_type_created
+      ON stock_transfers (transfer_type, created_at DESC)
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS stock_transfer_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        transfer_id INTEGER NOT NULL,
+        product_id INTEGER,
+        product_sku TEXT NOT NULL DEFAULT '',
+        product_barcode TEXT NOT NULL DEFAULT '',
+        product_name TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT 'Umum',
+        unit_name TEXT NOT NULL DEFAULT 'Pcs',
+        conversion_factor REAL NOT NULL DEFAULT 1.0,
+        qty_sent REAL NOT NULL DEFAULT 0.0,
+        qty_received_good REAL NOT NULL DEFAULT 0.0,
+        qty_damaged REAL NOT NULL DEFAULT 0.0,
+        qty_missing REAL NOT NULL DEFAULT 0.0,
+        cost_price REAL NOT NULL DEFAULT 0.0,
+        selling_price REAL NOT NULL DEFAULT 0.0,
+        base_unit TEXT NOT NULL DEFAULT 'Pcs',
+        item_note TEXT NOT NULL DEFAULT '',
+        FOREIGN KEY (transfer_id) REFERENCES stock_transfers (id) ON DELETE CASCADE
+      )
+    ''');
+    await db.execute('''
+      CREATE INDEX IF NOT EXISTS idx_stock_transfer_items_transfer
+      ON stock_transfer_items (transfer_id)
     ''');
   }
 
@@ -2278,6 +2453,7 @@ class DatabaseHelper {
     await _applyV7Upgrade(db);
     await _applyV8Upgrade(db);
     await _applyV9Upgrade(db);
+    await _applyV10Upgrade(db);
     await _seedInitialData(db);
   }
 
@@ -7719,36 +7895,1419 @@ class DatabaseHelper {
     });
   }
 
-  // ================= WAREHOUSE DOCS & STOCK OPNAME =================
-  Future<int> insertWarehouseDoc(WarehouseDocModel doc) async {
+  // ================= WAREHOUSE DOCS, BRANCH TRANSFERS & STOCK OPNAME =================
+  Future<int> insertWarehouseDoc(
+    WarehouseDocModel doc, {
+    int? userId,
+    String? userName,
+    String userRole = 'Kasir',
+  }) async {
     final db = await database;
-    return await db.insert('warehouse_docs', doc.toMap());
+    return await db.transaction((txn) async {
+      final dup = await txn.query(
+        'warehouse_docs',
+        columns: ['id'],
+        where: 'LOWER(TRIM(doc_number)) = LOWER(TRIM(?))',
+        whereArgs: [doc.docNumber],
+        limit: 1,
+      );
+      if (dup.isNotEmpty) {
+        throw StateError('Nomor dokumen "${doc.docNumber}" sudah terdaftar.');
+      }
+
+      final now = DateTime.now();
+      final map = doc.toMap();
+      if (userId != null && doc.createdById == null) {
+        map['created_by_id'] = userId;
+      }
+      if ((userName ?? '').isNotEmpty && doc.createdByName.isEmpty) {
+        map['created_by_name'] = userName;
+      }
+      if (doc.status == 'dikirim' && map['sent_at'] == null) {
+        map['sent_at'] = now.toIso8601String();
+      } else if (doc.status == 'selesai' && map['completed_at'] == null) {
+        map['completed_at'] = now.toIso8601String();
+      }
+
+      final id = await txn.insert('warehouse_docs', map);
+      await txn.insert('audit_logs', {
+        'timestamp': now.toIso8601String(),
+        'user_id': userId ?? doc.createdById ?? 1,
+        'user_name': (userName ?? '').isNotEmpty
+            ? userName!
+            : (doc.createdByName.isNotEmpty ? doc.createdByName : 'Admin'),
+        'user_role': userRole,
+        'action_type': 'surat_jalan',
+        'module': 'Inventori',
+        'object_id': doc.docNumber,
+        'before_value': '',
+        'after_value': jsonEncode({
+          'doc_type': doc.docType,
+          'status': doc.status,
+          'invoice_number': doc.invoiceNumber,
+          'recipient_name': doc.recipientName,
+        }),
+        'details':
+            'Buat ${doc.docType == 'ambil_gudang' ? 'Surat Ambil (Legacy)' : 'Surat Jalan'} ${doc.docNumber}'
+            '${doc.invoiceNumber.isNotEmpty ? ' [Nota ${doc.invoiceNumber}]' : ''} '
+            'tujuan ${doc.recipientName}',
+      });
+      return id;
+    });
   }
 
-  Future<void> updateWarehouseDoc(WarehouseDocModel doc) async {
+  Future<void> updateWarehouseDoc(
+    WarehouseDocModel doc, {
+    int? userId,
+    String? userName,
+    String userRole = 'Admin',
+  }) async {
     final db = await database;
-    await db.update(
-      'warehouse_docs',
-      doc.toMap(),
-      where: 'id = ?',
-      whereArgs: [doc.id],
-    );
+    if (doc.id == null) {
+      throw ArgumentError('ID dokumen surat jalan wajib diisi saat memperbarui.');
+    }
+    await db.transaction((txn) async {
+      final existingRows = await txn.query(
+        'warehouse_docs',
+        where: 'id = ?',
+        whereArgs: [doc.id],
+        limit: 1,
+      );
+      if (existingRows.isEmpty) {
+        throw StateError('Dokumen surat jalan tidak ditemukan.');
+      }
+      final existing = WarehouseDocModel.fromMap(existingRows.first);
+      if (existing.isLocked) {
+        throw StateError(
+          'Dokumen ${existing.docNumber} berstatus "${existing.status}" dan terkunci dari perubahan.',
+        );
+      }
+
+      final dup = await txn.query(
+        'warehouse_docs',
+        columns: ['id'],
+        where: 'LOWER(TRIM(doc_number)) = LOWER(TRIM(?)) AND id != ?',
+        whereArgs: [doc.docNumber, doc.id],
+        limit: 1,
+      );
+      if (dup.isNotEmpty) {
+        throw StateError('Nomor dokumen "${doc.docNumber}" sudah digunakan dokumen lain.');
+      }
+
+      final now = DateTime.now();
+      final map = doc.toMap();
+      if (doc.status == 'dikirim' && map['sent_at'] == null) {
+        map['sent_at'] = now.toIso8601String();
+      } else if (doc.status == 'selesai' && map['completed_at'] == null) {
+        map['completed_at'] = now.toIso8601String();
+      }
+
+      await txn.update(
+        'warehouse_docs',
+        map,
+        where: 'id = ?',
+        whereArgs: [doc.id],
+      );
+
+      await txn.insert('audit_logs', {
+        'timestamp': now.toIso8601String(),
+        'user_id': userId ?? 1,
+        'user_name': userName ?? 'Admin',
+        'user_role': userRole,
+        'action_type': 'surat_jalan',
+        'module': 'Inventori',
+        'object_id': doc.docNumber,
+        'before_value': jsonEncode({
+          'recipient_name': existing.recipientName,
+          'status': existing.status,
+          'invoice_number': existing.invoiceNumber,
+        }),
+        'after_value': jsonEncode({
+          'recipient_name': doc.recipientName,
+          'status': doc.status,
+          'invoice_number': doc.invoiceNumber,
+        }),
+        'details': 'Perbarui Surat Jalan ${doc.docNumber} (status: ${doc.status})',
+      });
+    });
   }
 
-  Future<void> updateWarehouseDocStatus(int docId, String status) async {
+  Future<void> updateWarehouseDocStatus(
+    int docId,
+    String status, {
+    int? userId,
+    String? userName,
+    String userRole = 'Kasir',
+  }) async {
     final db = await database;
-    await db.update(
-      'warehouse_docs',
-      {'status': status},
-      where: 'id = ?',
-      whereArgs: [docId],
-    );
+    await db.transaction((txn) async {
+      final rows = await txn.query(
+        'warehouse_docs',
+        where: 'id = ?',
+        whereArgs: [docId],
+        limit: 1,
+      );
+      if (rows.isEmpty) {
+        throw StateError('Dokumen surat jalan tidak ditemukan.');
+      }
+      final existing = WarehouseDocModel.fromMap(rows.first);
+      if (existing.isVoided) {
+        throw StateError('Dokumen ${existing.docNumber} sudah dibatalkan.');
+      }
+      if (existing.status == 'selesai' && status != 'selesai') {
+        throw StateError('Dokumen selesai tidak dapat diubah statusnya.');
+      }
+
+      final nowIso = DateTime.now().toIso8601String();
+      final updates = <String, dynamic>{'status': status};
+      if (status == 'dikirim' && existing.sentAt == null) {
+        updates['sent_at'] = nowIso;
+      } else if (status == 'selesai' && existing.completedAt == null) {
+        updates['completed_at'] = nowIso;
+      }
+
+      await txn.update(
+        'warehouse_docs',
+        updates,
+        where: 'id = ?',
+        whereArgs: [docId],
+      );
+
+      await txn.insert('audit_logs', {
+        'timestamp': nowIso,
+        'user_id': userId ?? 1,
+        'user_name': userName ?? 'Admin',
+        'user_role': userRole,
+        'action_type': 'surat_jalan',
+        'module': 'Inventori',
+        'object_id': existing.docNumber,
+        'before_value': existing.status,
+        'after_value': status,
+        'details': 'Ubah status Surat Jalan ${existing.docNumber}: ${existing.status} -> $status',
+      });
+    });
+  }
+
+  Future<void> voidWarehouseDoc(
+    int docId, {
+    required int userId,
+    required String userName,
+    String userRole = 'Admin',
+    required String reason,
+  }) async {
+    final cleanReason = reason.trim();
+    if (cleanReason.isEmpty) {
+      throw ArgumentError('Alasan pembatalan surat jalan wajib diisi.');
+    }
+    final db = await database;
+    await db.transaction((txn) async {
+      final rows = await txn.query(
+        'warehouse_docs',
+        where: 'id = ?',
+        whereArgs: [docId],
+        limit: 1,
+      );
+      if (rows.isEmpty) {
+        throw StateError('Dokumen surat jalan tidak ditemukan.');
+      }
+      final existing = WarehouseDocModel.fromMap(rows.first);
+      if (existing.isVoided) {
+        throw StateError('Dokumen ${existing.docNumber} sudah dibatalkan sebelumnya.');
+      }
+      final nowIso = DateTime.now().toIso8601String();
+      await txn.update(
+        'warehouse_docs',
+        {
+          'status': 'dibatalkan',
+          'cancelled_at': nowIso,
+          'cancelled_by_name': userName,
+          'cancel_reason': cleanReason,
+        },
+        where: 'id = ?',
+        whereArgs: [docId],
+      );
+      await txn.insert('audit_logs', {
+        'timestamp': nowIso,
+        'user_id': userId,
+        'user_name': userName,
+        'user_role': userRole,
+        'action_type': 'surat_jalan',
+        'module': 'Inventori',
+        'object_id': existing.docNumber,
+        'before_value': existing.status,
+        'after_value': 'dibatalkan',
+        'details':
+            'Batalkan (Void) Surat Jalan ${existing.docNumber} oleh $userName: $cleanReason',
+      });
+    });
   }
 
   Future<List<WarehouseDocModel>> getWarehouseDocs() async {
     final db = await database;
-    final res = await db.query('warehouse_docs', orderBy: 'date DESC');
+    final res = await db.query('warehouse_docs', orderBy: 'date DESC, id DESC');
     return res.map((e) => WarehouseDocModel.fromMap(e)).toList();
+  }
+
+  // ================= BRANCH CONTACTS & INTER-BRANCH STOCK TRANSFERS =================
+  Future<String> _readSettingTxn(DatabaseExecutor db, String key) async {
+    final rows = await db.query(
+      'store_settings',
+      columns: ['value'],
+      where: 'key = ?',
+      whereArgs: [key],
+      limit: 1,
+    );
+    if (rows.isEmpty) return '';
+    return (rows.first['value'] ?? '').toString();
+  }
+
+  Future<List<StoreBranchModel>> getStoreBranches({bool activeOnly = true}) async {
+    final db = await database;
+    final res = await db.query(
+      'store_branches',
+      where: activeOnly ? 'is_active = 1' : null,
+      orderBy: 'branch_name ASC',
+    );
+    return res.map((e) => StoreBranchModel.fromMap(e)).toList();
+  }
+
+  Future<int> saveStoreBranch(StoreBranchModel branch) async {
+    final name = branch.branchName.trim();
+    if (name.isEmpty) {
+      throw ArgumentError('Nama toko/cabang tujuan wajib diisi.');
+    }
+    final db = await database;
+    final normalized = branch.toMap()..['branch_name'] = name;
+    if (branch.id != null) {
+      await db.update(
+        'store_branches',
+        normalized,
+        where: 'id = ?',
+        whereArgs: [branch.id],
+      );
+      return branch.id!;
+    }
+    return await db.insert('store_branches', normalized);
+  }
+
+  Future<void> deleteStoreBranch(int id) async {
+    final db = await database;
+    await db.delete('store_branches', where: 'id = ?', whereArgs: [id]);
+  }
+
+  Future<({ProductModel? product, String matchMethod})> _findProductMatchForTransferItem(
+    DatabaseExecutor db,
+    StockTransferItemModel item,
+  ) async {
+    final barcode = item.productBarcode.trim();
+    final sku = item.productSku.trim();
+    final name = item.productName.trim();
+
+    if (barcode.isNotEmpty) {
+      final rows = await db.query(
+        'products',
+        where: 'TRIM(barcode) = ?',
+        whereArgs: [barcode],
+        orderBy: 'is_active DESC, id ASC',
+        limit: 1,
+      );
+      if (rows.isNotEmpty) {
+        return (product: ProductModel.fromMap(rows.first), matchMethod: 'barcode');
+      }
+    }
+
+    if (sku.isNotEmpty) {
+      final rows = await db.query(
+        'products',
+        where: 'LOWER(TRIM(code)) = LOWER(?)',
+        whereArgs: [sku],
+        orderBy: 'is_active DESC, id ASC',
+        limit: 1,
+      );
+      if (rows.isNotEmpty) {
+        return (product: ProductModel.fromMap(rows.first), matchMethod: 'sku');
+      }
+    }
+
+    if (barcode.isEmpty && sku.isEmpty && name.isNotEmpty) {
+      final rows = await db.query(
+        'products',
+        where: 'LOWER(TRIM(name)) = LOWER(?)',
+        whereArgs: [name],
+        orderBy: 'is_active DESC, id ASC',
+        limit: 1,
+      );
+      if (rows.isNotEmpty) {
+        return (product: ProductModel.fromMap(rows.first), matchMethod: 'name');
+      }
+    }
+
+    return (product: null, matchMethod: 'new');
+  }
+
+  Future<String> _generateUniqueProductCodeTxn(
+    DatabaseExecutor db, {
+    String preferredSku = '',
+    int saltIndex = 0,
+  }) async {
+    final cleanPreferred = preferredSku.trim();
+    if (cleanPreferred.isNotEmpty) {
+      final taken = await db.query(
+        'products',
+        columns: ['id'],
+        where: 'LOWER(TRIM(code)) = LOWER(?)',
+        whereArgs: [cleanPreferred],
+        limit: 1,
+      );
+      if (taken.isEmpty) return cleanPreferred;
+    }
+
+    var attempt = 0;
+    while (true) {
+      final suffix = '${DateTime.now().millisecondsSinceEpoch % 1000000}${saltIndex + attempt}';
+      final candidate = 'TRF-$suffix';
+      final taken = await db.query(
+        'products',
+        columns: ['id'],
+        where: 'LOWER(TRIM(code)) = LOWER(?)',
+        whereArgs: [candidate],
+        limit: 1,
+      );
+      if (taken.isEmpty) return candidate;
+      attempt++;
+    }
+  }
+
+  Future<StockTransferModel> _hydrateStockTransferTxn(
+    DatabaseExecutor db,
+    Map<String, dynamic> row,
+  ) async {
+    final transfer = StockTransferModel.fromMap(row);
+    final itemRows = await db.query(
+      'stock_transfer_items',
+      where: 'transfer_id = ?',
+      whereArgs: [transfer.id],
+      orderBy: 'id ASC',
+    );
+    transfer.items = itemRows.map((e) => StockTransferItemModel.fromMap(e)).toList();
+    return transfer;
+  }
+
+  Future<List<StockTransferModel>> getStockTransfers({
+    String? transferType,
+    String? status,
+    int limit = 200,
+  }) async {
+    final db = await database;
+    final whereParts = <String>[];
+    final whereArgs = <dynamic>[];
+    if (transferType != null && transferType.isNotEmpty) {
+      whereParts.add('transfer_type = ?');
+      whereArgs.add(transferType);
+    }
+    if (status != null && status.isNotEmpty) {
+      whereParts.add('status = ?');
+      whereArgs.add(status);
+    }
+    final rows = await db.query(
+      'stock_transfers',
+      where: whereParts.isEmpty ? null : whereParts.join(' AND '),
+      whereArgs: whereArgs.isEmpty ? null : whereArgs,
+      orderBy: 'created_at DESC, id DESC',
+      limit: limit,
+    );
+    final result = <StockTransferModel>[];
+    for (final row in rows) {
+      result.add(await _hydrateStockTransferTxn(db, row));
+    }
+    return result;
+  }
+
+  Future<StockTransferModel?> getStockTransferById(int id) async {
+    final db = await database;
+    final rows = await db.query(
+      'stock_transfers',
+      where: 'id = ?',
+      whereArgs: [id],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return _hydrateStockTransferTxn(db, rows.first);
+  }
+
+  Future<StockTransferModel> sendBranchTransfer({
+    required String targetBranchName,
+    String targetBranchPhone = '',
+    String targetBranchAddress = '',
+    String driverName = '',
+    String vehicleNumber = '',
+    String note = '',
+    required List<StockTransferItemModel> items,
+    required int userId,
+    required String userName,
+    String userRole = 'Gudang',
+    String? docNumber,
+    String? transferUuid,
+    bool saveBranchContact = true,
+  }) async {
+    final cleanTarget = targetBranchName.trim();
+    if (cleanTarget.isEmpty) {
+      throw ArgumentError('Nama toko/cabang tujuan wajib diisi.');
+    }
+    if (items.isEmpty) {
+      throw ArgumentError('Minimal 1 barang wajib dipilih untuk transfer cabang.');
+    }
+
+    final db = await database;
+    final created = await db.transaction((txn) async {
+      final now = DateTime.now();
+      final uuid = (transferUuid ?? '').trim().isNotEmpty
+          ? transferUuid!.trim()
+          : const Uuid().v4();
+      final stamp =
+          '${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}-'
+          '${now.hour.toString().padLeft(2, '0')}${now.minute.toString().padLeft(2, '0')}${now.second.toString().padLeft(2, '0')}';
+      var finalDocNo = (docNumber ?? '').trim().isNotEmpty
+          ? docNumber!.trim()
+          : 'TRF-OUT-$stamp';
+
+      final dupDoc = await txn.query(
+        'stock_transfers',
+        columns: ['id'],
+        where: 'doc_number = ?',
+        whereArgs: [finalDocNo],
+        limit: 1,
+      );
+      if (dupDoc.isNotEmpty) {
+        finalDocNo = '$finalDocNo-${now.millisecond.toString().padLeft(3, '0')}';
+      }
+
+      final sourceName = await _readSettingTxn(txn, 'store_name');
+      final sourcePhone = await _readSettingTxn(txn, 'store_phone');
+
+      if (saveBranchContact) {
+        final existingBranch = await txn.query(
+          'store_branches',
+          columns: ['id'],
+          where: 'LOWER(TRIM(branch_name)) = LOWER(?)',
+          whereArgs: [cleanTarget],
+          limit: 1,
+        );
+        if (existingBranch.isEmpty) {
+          await txn.insert('store_branches', {
+            'branch_code': '',
+            'branch_name': cleanTarget,
+            'phone': targetBranchPhone.trim(),
+            'address': targetBranchAddress.trim(),
+            'is_active': 1,
+            'created_at': now.toIso8601String(),
+          });
+        }
+      }
+
+      final normalizedItems = <StockTransferItemModel>[];
+      for (final rawItem in items) {
+        if (rawItem.productId == null) {
+          throw ArgumentError('Produk "${rawItem.productName}" harus berasal dari katalog.');
+        }
+        if (rawItem.qtySent <= 0 || rawItem.conversionFactor <= 0) {
+          throw ArgumentError('Jumlah & faktor konversi "${rawItem.productName}" harus > 0.');
+        }
+
+        final pRows = await txn.query(
+          'products',
+          where: 'id = ?',
+          whereArgs: [rawItem.productId],
+          limit: 1,
+        );
+        if (pRows.isEmpty) {
+          throw StateError('Produk "${rawItem.productName}" tidak ditemukan di database.');
+        }
+        final prod = ProductModel.fromMap(pRows.first);
+        if (!prod.managesStock) {
+          throw StateError(
+            'Item "${prod.name}" adalah jasa/non-stok dan tidak dapat dikirim lewat transfer cabang.',
+          );
+        }
+
+        final baseQty = rawItem.qtySent * rawItem.conversionFactor;
+        if (prod.stock + 1e-6 < baseQty) {
+          throw StateError(
+            'Stok "${prod.name}" tidak mencukupi (tersedia: ${prod.stock} ${prod.baseUnit}, dikirim: $baseQty ${prod.baseUnit}).',
+          );
+        }
+
+        normalizedItems.add(
+          rawItem.copyWith(
+            productId: prod.id,
+            productSku: prod.code,
+            productBarcode: prod.barcode,
+            productName: prod.name,
+            category: prod.category,
+            baseUnit: prod.baseUnit,
+            costPrice: prod.costPrice,
+            sellingPrice: prod.sellingPrice,
+          ),
+        );
+      }
+
+      final draftTransfer = StockTransferModel(
+        transferUuid: uuid,
+        docNumber: finalDocNo,
+        transferType: TransferTypes.transferOut,
+        sourceBranchName: sourceName.isNotEmpty ? sourceName : 'Toko Pengirim',
+        sourceBranchPhone: sourcePhone,
+        targetBranchName: cleanTarget,
+        targetBranchPhone: targetBranchPhone.trim(),
+        targetBranchAddress: targetBranchAddress.trim(),
+        driverName: driverName.trim(),
+        vehicleNumber: vehicleNumber.trim(),
+        status: TransferStatuses.sent,
+        note: note.trim(),
+        createdById: userId,
+        createdByName: userName,
+        sentById: userId,
+        sentByName: userName,
+        createdAt: now,
+        sentAt: now,
+        items: normalizedItems,
+      );
+
+      final packetChecksum = TransferPacketService.computePayloadChecksum(
+        TransferOutPacketData.fromTransfer(draftTransfer).toPayloadWithoutChecksum(),
+      );
+
+      final transferMap = draftTransfer.toMap()..['packet_checksum'] = packetChecksum;
+      final transferId = await txn.insert('stock_transfers', transferMap);
+
+      final insertedItems = <StockTransferItemModel>[];
+      for (final item in normalizedItems) {
+        final itemRow = item.copyWith(transferId: transferId);
+        final itemId = await txn.insert('stock_transfer_items', itemRow.toMap());
+        insertedItems.add(itemRow.copyWith(id: itemId));
+
+        await _recordStockMovement(
+          txn,
+          productId: item.productId!,
+          movementType: MovementTypes.transferOut,
+          bucket: 'sellable',
+          qtyDelta: -item.baseQtySent,
+          referenceType: 'stock_transfer',
+          referenceId: transferId,
+          referenceNumber: finalDocNo,
+          userId: userId,
+          userName: userName,
+          note: 'Kirim ke $cleanTarget (${item.qtySent} ${item.unitName})',
+          enforceNonNegative: true,
+        );
+      }
+
+      await txn.insert('audit_logs', {
+        'timestamp': now.toIso8601String(),
+        'user_id': userId,
+        'user_name': userName,
+        'user_role': userRole,
+        'action_type': 'transfer_kirim',
+        'module': 'Inventori',
+        'object_id': finalDocNo,
+        'before_value': '',
+        'after_value': jsonEncode({
+          'transfer_uuid': uuid,
+          'target_branch': cleanTarget,
+          'items_count': insertedItems.length,
+          'checksum': packetChecksum,
+        }),
+        'details':
+            'Kirim stok ke cabang "$cleanTarget" ($finalDocNo, ${insertedItems.length} item)',
+      });
+
+      return StockTransferModel.fromMap({
+        ...transferMap,
+        'id': transferId,
+      })..items = insertedItems;
+    });
+
+    onMultiDeviceEvent?.call('stock_updated', {
+      'source': 'transfer_out',
+      'doc_number': created.docNumber,
+    });
+    return created;
+  }
+
+  Future<TransferReceivePreview> previewBranchTransferReceipt(
+    TransferOutPacketData packet,
+  ) async {
+    final db = await database;
+
+    final existingIn = await db.query(
+      'stock_transfers',
+      columns: ['doc_number'],
+      where: "transfer_uuid = ? AND transfer_type = ? AND status != 'dibatalkan'",
+      whereArgs: [packet.transferUuid, TransferTypes.transferIn],
+      limit: 1,
+    );
+
+    final ownOut = await db.query(
+      'stock_transfers',
+      columns: ['doc_number'],
+      where: "transfer_uuid = ? AND transfer_type = ? AND status != 'dibatalkan'",
+      whereArgs: [packet.transferUuid, TransferTypes.transferOut],
+      limit: 1,
+    );
+
+    final previewItems = <TransferReceiveItemPreview>[];
+    for (final packetItem in packet.items) {
+      final match = await _findProductMatchForTransferItem(db, packetItem);
+      final localProd = match.product;
+      final willCreate = localProd == null;
+      final currentCost = localProd?.costPrice ?? 0.0;
+      final newCost = packetItem.costPrice;
+      final willUpdateCost =
+          localProd != null && newCost > 0 && (currentCost - newCost).abs() > 0.01;
+
+      previewItems.add(
+        TransferReceiveItemPreview(
+          packetItem: packetItem,
+          localProduct: localProd,
+          matchMethod: match.matchMethod,
+          willCreateProduct: willCreate,
+          willUpdateCostPrice: willUpdateCost,
+          currentCostPrice: currentCost,
+          newCostPrice: newCost > 0 ? newCost : currentCost,
+          previousStock: localProd?.stock ?? 0.0,
+        ),
+      );
+    }
+
+    return TransferReceivePreview(
+      packet: packet,
+      alreadyReceived: existingIn.isNotEmpty,
+      existingReceiveDocNumber: existingIn.isNotEmpty
+          ? (existingIn.first['doc_number'] ?? '').toString()
+          : '',
+      isOwnOutgoingTransfer: ownOut.isNotEmpty,
+      items: previewItems,
+    );
+  }
+
+  Future<StockTransferModel> receiveBranchTransferFromPacket({
+    required TransferOutPacketData packet,
+    required List<StockTransferItemModel> receivedItems,
+    required int userId,
+    required String userName,
+    String userRole = 'Gudang',
+    String discrepancyNote = '',
+    String note = '',
+  }) async {
+    if (receivedItems.isEmpty) {
+      throw ArgumentError('Daftar barang penerimaan tidak boleh kosong.');
+    }
+
+    final db = await database;
+    bool catalogMutated = false;
+
+    final received = await db.transaction((txn) async {
+      final ownOut = await txn.query(
+        'stock_transfers',
+        columns: ['doc_number'],
+        where: "transfer_uuid = ? AND transfer_type = ? AND status != 'dibatalkan'",
+        whereArgs: [packet.transferUuid, TransferTypes.transferOut],
+        limit: 1,
+      );
+      if (ownOut.isNotEmpty) {
+        throw StateError(
+          'Paket ${packet.docNumber} dibuat oleh toko ini sendiri (${ownOut.first['doc_number']}). '
+          'Gunakan "Batalkan (Void)" jika batal kirim, atau scan Bukti Terima (ACK) dari toko tujuan.',
+        );
+      }
+
+      final dupIn = await txn.query(
+        'stock_transfers',
+        columns: ['doc_number'],
+        where: "transfer_uuid = ? AND transfer_type = ? AND status != 'dibatalkan'",
+        whereArgs: [packet.transferUuid, TransferTypes.transferIn],
+        limit: 1,
+      );
+      if (dupIn.isNotEmpty) {
+        throw StateError(
+          'Paket ${packet.docNumber} sudah pernah diterima sebelumnya sebagai ${dupIn.first['doc_number']}.',
+        );
+      }
+
+      final now = DateTime.now();
+      final stamp =
+          '${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}-'
+          '${now.hour.toString().padLeft(2, '0')}${now.minute.toString().padLeft(2, '0')}${now.second.toString().padLeft(2, '0')}';
+      var receiveDocNo = 'TRF-IN-$stamp';
+      final dupDoc = await txn.query(
+        'stock_transfers',
+        columns: ['id'],
+        where: 'doc_number = ?',
+        whereArgs: [receiveDocNo],
+        limit: 1,
+      );
+      if (dupDoc.isNotEmpty) {
+        receiveDocNo = '$receiveDocNo-${now.millisecond.toString().padLeft(3, '0')}';
+      }
+
+      final localStoreName = await _readSettingTxn(txn, 'store_name');
+      final hasDiscrepancy = receivedItems.any(
+        (i) => i.qtyDamaged > 0.0001 || i.qtyMissing > 0.0001,
+      );
+      final finalStatus = hasDiscrepancy
+          ? TransferStatuses.partialReceived
+          : TransferStatuses.received;
+
+      final headerMap = StockTransferModel(
+        transferUuid: packet.transferUuid,
+        docNumber: receiveDocNo,
+        transferType: TransferTypes.transferIn,
+        sourceBranchName: packet.sourceBranchName,
+        sourceBranchPhone: packet.sourceBranchPhone,
+        targetBranchName:
+            localStoreName.isNotEmpty ? localStoreName : packet.targetBranchName,
+        targetBranchPhone: packet.targetBranchPhone,
+        targetBranchAddress: packet.targetBranchAddress,
+        driverName: packet.driverName,
+        vehicleNumber: packet.vehicleNumber,
+        status: finalStatus,
+        packetChecksum: packet.checksum,
+        ackApplied: true,
+        discrepancyNote: discrepancyNote.trim(),
+        note: note.trim().isNotEmpty ? note.trim() : packet.note,
+        createdById: userId,
+        createdByName: userName,
+        sentByName: packet.sentByName,
+        receivedById: userId,
+        receivedByName: userName,
+        createdAt: now,
+        sentAt: packet.sentAt,
+        receivedAt: now,
+      ).toMap();
+
+      final transferId = await txn.insert('stock_transfers', headerMap);
+
+      final beforeHppDiffs = <Map<String, dynamic>>[];
+      final afterHppDiffs = <Map<String, dynamic>>[];
+      final autoCreatedProducts = <String>[];
+      final insertedItems = <StockTransferItemModel>[];
+
+      for (var i = 0; i < receivedItems.length; i++) {
+        final item = receivedItems[i];
+        if (item.qtyReceivedGood < 0 || item.qtyDamaged < 0 || item.qtyMissing < 0) {
+          throw ArgumentError('Jumlah diterima/rusak/hilang tidak boleh negatif.');
+        }
+        if (item.conversionFactor <= 0) {
+          throw ArgumentError('Faktor konversi satuan "${item.productName}" harus > 0.');
+        }
+        if (item.qtyReceivedGood + item.qtyDamaged + item.qtyMissing <= 0.0001) {
+          throw ArgumentError(
+            'Item "${item.productName}" harus memiliki jumlah diterima, rusak, atau hilang > 0.',
+          );
+        }
+
+        final match = await _findProductMatchForTransferItem(txn, item);
+        var localProd = match.product;
+        int localProductId;
+
+        if (localProd == null) {
+          catalogMutated = true;
+          final finalCode = await _generateUniqueProductCodeTxn(
+            txn,
+            preferredSku: item.productSku,
+            saltIndex: i,
+          );
+          final baseUnit = item.baseUnit.trim().isNotEmpty
+              ? item.baseUnit.trim()
+              : item.unitName.trim();
+          final initCost = item.costPrice > 0 ? item.costPrice : 0.0;
+          final initSell = item.sellingPrice > 0
+              ? item.sellingPrice
+              : (initCost > 0 ? initCost : 0.0);
+
+          final cleanBarcode = item.productBarcode.trim();
+          var barcodeToSave = cleanBarcode;
+          if (barcodeToSave.isNotEmpty) {
+            final bcTaken = await txn.query(
+              'products',
+              columns: ['id'],
+              where: 'TRIM(barcode) = ?',
+              whereArgs: [barcodeToSave],
+              limit: 1,
+            );
+            if (bcTaken.isNotEmpty) barcodeToSave = '';
+          }
+
+          localProductId = await txn.insert('products', {
+            'code': finalCode,
+            'name': item.productName.trim(),
+            'category': item.category.trim().isNotEmpty ? item.category.trim() : 'Umum',
+            'barcode': barcodeToSave,
+            'is_service': 0,
+            'track_stock': 1,
+            'base_unit': baseUnit,
+            'cost_price': initCost,
+            'selling_price': initSell,
+            'stock': 0.0,
+            'quarantine_stock': 0.0,
+            'damaged_stock': 0.0,
+            'min_stock_alert': 5.0,
+            'is_active': 1,
+            'updated_at': now.toIso8601String(),
+            'sync_version': 1,
+          });
+
+          if (item.conversionFactor > 1.0001 ||
+              item.unitName.trim().toLowerCase() != baseUnit.toLowerCase()) {
+            await txn.insert('product_units', {
+              'product_id': localProductId,
+              'unit_name': item.unitName.trim(),
+              'conversion_factor': item.conversionFactor,
+              'selling_price': initSell * item.conversionFactor,
+              'barcode': '',
+            });
+          }
+
+          final createdRows = await txn.query(
+            'products',
+            where: 'id = ?',
+            whereArgs: [localProductId],
+            limit: 1,
+          );
+          localProd = ProductModel.fromMap(createdRows.first);
+          autoCreatedProducts.add('${localProd.name} (${localProd.code})');
+          await bumpSyncVersionTxn(txn, productId: localProductId);
+        } else {
+          localProductId = localProd.id!;
+          final productUpdates = <String, dynamic>{};
+
+          if (!localProd.isActive) {
+            productUpdates['is_active'] = 1;
+          }
+          if (item.costPrice > 0 && (localProd.costPrice - item.costPrice).abs() > 0.01) {
+            beforeHppDiffs.add({
+              'sku': localProd.code,
+              'name': localProd.name,
+              'cost_price': localProd.costPrice,
+            });
+            afterHppDiffs.add({
+              'sku': localProd.code,
+              'name': localProd.name,
+              'cost_price': item.costPrice,
+            });
+            productUpdates['cost_price'] = item.costPrice;
+            catalogMutated = true;
+          }
+
+          if (item.conversionFactor > 1.0001) {
+            final unitRows = await txn.query(
+              'product_units',
+              columns: ['id'],
+              where: 'product_id = ? AND LOWER(TRIM(unit_name)) = LOWER(TRIM(?))',
+              whereArgs: [localProductId, item.unitName],
+              limit: 1,
+            );
+            if (unitRows.isEmpty) {
+              await txn.insert('product_units', {
+                'product_id': localProductId,
+                'unit_name': item.unitName.trim(),
+                'conversion_factor': item.conversionFactor,
+                'selling_price': (item.sellingPrice > 0
+                        ? item.sellingPrice
+                        : localProd.sellingPrice) *
+                    item.conversionFactor,
+                'barcode': '',
+              });
+              catalogMutated = true;
+            }
+          }
+
+          if (productUpdates.isNotEmpty) {
+            await txn.update(
+              'products',
+              productUpdates,
+              where: 'id = ?',
+              whereArgs: [localProductId],
+            );
+            await bumpSyncVersionTxn(txn, productId: localProductId);
+          }
+        }
+
+        final storedItem = item.copyWith(
+          transferId: transferId,
+          productId: localProductId,
+          productSku: localProd.code,
+          productBarcode:
+              localProd.barcode.isNotEmpty ? localProd.barcode : item.productBarcode,
+          baseUnit: localProd.baseUnit,
+        );
+        final itemId = await txn.insert('stock_transfer_items', storedItem.toMap());
+        insertedItems.add(storedItem.copyWith(id: itemId));
+
+        if (storedItem.baseQtyReceivedGood > 0.0001) {
+          await _recordStockMovement(
+            txn,
+            productId: localProductId,
+            movementType: MovementTypes.transferIn,
+            bucket: 'sellable',
+            qtyDelta: storedItem.baseQtyReceivedGood,
+            referenceType: 'stock_transfer',
+            referenceId: transferId,
+            referenceNumber: receiveDocNo,
+            userId: userId,
+            userName: userName,
+            note:
+                'Terima bagus dari ${packet.sourceBranchName} (${packet.docNumber}: ${storedItem.qtyReceivedGood} ${storedItem.unitName})',
+            enforceNonNegative: false,
+          );
+        }
+
+        if (storedItem.baseQtyDamaged > 0.0001) {
+          await _recordStockMovement(
+            txn,
+            productId: localProductId,
+            movementType: MovementTypes.damagedIn,
+            bucket: 'damaged',
+            qtyDelta: storedItem.baseQtyDamaged,
+            referenceType: 'stock_transfer',
+            referenceId: transferId,
+            referenceNumber: receiveDocNo,
+            userId: userId,
+            userName: userName,
+            note:
+                'Terima rusak dari ${packet.sourceBranchName} (${packet.docNumber}: ${storedItem.qtyDamaged} ${storedItem.unitName})',
+            enforceNonNegative: false,
+          );
+        }
+      }
+
+      await txn.insert('audit_logs', {
+        'timestamp': now.toIso8601String(),
+        'user_id': userId,
+        'user_name': userName,
+        'user_role': userRole,
+        'action_type': 'transfer_terima',
+        'module': 'Inventori',
+        'object_id': receiveDocNo,
+        'before_value': jsonEncode({
+          'source_doc': packet.docNumber,
+          'hpp_before': beforeHppDiffs,
+        }),
+        'after_value': jsonEncode({
+          'status': finalStatus,
+          'hpp_after': afterHppDiffs,
+          'auto_created_products': autoCreatedProducts,
+        }),
+        'details':
+            'Terima transfer dari "${packet.sourceBranchName}" (${packet.docNumber} -> $receiveDocNo)'
+            '${afterHppDiffs.isNotEmpty ? ' | Auto-update HPP ${afterHppDiffs.length} produk' : ''}'
+            '${autoCreatedProducts.isNotEmpty ? ' | Produk baru ${autoCreatedProducts.length}' : ''}',
+      });
+
+      return StockTransferModel.fromMap({
+        ...headerMap,
+        'id': transferId,
+      })..items = insertedItems;
+    });
+
+    if (catalogMutated) {
+      onMultiDeviceEvent?.call('catalog_changed', {
+        'source': 'transfer_in',
+        'doc_number': received.docNumber,
+      });
+    }
+    onMultiDeviceEvent?.call('stock_updated', {
+      'source': 'transfer_in',
+      'doc_number': received.docNumber,
+    });
+    return received;
+  }
+
+  Future<StockTransferModel> applyTransferAckPacket(
+    TransferAckPacketData ack, {
+    int userId = 1,
+    String userName = 'Admin',
+    String userRole = 'Admin',
+  }) async {
+    final db = await database;
+    return await db.transaction((txn) async {
+      final rows = await txn.query(
+        'stock_transfers',
+        where: 'transfer_uuid = ? AND transfer_type = ?',
+        whereArgs: [ack.transferUuid, TransferTypes.transferOut],
+        limit: 1,
+      );
+      if (rows.isEmpty) {
+        throw StateError(
+          'Dokumen Kirim Cabang dengan UUID ${ack.transferUuid} tidak ditemukan di toko ini.',
+        );
+      }
+      final existing = await _hydrateStockTransferTxn(txn, rows.first);
+      if (existing.isVoided) {
+        throw StateError(
+          'Dokumen ${existing.docNumber} sudah dibatalkan (void), tidak bisa dikonfirmasi.',
+        );
+      }
+      if (existing.ackApplied) {
+        throw StateError(
+          'Bukti terima untuk dokumen ${existing.docNumber} sudah pernah diterapkan.',
+        );
+      }
+
+      for (var i = 0; i < existing.items.length; i++) {
+        final localItem = existing.items[i];
+        TransferAckItemData? matchedAck;
+        for (final cand in ack.items) {
+          final skuMatch = localItem.productSku.isNotEmpty &&
+              cand.productSku.trim().toLowerCase() ==
+                  localItem.productSku.trim().toLowerCase();
+          final bcMatch = localItem.productBarcode.isNotEmpty &&
+              cand.productBarcode.trim() == localItem.productBarcode.trim();
+          final nameMatch = cand.productName.trim().toLowerCase() ==
+                  localItem.productName.trim().toLowerCase() &&
+              cand.unitName.trim().toLowerCase() ==
+                  localItem.unitName.trim().toLowerCase();
+          if (skuMatch || bcMatch || nameMatch) {
+            matchedAck = cand;
+            break;
+          }
+        }
+        matchedAck ??= i < ack.items.length ? ack.items[i] : null;
+        if (matchedAck != null && localItem.id != null) {
+          await txn.update(
+            'stock_transfer_items',
+            {
+              'qty_received_good': matchedAck.qtyReceivedGood,
+              'qty_damaged': matchedAck.qtyDamaged,
+              'qty_missing': matchedAck.qtyMissing,
+              'item_note': matchedAck.itemNote,
+            },
+            where: 'id = ?',
+            whereArgs: [localItem.id],
+          );
+        }
+      }
+
+      final hasIssue = ack.items.any(
+        (e) => e.qtyDamaged > 0.0001 || e.qtyMissing > 0.0001,
+      );
+      final newStatus =
+          hasIssue ? TransferStatuses.partialReceived : TransferStatuses.received;
+      final nowIso = DateTime.now().toIso8601String();
+
+      await txn.update(
+        'stock_transfers',
+        {
+          'status': newStatus,
+          'ack_applied': 1,
+          'received_by_name': ack.receivedByName,
+          'received_at': ack.receivedAt.toIso8601String(),
+          'discrepancy_note': ack.discrepancyNote,
+        },
+        where: 'id = ?',
+        whereArgs: [existing.id],
+      );
+
+      await txn.insert('audit_logs', {
+        'timestamp': nowIso,
+        'user_id': userId,
+        'user_name': userName,
+        'user_role': userRole,
+        'action_type': 'transfer_terima',
+        'module': 'Inventori',
+        'object_id': existing.docNumber,
+        'before_value': existing.status,
+        'after_value': newStatus,
+        'details':
+            'Terapkan Bukti Terima (ACK ${ack.receiveDocNumber}) untuk ${existing.docNumber}: '
+            'diterima oleh ${ack.receivedByName} (${ack.receivingBranchName})',
+      });
+
+      final updatedRow = (await txn.query(
+        'stock_transfers',
+        where: 'id = ?',
+        whereArgs: [existing.id],
+        limit: 1,
+      ))
+          .first;
+      return _hydrateStockTransferTxn(txn, updatedRow);
+    });
+  }
+
+  Future<StockTransferModel> recordInternalStockUsage({
+    required String usedByName,
+    String note = '',
+    required List<StockTransferItemModel> items,
+    required int userId,
+    required String userName,
+    String userRole = 'Gudang',
+    String? docNumber,
+  }) async {
+    final cleanUsedBy = usedByName.trim().isNotEmpty ? usedByName.trim() : userName;
+    if (items.isEmpty) {
+      throw ArgumentError('Minimal 1 barang wajib dipilih untuk pemakaian internal.');
+    }
+
+    final db = await database;
+    final created = await db.transaction((txn) async {
+      final now = DateTime.now();
+      final stamp =
+          '${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}-'
+          '${now.hour.toString().padLeft(2, '0')}${now.minute.toString().padLeft(2, '0')}${now.second.toString().padLeft(2, '0')}';
+      var finalDocNo = (docNumber ?? '').trim().isNotEmpty
+          ? docNumber!.trim()
+          : 'INT-OUT-$stamp';
+
+      final dupDoc = await txn.query(
+        'stock_transfers',
+        columns: ['id'],
+        where: 'doc_number = ?',
+        whereArgs: [finalDocNo],
+        limit: 1,
+      );
+      if (dupDoc.isNotEmpty) {
+        finalDocNo = '$finalDocNo-${now.millisecond.toString().padLeft(3, '0')}';
+      }
+
+      final storeName = await _readSettingTxn(txn, 'store_name');
+      final normalizedItems = <StockTransferItemModel>[];
+
+      for (final rawItem in items) {
+        if (rawItem.productId == null) {
+          throw ArgumentError('Produk "${rawItem.productName}" harus berasal dari katalog.');
+        }
+        if (rawItem.qtySent <= 0 || rawItem.conversionFactor <= 0) {
+          throw ArgumentError('Jumlah "${rawItem.productName}" harus > 0.');
+        }
+        final pRows = await txn.query(
+          'products',
+          where: 'id = ?',
+          whereArgs: [rawItem.productId],
+          limit: 1,
+        );
+        if (pRows.isEmpty) {
+          throw StateError('Produk "${rawItem.productName}" tidak ditemukan.');
+        }
+        final prod = ProductModel.fromMap(pRows.first);
+        if (!prod.managesStock) {
+          throw StateError('Item jasa/non-stok "${prod.name}" tidak memakai pengurangan stok.');
+        }
+        final baseQty = rawItem.qtySent * rawItem.conversionFactor;
+        if (prod.stock + 1e-6 < baseQty) {
+          throw StateError(
+            'Stok "${prod.name}" tidak mencukupi (tersedia: ${prod.stock} ${prod.baseUnit}).',
+          );
+        }
+
+        normalizedItems.add(
+          rawItem.copyWith(
+            productId: prod.id,
+            productSku: prod.code,
+            productBarcode: prod.barcode,
+            productName: prod.name,
+            category: prod.category,
+            baseUnit: prod.baseUnit,
+            costPrice: prod.costPrice,
+            sellingPrice: prod.sellingPrice,
+          ),
+        );
+      }
+
+      final headerMap = StockTransferModel(
+        transferUuid: const Uuid().v4(),
+        docNumber: finalDocNo,
+        transferType: TransferTypes.internalOut,
+        sourceBranchName: storeName.isNotEmpty ? storeName : 'Toko',
+        targetBranchName: 'Pemakaian Internal',
+        driverName: cleanUsedBy,
+        status: TransferStatuses.completed,
+        note: note.trim(),
+        createdById: userId,
+        createdByName: userName,
+        sentById: userId,
+        sentByName: userName,
+        createdAt: now,
+        sentAt: now,
+        receivedAt: now,
+      ).toMap();
+
+      final transferId = await txn.insert('stock_transfers', headerMap);
+      final insertedItems = <StockTransferItemModel>[];
+
+      for (final item in normalizedItems) {
+        final stored = item.copyWith(transferId: transferId);
+        final itemId = await txn.insert('stock_transfer_items', stored.toMap());
+        insertedItems.add(stored.copyWith(id: itemId));
+
+        await _recordStockMovement(
+          txn,
+          productId: item.productId!,
+          movementType: MovementTypes.internalOut,
+          bucket: 'sellable',
+          qtyDelta: -item.baseQtySent,
+          referenceType: 'internal_usage',
+          referenceId: transferId,
+          referenceNumber: finalDocNo,
+          userId: userId,
+          userName: userName,
+          note: note.trim().isNotEmpty
+              ? note.trim()
+              : 'Pemakaian internal oleh $cleanUsedBy (${item.qtySent} ${item.unitName})',
+          enforceNonNegative: true,
+        );
+      }
+
+      await txn.insert('audit_logs', {
+        'timestamp': now.toIso8601String(),
+        'user_id': userId,
+        'user_name': userName,
+        'user_role': userRole,
+        'action_type': 'pemakaian_internal',
+        'module': 'Inventori',
+        'object_id': finalDocNo,
+        'before_value': '',
+        'after_value': jsonEncode({
+          'used_by': cleanUsedBy,
+          'items_count': insertedItems.length,
+        }),
+        'details':
+            'Catat pemakaian internal $finalDocNo ($cleanUsedBy, ${insertedItems.length} item)',
+      });
+
+      return StockTransferModel.fromMap({
+        ...headerMap,
+        'id': transferId,
+      })..items = insertedItems;
+    });
+
+    onMultiDeviceEvent?.call('stock_updated', {
+      'source': 'internal_out',
+      'doc_number': created.docNumber,
+    });
+    return created;
+  }
+
+  Future<void> voidStockTransfer(
+    int transferId, {
+    required int userId,
+    required String userName,
+    String userRole = 'Admin',
+    required String reason,
+  }) async {
+    final cleanReason = reason.trim();
+    if (cleanReason.isEmpty) {
+      throw ArgumentError('Alasan pembatalan (void) wajib diisi.');
+    }
+
+    final db = await database;
+    await db.transaction((txn) async {
+      final rows = await txn.query(
+        'stock_transfers',
+        where: 'id = ?',
+        whereArgs: [transferId],
+        limit: 1,
+      );
+      if (rows.isEmpty) {
+        throw StateError('Dokumen transfer tidak ditemukan.');
+      }
+      final existing = await _hydrateStockTransferTxn(txn, rows.first);
+      if (existing.isVoided) {
+        throw StateError('Dokumen ${existing.docNumber} sudah dibatalkan sebelumnya.');
+      }
+      if (existing.transferType == TransferTypes.transferOut && existing.ackApplied) {
+        throw StateError(
+          'Transfer ${existing.docNumber} sudah dikonfirmasi diterima oleh cabang tujuan (ACK) dan tidak dapat di-void.',
+        );
+      }
+
+      for (final item in existing.items) {
+        if (item.productId == null) continue;
+        if (existing.transferType == TransferTypes.transferOut ||
+            existing.transferType == TransferTypes.internalOut) {
+          await _recordStockMovement(
+            txn,
+            productId: item.productId!,
+            movementType: MovementTypes.transferVoidReverse,
+            bucket: 'sellable',
+            qtyDelta: item.baseQtySent,
+            referenceType: 'stock_transfer_void',
+            referenceId: transferId,
+            referenceNumber: existing.docNumber,
+            userId: userId,
+            userName: userName,
+            note: 'Void ${existing.docNumber}: $cleanReason',
+            enforceNonNegative: false,
+          );
+        } else if (existing.transferType == TransferTypes.transferIn) {
+          if (item.baseQtyReceivedGood > 0.0001) {
+            await _recordStockMovement(
+              txn,
+              productId: item.productId!,
+              movementType: MovementTypes.transferVoidReverse,
+              bucket: 'sellable',
+              qtyDelta: -item.baseQtyReceivedGood,
+              referenceType: 'stock_transfer_void',
+              referenceId: transferId,
+              referenceNumber: existing.docNumber,
+              userId: userId,
+              userName: userName,
+              note: 'Void terima bagus ${existing.docNumber}: $cleanReason',
+              enforceNonNegative: true,
+            );
+          }
+          if (item.baseQtyDamaged > 0.0001) {
+            await _recordStockMovement(
+              txn,
+              productId: item.productId!,
+              movementType: MovementTypes.transferVoidReverse,
+              bucket: 'damaged',
+              qtyDelta: -item.baseQtyDamaged,
+              referenceType: 'stock_transfer_void',
+              referenceId: transferId,
+              referenceNumber: existing.docNumber,
+              userId: userId,
+              userName: userName,
+              note: 'Void terima rusak ${existing.docNumber}: $cleanReason',
+              enforceNonNegative: true,
+            );
+          }
+        }
+      }
+
+      final nowIso = DateTime.now().toIso8601String();
+      await txn.update(
+        'stock_transfers',
+        {
+          'status': TransferStatuses.cancelled,
+          'voided_by_id': userId,
+          'voided_by_name': userName,
+          'void_reason': cleanReason,
+          'voided_at': nowIso,
+        },
+        where: 'id = ?',
+        whereArgs: [transferId],
+      );
+
+      await txn.insert('audit_logs', {
+        'timestamp': nowIso,
+        'user_id': userId,
+        'user_name': userName,
+        'user_role': userRole,
+        'action_type': 'transfer_void',
+        'module': 'Inventori',
+        'object_id': existing.docNumber,
+        'before_value': existing.status,
+        'after_value': TransferStatuses.cancelled,
+        'details':
+            'Void ${TransferTypes.label(existing.transferType)} ${existing.docNumber} '
+            'oleh $userName: $cleanReason',
+      });
+    });
+
+    onMultiDeviceEvent?.call('stock_updated', {
+      'source': 'transfer_void',
+      'transfer_id': transferId,
+    });
   }
 
   Future<int> insertStockOpname(StockOpnameModel opname) async {
@@ -8861,6 +10420,12 @@ class DatabaseHelper {
 
     final sortedDailyKeys = dailyTrend.keys.toList()..sort();
 
+    final subReports = await Future.wait<dynamic>([
+      getPromoUsageReport(start, end),
+      getPromoStockOutReport(start, end),
+      getStockTransferPeriodSummary(start, end, executor: db),
+    ]);
+
     return {
       'sales': {
         'totalRevenue': grossSales,
@@ -8935,9 +10500,122 @@ class DatabaseHelper {
         'debts': supDebts,
         'payments': supplierPayRows.map((e) => SupplierDebtPaymentModel.fromMap(e)).toList(),
       },
-      'promos': await getPromoUsageReport(start, end),
-      'promoStockOut': await getPromoStockOutReport(start, end),
+      'promos': subReports[0],
+      'promoStockOut': subReports[1],
+      'transfers': subReports[2],
       'transactions': validTx,
+    };
+  }
+
+  Future<Map<String, dynamic>> getStockTransferPeriodSummary(
+    DateTime start,
+    DateTime end, {
+    DatabaseExecutor? executor,
+  }) async {
+    final db = executor ?? await database;
+    if (db is Database && !db.isOpen) {
+      return {
+        'outCount': 0,
+        'outQtyBase': 0.0,
+        'outValueHpp': 0.0,
+        'inCount': 0,
+        'inQtyGoodBase': 0.0,
+        'inQtyDamagedBase': 0.0,
+        'inQtyMissingBase': 0.0,
+        'inValueHpp': 0.0,
+        'internalCount': 0,
+        'internalQtyBase': 0.0,
+        'internalValueHpp': 0.0,
+        'suratJalanCount': 0,
+      };
+    }
+    final startIso = DateTime(start.year, start.month, start.day).toIso8601String();
+    final endIso = DateTime(end.year, end.month, end.day, 23, 59, 59, 999).toIso8601String();
+
+    final aggRows = await db.rawQuery('''
+      SELECT
+        st.transfer_type AS transfer_type,
+        COUNT(DISTINCT st.id) AS doc_count,
+        COALESCE(SUM(sti.qty_sent * sti.conversion_factor), 0.0) AS sum_sent_base,
+        COALESCE(SUM(sti.qty_sent * sti.conversion_factor * sti.cost_price), 0.0) AS sum_sent_hpp,
+        COALESCE(SUM(sti.qty_received_good * sti.conversion_factor), 0.0) AS sum_good_base,
+        COALESCE(SUM(sti.qty_damaged * sti.conversion_factor), 0.0) AS sum_damaged_base,
+        COALESCE(SUM(sti.qty_missing * sti.conversion_factor), 0.0) AS sum_missing_base,
+        COALESCE(SUM(sti.qty_received_good * sti.conversion_factor * sti.cost_price), 0.0) AS sum_good_hpp
+      FROM stock_transfers st
+      LEFT JOIN stock_transfer_items sti ON sti.transfer_id = st.id
+      WHERE st.status != 'dibatalkan' AND st.created_at >= ? AND st.created_at <= ?
+      GROUP BY st.transfer_type
+    ''', [startIso, endIso]);
+
+    int outCount = 0;
+    double outQtyBase = 0.0;
+    double outValueHpp = 0.0;
+    int inCount = 0;
+    double inQtyGoodBase = 0.0;
+    double inQtyDamagedBase = 0.0;
+    double inQtyMissingBase = 0.0;
+    double inValueHpp = 0.0;
+    int internalCount = 0;
+    double internalQtyBase = 0.0;
+    double internalValueHpp = 0.0;
+
+    for (final row in aggRows) {
+      final type = (row['transfer_type'] ?? '').toString();
+      final cnt = (row['doc_count'] as num?)?.toInt() ?? 0;
+      if (type == TransferTypes.transferOut) {
+        outCount = cnt;
+        outQtyBase = (row['sum_sent_base'] as num?)?.toDouble() ?? 0.0;
+        outValueHpp = (row['sum_sent_hpp'] as num?)?.toDouble() ?? 0.0;
+      } else if (type == TransferTypes.transferIn) {
+        inCount = cnt;
+        inQtyGoodBase = (row['sum_good_base'] as num?)?.toDouble() ?? 0.0;
+        inQtyDamagedBase = (row['sum_damaged_base'] as num?)?.toDouble() ?? 0.0;
+        inQtyMissingBase = (row['sum_missing_base'] as num?)?.toDouble() ?? 0.0;
+        inValueHpp = (row['sum_good_hpp'] as num?)?.toDouble() ?? 0.0;
+      } else if (type == TransferTypes.internalOut) {
+        internalCount = cnt;
+        internalQtyBase = (row['sum_sent_base'] as num?)?.toDouble() ?? 0.0;
+        internalValueHpp = (row['sum_sent_hpp'] as num?)?.toDouble() ?? 0.0;
+      }
+    }
+
+    if (db is Database && !db.isOpen) {
+      return {
+        'outCount': outCount,
+        'outQtyBase': outQtyBase,
+        'outValueHpp': outValueHpp,
+        'inCount': inCount,
+        'inQtyGoodBase': inQtyGoodBase,
+        'inQtyDamagedBase': inQtyDamagedBase,
+        'inQtyMissingBase': inQtyMissingBase,
+        'inValueHpp': inValueHpp,
+        'internalCount': internalCount,
+        'internalQtyBase': internalQtyBase,
+        'internalValueHpp': internalValueHpp,
+        'suratJalanCount': 0,
+      };
+    }
+
+    final sjRows = await db.rawQuery(
+      "SELECT COUNT(*) AS cnt FROM warehouse_docs WHERE status != 'dibatalkan' AND date >= ? AND date <= ?",
+      [startIso, endIso],
+    );
+    final suratJalanCount = (sjRows.first['cnt'] as num?)?.toInt() ?? 0;
+
+    return {
+      'outCount': outCount,
+      'outQtyBase': outQtyBase,
+      'outValueHpp': outValueHpp,
+      'inCount': inCount,
+      'inQtyGoodBase': inQtyGoodBase,
+      'inQtyDamagedBase': inQtyDamagedBase,
+      'inQtyMissingBase': inQtyMissingBase,
+      'inValueHpp': inValueHpp,
+      'internalCount': internalCount,
+      'internalQtyBase': internalQtyBase,
+      'internalValueHpp': internalValueHpp,
+      'suratJalanCount': suratJalanCount,
     };
   }
 

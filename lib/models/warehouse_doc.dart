@@ -46,8 +46,17 @@ class WarehouseDocModel {
   final String driverOrPickerName;
   final String vehicleNumber;
   final String note;
-  final String status; // 'draft', 'dikirim', 'selesai'
+  final String status; // 'draft', 'dikirim', 'selesai', 'dibatalkan'
   final String itemsJson;
+  final int? transactionId;
+  final String invoiceNumber;
+  final int? createdById;
+  final String createdByName;
+  final DateTime? sentAt;
+  final DateTime? completedAt;
+  final DateTime? cancelledAt;
+  final String cancelledByName;
+  final String cancelReason;
 
   WarehouseDocModel({
     this.id,
@@ -63,7 +72,19 @@ class WarehouseDocModel {
     this.note = '',
     this.status = 'draft',
     required this.itemsJson,
+    this.transactionId,
+    this.invoiceNumber = '',
+    this.createdById,
+    this.createdByName = '',
+    this.sentAt,
+    this.completedAt,
+    this.cancelledAt,
+    this.cancelledByName = '',
+    this.cancelReason = '',
   });
+
+  bool get isVoided => status == 'dibatalkan';
+  bool get isLocked => status == 'selesai' || status == 'dibatalkan';
 
   List<WarehouseDocItem> get parsedItems {
     try {
@@ -104,6 +125,15 @@ class WarehouseDocModel {
       'note': note,
       'status': status,
       'items_json': itemsJson,
+      if (transactionId != null) 'transaction_id': transactionId,
+      'invoice_number': invoiceNumber,
+      if (createdById != null) 'created_by_id': createdById,
+      'created_by_name': createdByName,
+      if (sentAt != null) 'sent_at': sentAt!.toIso8601String(),
+      if (completedAt != null) 'completed_at': completedAt!.toIso8601String(),
+      if (cancelledAt != null) 'cancelled_at': cancelledAt!.toIso8601String(),
+      'cancelled_by_name': cancelledByName,
+      'cancel_reason': cancelReason,
     };
   }
 
@@ -124,6 +154,15 @@ class WarehouseDocModel {
       note: map['note'] ?? '',
       status: map['status'] ?? 'selesai',
       itemsJson: map['items_json'] ?? '[]',
+      transactionId: map['transaction_id'] as int?,
+      invoiceNumber: (map['invoice_number'] ?? '').toString(),
+      createdById: map['created_by_id'] as int?,
+      createdByName: (map['created_by_name'] ?? '').toString(),
+      sentAt: map['sent_at'] != null ? DateTime.tryParse(map['sent_at'].toString()) : null,
+      completedAt: map['completed_at'] != null ? DateTime.tryParse(map['completed_at'].toString()) : null,
+      cancelledAt: map['cancelled_at'] != null ? DateTime.tryParse(map['cancelled_at'].toString()) : null,
+      cancelledByName: (map['cancelled_by_name'] ?? '').toString(),
+      cancelReason: (map['cancel_reason'] ?? '').toString(),
     );
   }
 }
