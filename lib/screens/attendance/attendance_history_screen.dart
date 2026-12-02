@@ -14,15 +14,28 @@ import '../../utils/app_theme.dart';
 import '../../utils/date_format.dart';
 import 'cashier_accountability_tabs.dart';
 
+enum AttendanceReportFocus {
+  all,
+  discipline,
+  deposits,
+}
+
 class AttendanceHistoryScreen extends StatefulWidget {
-  const AttendanceHistoryScreen({super.key});
+  final int initialTabIndex;
+  final AttendanceReportFocus focus;
+
+  const AttendanceHistoryScreen({
+    super.key,
+    this.initialTabIndex = 0,
+    this.focus = AttendanceReportFocus.all,
+  });
 
   @override
   State<AttendanceHistoryScreen> createState() => _AttendanceHistoryScreenState();
 }
 
 class _AttendanceHistoryScreenState extends State<AttendanceHistoryScreen>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   late TabController _tabController;
   final CashierAccountabilityDao _acctDao = CashierAccountabilityDao();
 
@@ -41,13 +54,33 @@ class _AttendanceHistoryScreenState extends State<AttendanceHistoryScreen>
   String? _loadedForUserRole;
   bool _initialLoaded = false;
 
+  int get _tabCount => widget.focus == AttendanceReportFocus.all ? 4 : 2;
+
   @override
   void initState() {
     super.initState();
     final now = DateTime.now();
     _startDate = DateTime(now.year, now.month, 1);
     _endDate = DateTime(now.year, now.month, now.day, 23, 59, 59);
-    _tabController = TabController(length: 4, vsync: this);
+    _tabController = TabController(
+      length: _tabCount,
+      vsync: this,
+      initialIndex: widget.initialTabIndex.clamp(0, _tabCount - 1),
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant AttendanceHistoryScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.focus != widget.focus) {
+      final oldController = _tabController;
+      _tabController = TabController(
+        length: _tabCount,
+        vsync: this,
+        initialIndex: widget.initialTabIndex.clamp(0, _tabCount - 1),
+      );
+      WidgetsBinding.instance.addPostFrameCallback((_) => oldController.dispose());
+    }
   }
 
   @override
@@ -291,67 +324,103 @@ class _AttendanceHistoryScreenState extends State<AttendanceHistoryScreen>
     final auth = Provider.of<AuthProvider>(context);
     final isOwnerOrAdmin = auth.currentUser?.isOwnerOrAdmin == true;
 
+    final depositsTab = CashierDepositsSupervisionTab(
+      report: _supervisionReport,
+      loading: _loadingSupervision,
+      datePreset: _datePreset,
+      startDate: _startDate,
+      endDate: _endDate,
+      branchFilter: _branchFilter,
+      cashierFilter: isOwnerOrAdmin ? _cashierFilter : auth.currentUser?.id,
+      depositStatusFilter: _depositStatusFilter,
+      settlementStatusFilter: _settlementStatusFilter,
+      cashiers: _cashiers,
+      canAdminVerify: isOwnerOrAdmin,
+      onDatePresetChanged: _applyDatePreset,
+      onBranchChanged: (v) {
+        _branchFilter = v;
+        _loadSupervisionData();
+      },
+      onCashierChanged: (id) {
+        _cashierFilter = id;
+        _loadSupervisionData();
+      },
+      onDepositStatusChanged: (s) {
+        _depositStatusFilter = s;
+        _loadSupervisionData();
+      },
+      onSettlementStatusChanged: (s) {
+        _settlementStatusFilter = s;
+        _loadSupervisionData();
+      },
+      onRefresh: _loadSupervisionData,
+    );
+    final discrepancyTab = DiscrepancySettlementTab(
+      report: _supervisionReport,
+      loading: _loadingSupervision,
+      canAdminDecide: isOwnerOrAdmin,
+      onRefresh: _loadSupervisionData,
+    );
+
+    final String appBarTitle;
+    final List<Tab> tabs;
+    final List<Widget> tabViews;
+    switch (widget.focus) {
+      case AttendanceReportFocus.discipline:
+        appBarTitle = 'Rekap Absensi & Kedisiplinan';
+        tabs = const [
+          Tab(text: 'Rekap Kedisiplinan'),
+          Tab(text: 'Foto Absensi Selfie'),
+        ];
+        tabViews = [
+          _buildDisciplineSummaryTab(attProv),
+          _buildPhotoLogsTab(attProv, settings, isOwnerOrAdmin, attendanceOnly: true),
+        ];
+        break;
+      case AttendanceReportFocus.deposits:
+        appBarTitle = 'Setoran & Selisih Kasir';
+        tabs = const [
+          Tab(text: 'Setoran & Kas'),
+          Tab(text: 'Selisih & Pelunasan'),
+        ];
+        tabViews = [
+          depositsTab,
+          discrepancyTab,
+        ];
+        break;
+      case AttendanceReportFocus.all:
+        appBarTitle = 'Kedisiplinan & Setoran Kasir';
+        tabs = const [
+          Tab(text: 'Rekap Kedisiplinan'),
+          Tab(text: 'Setoran & Kas'),
+          Tab(text: 'Selisih & Pelunasan'),
+          Tab(text: 'Galeri Foto & Bukti'),
+        ];
+        tabViews = [
+          _buildDisciplineSummaryTab(attProv),
+          depositsTab,
+          discrepancyTab,
+          _buildPhotoLogsTab(attProv, settings, isOwnerOrAdmin),
+        ];
+        break;
+    }
+
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Laporan Kedisiplinan & Setoran Kasir'),
+        title: Text(appBarTitle),
         bottom: TabBar(
           controller: _tabController,
-          isScrollable: true,
-          tabAlignment: TabAlignment.start,
+          isScrollable: _tabCount > 2,
+          tabAlignment: _tabCount > 2 ? TabAlignment.start : TabAlignment.fill,
           labelColor: Colors.white,
           unselectedLabelColor: Colors.white70,
           indicatorColor: AppTheme.accentOrange,
-          tabs: const [
-            Tab(text: 'Rekap Kedisiplinan'),
-            Tab(text: 'Pertanggungjawaban Setoran'),
-            Tab(text: 'Selisih & Penyelesaian'),
-            Tab(text: 'Galeri Foto & Hash'),
-          ],
+          tabs: tabs,
         ),
       ),
       body: TabBarView(
         controller: _tabController,
-        children: [
-          _buildDisciplineSummaryTab(attProv),
-          CashierDepositsSupervisionTab(
-            report: _supervisionReport,
-            loading: _loadingSupervision,
-            datePreset: _datePreset,
-            startDate: _startDate,
-            endDate: _endDate,
-            branchFilter: _branchFilter,
-            cashierFilter: isOwnerOrAdmin ? _cashierFilter : auth.currentUser?.id,
-            depositStatusFilter: _depositStatusFilter,
-            settlementStatusFilter: _settlementStatusFilter,
-            cashiers: _cashiers,
-            canAdminVerify: isOwnerOrAdmin,
-            onDatePresetChanged: _applyDatePreset,
-            onBranchChanged: (v) {
-              _branchFilter = v;
-              _loadSupervisionData();
-            },
-            onCashierChanged: (id) {
-              _cashierFilter = id;
-              _loadSupervisionData();
-            },
-            onDepositStatusChanged: (s) {
-              _depositStatusFilter = s;
-              _loadSupervisionData();
-            },
-            onSettlementStatusChanged: (s) {
-              _settlementStatusFilter = s;
-              _loadSupervisionData();
-            },
-            onRefresh: _loadSupervisionData,
-          ),
-          DiscrepancySettlementTab(
-            report: _supervisionReport,
-            loading: _loadingSupervision,
-            canAdminDecide: isOwnerOrAdmin,
-            onRefresh: _loadSupervisionData,
-          ),
-          _buildPhotoLogsTab(attProv, settings, isOwnerOrAdmin),
-        ],
+        children: tabViews,
       ),
     );
   }
@@ -380,10 +449,15 @@ class _AttendanceHistoryScreenState extends State<AttendanceHistoryScreen>
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Text(
-                      s.employeeName,
-                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                    Expanded(
+                      child: Text(
+                        s.employeeName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                      ),
                     ),
+                    const SizedBox(width: 8),
                     Container(
                       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                       decoration: BoxDecoration(
@@ -442,7 +516,12 @@ class _AttendanceHistoryScreenState extends State<AttendanceHistoryScreen>
     );
   }
 
-  Widget _buildPhotoLogsTab(AttendanceProvider attProv, SettingsProvider settings, bool isOwnerOrAdmin) {
+  Widget _buildPhotoLogsTab(
+    AttendanceProvider attProv,
+    SettingsProvider settings,
+    bool isOwnerOrAdmin, {
+    bool attendanceOnly = false,
+  }) {
     final allEvidence =
         (_supervisionReport['evidencePhotos'] as List<EvidencePhotoModel>?) ?? const [];
     final currentUserId = Provider.of<AuthProvider>(context, listen: false).currentUser?.id;
@@ -461,33 +540,35 @@ class _AttendanceHistoryScreenState extends State<AttendanceHistoryScreen>
       child: ListView(
         padding: const EdgeInsets.all(12),
         children: [
-          Wrap(
-            spacing: 6,
-            runSpacing: 6,
-            children: [
-              for (final opt in const {
-                'semua': 'Semua Foto',
-                'bukti_kasir': 'Bukti Setoran / Kasir',
-                'absensi': 'Foto Absensi Selfie',
-              }.entries)
-                ChoiceChip(
-                  label: Text(
-                    opt.value,
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      color: _photoSubFilter == opt.key ? Colors.white : AppTheme.textDark,
+          if (!attendanceOnly) ...[
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final opt in const {
+                  'semua': 'Semua Foto',
+                  'bukti_kasir': 'Bukti Setoran / Kasir',
+                  'absensi': 'Foto Absensi Selfie',
+                }.entries)
+                  ChoiceChip(
+                    label: Text(
+                      opt.value,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: _photoSubFilter == opt.key ? Colors.white : AppTheme.textDark,
+                      ),
                     ),
+                    selected: _photoSubFilter == opt.key,
+                    selectedColor: AppTheme.primaryGreen,
+                    onSelected: (_) => setState(() => _photoSubFilter = opt.key),
                   ),
-                  selected: _photoSubFilter == opt.key,
-                  selectedColor: AppTheme.primaryGreen,
-                  onSelected: (_) => setState(() => _photoSubFilter = opt.key),
-                ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          if (_photoSubFilter == 'semua' || _photoSubFilter == 'bukti_kasir')
-            EvidencePhotoGallerySection(photos: evidencePhotos),
-          if (_photoSubFilter == 'semua' || _photoSubFilter == 'absensi') ...[
+              ],
+            ),
+            const SizedBox(height: 10),
+            if (_photoSubFilter == 'semua' || _photoSubFilter == 'bukti_kasir')
+              EvidencePhotoGallerySection(photos: evidencePhotos),
+          ],
+          if (attendanceOnly || _photoSubFilter == 'semua' || _photoSubFilter == 'absensi') ...[
             if (attendances.isEmpty)
               const Padding(
                 padding: EdgeInsets.symmetric(vertical: 20),

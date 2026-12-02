@@ -794,12 +794,26 @@ class _HomeScreenState extends State<HomeScreen> {
         onTap: () => _pushAndRefresh(const AttendanceCameraScreen()),
       ),
       _ModuleItem(
-        title: 'Disiplin & Setoran',
-        subtitle: 'Absensi & Kasir',
+        title: 'Rekap Absensi',
+        subtitle: 'Kedisiplinan',
         icon: Icons.badge_rounded,
         color: Colors.brown,
-        onTap: () => _pushAndRefresh(const AttendanceHistoryScreen()),
+        onTap: () => _pushAndRefresh(
+          const AttendanceHistoryScreen(focus: AttendanceReportFocus.discipline),
+        ),
       ),
+      if (auth.hasPermission(AppPermissions.accessPos) ||
+          auth.hasPermission(AppPermissions.manageStock) ||
+          auth.currentUser?.isOwnerOrAdmin == true)
+        _ModuleItem(
+          title: 'Setoran Kasir',
+          subtitle: 'Verifikasi & Selisih',
+          icon: Icons.payments_rounded,
+          color: Colors.teal.shade700,
+          onTap: () => _pushAndRefresh(
+            const AttendanceHistoryScreen(focus: AttendanceReportFocus.deposits),
+          ),
+        ),
       if (auth.hasPermission(AppPermissions.managePrinters))
         _ModuleItem(
           title: 'Printer',

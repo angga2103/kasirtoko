@@ -10,12 +10,12 @@ import '../../providers/cash_flow_provider.dart';
 import '../../providers/debt_provider.dart';
 import '../../providers/printer_provider.dart';
 import '../../providers/product_provider.dart';
+import '../../providers/server_provider.dart';
 import '../../providers/service_order_provider.dart';
 import '../../providers/settings_provider.dart';
 import '../../services/backup_service.dart';
 import '../../services/image_media_service.dart';
 import '../../services/printer/printer_manager.dart';
-import '../../services/server_lifecycle_bridge.dart';
 import '../../utils/app_theme.dart';
 import '../../widgets/image_picker_cropper.dart';
 import '../employees/employee_management_screen.dart';
@@ -51,7 +51,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late String _paperSize;
   late String _logoPath;
   bool _taxEnabled = false;
-  ServerLifecycleStatus _fgsStatus = const ServerLifecycleStatus();
 
   @override
   void initState() {
@@ -75,27 +74,35 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _paperSize = s.printerPaperSize;
     _logoPath = s.logoPath;
     _taxEnabled = s.taxEnabled;
-    WidgetsBinding.instance.addPostFrameCallback((_) => _loadFgsStatus());
   }
 
-  Future<void> _loadFgsStatus() async {
-    final status = await ServerLifecycleBridge.getStatus();
-    if (mounted) {
-      setState(() => _fgsStatus = status);
+  PosServerProvider? _tryReadServer(BuildContext context, {bool listen = false}) {
+    try {
+      return Provider.of<PosServerProvider>(context, listen: listen);
+    } catch (_) {
+      return null;
     }
+  }
+
+  String _friendlyDrawerModeLabel(String mode) {
+    if (DrawerMode.normalize(mode) == DrawerMode.individualDrawer) {
+      return 'Laci Terpisah (1 Laci per HP / Kasir)';
+    }
+    return '1 Laci Bersama (Semua HP & Kasir)';
   }
 
   Future<void> _showCashRegisterManagerDialog() async {
     final settingsProv = Provider.of<SettingsProvider>(context, listen: false);
     final authProv = Provider.of<AuthProvider>(context, listen: false);
+    final srvProv = _tryReadServer(context, listen: false);
     await settingsProv.refreshRegistersAndAssignments();
+    await srvProv?.refreshStatus();
     if (!mounted) return;
 
     final codeCtrl = TextEditingController(text: 'REG-02');
-    final nameCtrl = TextEditingController(text: 'Laci Kasir Staff 1');
-    final termCtrl = TextEditingController(text: 'STAFF-01');
-    final prioCtrl = TextEditingController(text: '10');
+    final nameCtrl = TextEditingController(text: 'Laci Kasir 2');
     int? selectedRegId = settingsProv.cashRegisters.isNotEmpty ? settingsProv.cashRegisters.first.id : 1;
+    String? selectedTerminalId;
     int? selectedCashierId;
 
     await showDialog(
@@ -105,6 +112,33 @@ class _SettingsScreenState extends State<SettingsScreen> {
           final regs = settingsProv.cashRegisters;
           final assigns = settingsProv.assignments;
           final users = authProv.activeUsers;
+          final terminals = (srvProv?.terminals ?? []).where((t) => !t.isRevoked).toList();
+
+          final terminalItems = <({String? id, String label})>[
+            (id: null, label: 'Semua Perangkat / HP (*)'),
+            (id: 'ADMIN', label: 'ADMIN — Perangkat Utama Ini'),
+            for (final t in terminals)
+              (id: t.terminalId, label: '${t.terminalName} (${t.terminalId})'),
+          ];
+
+          String describeTerminal(String? tid) {
+            if (tid == null || tid.isEmpty) return 'Semua HP';
+            if (tid == 'ADMIN') return 'HP/Tablet Admin';
+            final match = terminals.where((t) => t.terminalId == tid).firstOrNull;
+            return match != null ? match.terminalName : tid;
+          }
+
+          String describeCashier(int? cid) {
+            if (cid == null) return 'Semua Kasir';
+            final u = users.where((e) => e.id == cid).firstOrNull;
+            return u?.name ?? 'Kasir #$cid';
+          }
+
+          String describeRegister(int rid) {
+            final r = regs.where((e) => e.id == rid).firstOrNull;
+            return r != null ? '${r.registerCode} (${r.name})' : 'Laci #$rid';
+          }
+
           return AlertDialog(
             insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
             title: const Text('Kelola Laci Kas & Penugasan'),
@@ -112,223 +146,255 @@ class _SettingsScreenState extends State<SettingsScreen> {
               dCtx,
               maxWidth: 520,
               child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text('Daftar Laci Kas Terdaftar', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
-                    const SizedBox(height: 6),
-                    ...regs.map(
-                      (r) => ListTile(
-                        dense: true,
-                        contentPadding: EdgeInsets.zero,
-                        leading: Icon(Icons.point_of_sale_rounded,
-                            color: r.isActive ? AppTheme.primaryGreen : AppTheme.textMuted),
-                        title: Text('${r.registerCode} — ${r.name}'),
-                        subtitle: Text(r.isShared ? 'Mode: Shared Drawer' : 'Mode: Individual Drawer'),
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    '1. Daftar Laci Kas',
+                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                  ),
+                  const SizedBox(height: 6),
+                  ...regs.map(
+                    (r) => ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(
+                        Icons.point_of_sale_rounded,
+                        color: r.isActive ? AppTheme.primaryGreen : AppTheme.textMuted,
+                      ),
+                      title: Text('${r.registerCode} — ${r.name}'),
+                      subtitle: Text(
+                        r.id == 1 ? 'Laci utama bawaan toko' : 'Laci kasir tambahan',
+                        style: const TextStyle(fontSize: 11.5),
                       ),
                     ),
-                    const Divider(),
-                    LayoutBuilder(
-                      builder: (context, constraints) {
-                        final codeField = TextField(
-                          controller: codeCtrl,
-                          decoration: const InputDecoration(labelText: 'Kode Laci (cth: REG-02)'),
-                        );
-                        final nameField = TextField(
-                          controller: nameCtrl,
-                          decoration: const InputDecoration(labelText: 'Nama Laci Kas'),
-                        );
-                        final addBtn = ElevatedButton(
-                          onPressed: () async {
-                            final code = codeCtrl.text.trim().toUpperCase();
-                            final name = nameCtrl.text.trim();
-                            if (code.isEmpty || name.isEmpty) return;
-                            try {
-                              await DatabaseHelper.instance.insertCashRegister(
-                                CashRegisterModel(registerCode: code, name: name, isShared: false),
+                  ),
+                  const SizedBox(height: 6),
+                  LayoutBuilder(
+                    builder: (context, constraints) {
+                      final codeField = TextField(
+                        controller: codeCtrl,
+                        decoration: const InputDecoration(labelText: 'Kode (cth: REG-02)'),
+                      );
+                      final nameField = TextField(
+                        controller: nameCtrl,
+                        decoration: const InputDecoration(labelText: 'Nama Laci Kas'),
+                      );
+                      final addBtn = ElevatedButton(
+                        onPressed: () async {
+                          final code = codeCtrl.text.trim().toUpperCase();
+                          final name = nameCtrl.text.trim();
+                          if (code.isEmpty || name.isEmpty) return;
+                          try {
+                            await DatabaseHelper.instance.insertCashRegister(
+                              CashRegisterModel(registerCode: code, name: name, isShared: false),
+                            );
+                            await settingsProv.refreshRegistersAndAssignments();
+                            setDState(() {
+                              selectedRegId = settingsProv.cashRegisters.last.id;
+                            });
+                          } catch (e) {
+                            if (dCtx.mounted) {
+                              ScaffoldMessenger.of(dCtx).showSnackBar(
+                                SnackBar(content: Text('$e'), backgroundColor: AppTheme.accentRed),
                               );
-                              await settingsProv.refreshRegistersAndAssignments();
-                              setDState(() {
-                                selectedRegId = settingsProv.cashRegisters.last.id;
-                              });
-                            } catch (e) {
-                              if (dCtx.mounted) {
-                                ScaffoldMessenger.of(dCtx).showSnackBar(
-                                  SnackBar(content: Text('$e'), backgroundColor: AppTheme.accentRed),
-                                );
-                              }
                             }
-                          },
-                          child: const Text('Tambah'),
-                        );
-                        if (constraints.maxWidth < 380) {
-                          return Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              Row(
-                                children: [
-                                  Expanded(child: codeField),
-                                  const SizedBox(width: 8),
-                                  Expanded(flex: 2, child: nameField),
-                                ],
-                              ),
-                              const SizedBox(height: 8),
-                              addBtn,
-                            ],
-                          );
-                        }
-                        return Row(
+                          }
+                        },
+                        child: const Text('Tambah'),
+                      );
+                      if (constraints.maxWidth < 380) {
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
-                            Expanded(child: codeField),
-                            const SizedBox(width: 8),
-                            Expanded(flex: 2, child: nameField),
-                            const SizedBox(width: 8),
+                            Row(
+                              children: [
+                                Expanded(child: codeField),
+                                const SizedBox(width: 8),
+                                Expanded(flex: 2, child: nameField),
+                              ],
+                            ),
+                            const SizedBox(height: 8),
                             addBtn,
                           ],
                         );
-                      },
-                    ),
-                    const Divider(height: 24),
-                    const Text('Aturan Assignment (terminal+kasir > kasir > terminal)',
-                        style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
-                    const SizedBox(height: 6),
-                    if (assigns.isEmpty)
-                      const Text('Belum ada assignment khusus (menggunakan REG-MAIN pada mode SHARED_DRAWER).',
-                          style: TextStyle(fontSize: 12, color: AppTheme.textMuted))
-                    else
-                      ...assigns.map(
-                        (a) => ListTile(
-                          dense: true,
-                          contentPadding: EdgeInsets.zero,
-                          title: Text(
-                            'Laci #${a.cashRegisterId} • Term: ${a.terminalId ?? "*"} • Kasir: ${a.cashierId ?? "*"}',
-                          ),
-                          subtitle: Text('Prioritas: ${a.priority} • Rank: ${a.specificityRank}'),
-                          trailing: IconButton(
-                            icon: const Icon(Icons.delete_outline, color: AppTheme.accentRed, size: 18),
-                            onPressed: () async {
-                              if (a.id == null) return;
-                              await DatabaseHelper.instance.deleteCashRegisterAssignment(a.id!);
-                              await settingsProv.refreshRegistersAndAssignments();
-                              setDState(() {});
-                            },
-                          ),
+                      }
+                      return Row(
+                        children: [
+                          Expanded(child: codeField),
+                          const SizedBox(width: 8),
+                          Expanded(flex: 2, child: nameField),
+                          const SizedBox(width: 8),
+                          addBtn,
+                        ],
+                      );
+                    },
+                  ),
+                  const Divider(height: 24),
+                  const Text(
+                    '2. Pilih Laci per HP / Kasir',
+                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                  ),
+                  const SizedBox(height: 4),
+                  const Text(
+                    'Cukup pilih HP dan/atau akun kasir lalu pilih lacinya. Jika sudah ada aturan sebelumnya untuk sasaran sama, otomatis diperbarui.',
+                    style: TextStyle(fontSize: 11.5, color: AppTheme.textMuted),
+                  ),
+                  const SizedBox(height: 8),
+                  if (assigns.isEmpty)
+                    const Text(
+                      'Belum ada penugasan khusus (default memakai REG-MAIN).',
+                      style: TextStyle(fontSize: 12, color: AppTheme.textMuted),
+                    )
+                  else
+                    ...assigns.map(
+                      (a) => ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(
+                          '${describeTerminal(a.terminalId)} • ${describeCashier(a.cashierId)}',
+                          style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 12.5),
+                        ),
+                        subtitle: Text(
+                          'Memakai: ${describeRegister(a.cashRegisterId)}',
+                          style: const TextStyle(fontSize: 11.5),
+                        ),
+                        trailing: IconButton(
+                          icon: const Icon(Icons.delete_outline, color: AppTheme.accentRed, size: 18),
+                          onPressed: () async {
+                            if (a.id == null) return;
+                            await DatabaseHelper.instance.deleteCashRegisterAssignment(a.id!);
+                            await settingsProv.refreshRegistersAndAssignments();
+                            setDState(() {});
+                          },
                         ),
                       ),
-                    const SizedBox(height: 8),
-                    DropdownButtonFormField<int>(
-                      initialValue: selectedRegId,
+                    ),
+                  const SizedBox(height: 8),
+                  DropdownButtonFormField<int>(
+                    initialValue: selectedRegId,
+                    isExpanded: true,
+                    isDense: false,
+                    itemHeight: null,
+                    decoration: const InputDecoration(
+                      labelText: 'Gunakan Laci Kas',
+                      contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    ),
+                    selectedItemBuilder: (_) => regs
+                        .map(
+                          (r) => Align(
+                            alignment: AlignmentDirectional.centerStart,
+                            child: Text(
+                              '${r.registerCode} — ${r.name}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              softWrap: false,
+                            ),
+                          ),
+                        )
+                        .toList(),
+                    items: regs
+                        .map((r) => DropdownMenuItem(
+                              value: r.id,
+                              child: Text('${r.registerCode} — ${r.name}', maxLines: 1, overflow: TextOverflow.ellipsis),
+                            ))
+                        .toList(),
+                    onChanged: (v) => setDState(() => selectedRegId = v),
+                  ),
+                  const SizedBox(height: 8),
+                  AppBreakpoints.buildResponsivePair(
+                    minPairWidth: 380,
+                    spacing: 8,
+                    first: DropdownButtonFormField<String?>(
+                      initialValue: selectedTerminalId,
                       isExpanded: true,
                       isDense: false,
                       itemHeight: null,
                       decoration: const InputDecoration(
-                        labelText: 'Pilih Laci Kas',
+                        labelText: 'Untuk HP / Perangkat',
                         contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                       ),
-                      selectedItemBuilder: (_) => regs
+                      selectedItemBuilder: (_) => terminalItems
                           .map(
-                            (r) => Align(
+                            (it) => Align(
                               alignment: AlignmentDirectional.centerStart,
-                              child: Text(
-                                '${r.registerCode} (${r.name})',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                softWrap: false,
-                              ),
+                              child: Text(it.label, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
                             ),
                           )
                           .toList(),
-                      items: regs
-                          .map((r) => DropdownMenuItem(
-                                value: r.id,
-                                child: Text('${r.registerCode} (${r.name})', maxLines: 1, overflow: TextOverflow.ellipsis),
-                              ))
-                          .toList(),
-                      onChanged: (v) => setDState(() => selectedRegId = v),
-                    ),
-                    const SizedBox(height: 8),
-                    AppBreakpoints.buildResponsivePair(
-                      minPairWidth: 380,
-                      spacing: 8,
-                      first: TextField(
-                        controller: termCtrl,
-                        decoration: const InputDecoration(labelText: 'Terminal ID (opsional)'),
-                      ),
-                      second: DropdownButtonFormField<int?>(
-                        initialValue: selectedCashierId,
-                        isExpanded: true,
-                        isDense: false,
-                        itemHeight: null,
-                        decoration: const InputDecoration(
-                          labelText: 'Kasir (opsional)',
-                          contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                        ),
-                        selectedItemBuilder: (_) => [
-                          'Semua Kasir (*)',
-                          ...users.map((u) => u.name),
-                        ]
-                            .map(
-                              (l) => Align(
-                                alignment: AlignmentDirectional.centerStart,
-                                child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
-                              ),
-                            )
-                            .toList(),
-                        items: [
-                          const DropdownMenuItem<int?>(
-                            value: null,
-                            child: Text('Semua Kasir (*)', maxLines: 1, overflow: TextOverflow.ellipsis),
+                      items: [
+                        for (final it in terminalItems)
+                          DropdownMenuItem<String?>(
+                            value: it.id,
+                            child: Text(it.label, maxLines: 1, overflow: TextOverflow.ellipsis),
                           ),
-                          ...users.map((u) => DropdownMenuItem<int?>(
-                                value: u.id,
-                                child: Text(u.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-                              )),
-                        ],
-                        onChanged: (v) => setDState(() => selectedCashierId = v),
-                      ),
+                      ],
+                      onChanged: (v) => setDState(() => selectedTerminalId = v),
                     ),
-                    const SizedBox(height: 8),
-                    AppBreakpoints.buildResponsivePair(
-                      minPairWidth: 320,
-                      spacing: 8,
-                      first: TextField(
-                        controller: prioCtrl,
-                        keyboardType: TextInputType.number,
-                        decoration: const InputDecoration(labelText: 'Prioritas Angka'),
+                    second: DropdownButtonFormField<int?>(
+                      initialValue: selectedCashierId,
+                      isExpanded: true,
+                      isDense: false,
+                      itemHeight: null,
+                      decoration: const InputDecoration(
+                        labelText: 'Untuk Akun Kasir',
+                        contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                       ),
-                      second: SizedBox(
-                        width: double.infinity,
-                        child: ElevatedButton(
-                          onPressed: () async {
-                            if (selectedRegId == null) return;
-                            try {
-                              await DatabaseHelper.instance.saveCashRegisterAssignment(
-                                CashRegisterAssignmentModel(
-                                  cashRegisterId: selectedRegId!,
-                                  terminalId: termCtrl.text.trim().isEmpty ? null : termCtrl.text.trim(),
-                                  cashierId: selectedCashierId,
-                                  priority: int.tryParse(prioCtrl.text.trim()) ?? 0,
-                                  assignedBy: authProv.currentUser?.name ?? 'Admin',
-                                ),
-                                actor: authProv.currentUser,
-                              );
-                              await settingsProv.refreshRegistersAndAssignments();
-                              setDState(() {});
-                            } catch (e) {
-                              if (dCtx.mounted) {
-                                ScaffoldMessenger.of(dCtx).showSnackBar(
-                                  SnackBar(content: Text('$e'), backgroundColor: AppTheme.accentRed),
-                                );
-                              }
-                            }
-                          },
-                          child: const Text('Simpan Assignment'),
+                      selectedItemBuilder: (_) => [
+                        'Semua Kasir (*)',
+                        ...users.map((u) => u.name),
+                      ]
+                          .map(
+                            (l) => Align(
+                              alignment: AlignmentDirectional.centerStart,
+                              child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                            ),
+                          )
+                          .toList(),
+                      items: [
+                        const DropdownMenuItem<int?>(
+                          value: null,
+                          child: Text('Semua Kasir (*)', maxLines: 1, overflow: TextOverflow.ellipsis),
                         ),
-                      ),
+                        ...users.map((u) => DropdownMenuItem<int?>(
+                              value: u.id,
+                              child: Text(u.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                            )),
+                      ],
+                      onChanged: (v) => setDState(() => selectedCashierId = v),
                     ),
-                  ],
-                ),
+                  ),
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    width: double.infinity,
+                    child: ElevatedButton.icon(
+                      icon: const Icon(Icons.check_rounded, size: 18),
+                      label: const Text('Simpan Penugasan Laci'),
+                      onPressed: () async {
+                        if (selectedRegId == null) return;
+                        try {
+                          await DatabaseHelper.instance.saveSimpleCashRegisterAssignment(
+                            cashRegisterId: selectedRegId!,
+                            terminalId: selectedTerminalId,
+                            cashierId: selectedCashierId,
+                            actor: authProv.currentUser,
+                          );
+                          await settingsProv.refreshRegistersAndAssignments();
+                          await srvProv?.refreshStatus();
+                          setDState(() {});
+                        } catch (e) {
+                          if (dCtx.mounted) {
+                            ScaffoldMessenger.of(dCtx).showSnackBar(
+                              SnackBar(content: Text('$e'), backgroundColor: AppTheme.accentRed),
+                            );
+                          }
+                        }
+                      },
+                    ),
+                  ),
+                ],
               ),
+            ),
             actions: [
               TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Tutup')),
             ],
@@ -338,8 +404,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
     ).whenComplete(() {
       codeCtrl.dispose();
       nameCtrl.dispose();
-      termCtrl.dispose();
-      prioCtrl.dispose();
     });
   }
 
@@ -609,52 +673,55 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 Container(
                   padding: const EdgeInsets.all(16),
                   decoration: AppTheme.cardDecoration(),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text('Penomoran Nota, Mata Uang & Pajak',
-                          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
-                      const SizedBox(height: 12),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: TextField(
-                              controller: _currencyCtrl,
-                              decoration: const InputDecoration(labelText: 'Simbol Mata Uang (Rp)'),
+                  child: Material(
+                    type: MaterialType.transparency,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text('Penomoran Nota, Mata Uang & Pajak',
+                            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
+                        const SizedBox(height: 12),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: TextField(
+                                controller: _currencyCtrl,
+                                decoration: const InputDecoration(labelText: 'Simbol Mata Uang (Rp)'),
+                              ),
                             ),
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: TextField(
-                              controller: _invoicePrefixCtrl,
-                              decoration: const InputDecoration(labelText: 'Prefix Nota (INV)'),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: TextField(
+                                controller: _invoicePrefixCtrl,
+                                decoration: const InputDecoration(labelText: 'Prefix Nota (INV)'),
+                              ),
                             ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 10),
-                      TextField(
-                        controller: _invoiceFormatCtrl,
-                        decoration: const InputDecoration(
-                          labelText: 'Format Nomor Transaksi',
-                          helperText: 'Token tersedia: {PREFIX}, {YYYYMMDD}, {HHMM}, {RAND}',
+                          ],
                         ),
-                      ),
-                      const SizedBox(height: 8),
-                      SwitchListTile(
-                        dense: true,
-                        contentPadding: EdgeInsets.zero,
-                        title: const Text('Aktifkan PPN / Pajak Penjualan Default'),
-                        value: _taxEnabled,
-                        onChanged: (v) => setState(() => _taxEnabled = v),
-                      ),
-                      if (_taxEnabled)
+                        const SizedBox(height: 10),
                         TextField(
-                          controller: _taxRateCtrl,
-                          keyboardType: TextInputType.number,
-                          decoration: const InputDecoration(labelText: 'Persentase Pajak (%)', suffixText: '%'),
+                          controller: _invoiceFormatCtrl,
+                          decoration: const InputDecoration(
+                            labelText: 'Format Nomor Transaksi',
+                            helperText: 'Token tersedia: {PREFIX}, {YYYYMMDD}, {HHMM}, {RAND}',
+                          ),
                         ),
-                    ],
+                        const SizedBox(height: 8),
+                        SwitchListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          title: const Text('Aktifkan PPN / Pajak Penjualan Default'),
+                          value: _taxEnabled,
+                          onChanged: (v) => setState(() => _taxEnabled = v),
+                        ),
+                        if (_taxEnabled)
+                          TextField(
+                            controller: _taxRateCtrl,
+                            keyboardType: TextInputType.number,
+                            decoration: const InputDecoration(labelText: 'Persentase Pajak (%)', suffixText: '%'),
+                          ),
+                      ],
+                    ),
                   ),
                 ),
                 const SizedBox(height: 16),
@@ -663,204 +730,226 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 Container(
                   padding: const EdgeInsets.all(16),
                   decoration: AppTheme.cardDecoration(),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text('Perangkat Keras, Struk & SDM',
-                          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
-                      const SizedBox(height: 8),
-                      ListTile(
-                        contentPadding: EdgeInsets.zero,
-                        leading: const CircleAvatar(
-                          backgroundColor: AppTheme.primaryGreenSoft,
-                          child: Icon(Icons.print_rounded, color: AppTheme.primaryGreen),
+                  child: Material(
+                    type: MaterialType.transparency,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text('Perangkat Keras, Struk & SDM',
+                            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
+                        const SizedBox(height: 8),
+                        ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          leading: const CircleAvatar(
+                            backgroundColor: AppTheme.primaryGreenSoft,
+                            child: Icon(Icons.print_rounded, color: AppTheme.primaryGreen),
+                          ),
+                          title: const Text('Manajemen Printer (Thermal, Laser, Dot Matrix)'),
+                          subtitle: Text('Printer utama: ${printerProv.defaultPrinter?.name ?? "Belum diatur"}'),
+                          trailing: const Icon(Icons.chevron_right_rounded),
+                          onTap: () => Navigator.push(
+                            context,
+                            MaterialPageRoute(builder: (_) => const PrinterManagementScreen()),
+                          ),
                         ),
-                        title: const Text('Manajemen Printer (Thermal, Laser, Dot Matrix)'),
-                        subtitle: Text('Printer utama: ${printerProv.defaultPrinter?.name ?? "Belum diatur"}'),
-                        trailing: const Icon(Icons.chevron_right_rounded),
-                        onTap: () => Navigator.push(
-                          context,
-                          MaterialPageRoute(builder: (_) => const PrinterManagementScreen()),
-                        ),
-                      ),
-                      const Divider(height: 1),
-                      ListTile(
-                        contentPadding: EdgeInsets.zero,
-                        leading: CircleAvatar(
-                          backgroundColor: Colors.blue.shade50,
-                          child: const Icon(Icons.receipt_long_rounded, color: AppTheme.accentBlue),
-                        ),
-                        title: const Text('Pengaturan Template & Layout Struk'),
-                        subtitle: const Text('Minimalis / Profesional / Retail / Konter HP / Servis'),
-                        trailing: const Icon(Icons.chevron_right_rounded),
-                        onTap: () => Navigator.push(
-                          context,
-                          MaterialPageRoute(builder: (_) => const ReceiptSettingsScreen()),
-                        ),
-                      ),
-                      if (auth.hasPermission(AppPermissions.manageEmployees)) ...[
                         const Divider(height: 1),
                         ListTile(
                           contentPadding: EdgeInsets.zero,
                           leading: CircleAvatar(
-                            backgroundColor: Colors.purple.shade50,
-                            child: const Icon(Icons.manage_accounts_rounded, color: AppTheme.accentPurple),
+                            backgroundColor: Colors.blue.shade50,
+                            child: const Icon(Icons.receipt_long_rounded, color: AppTheme.accentBlue),
                           ),
-                          title: const Text('Manajemen Karyawan & Hak Akses'),
-                          subtitle: const Text('Tambah karyawan, atur 7 role & 15 izin granular'),
+                          title: const Text('Pengaturan Template & Layout Struk'),
+                          subtitle: const Text('Minimalis / Profesional / Retail / Konter HP / Servis'),
                           trailing: const Icon(Icons.chevron_right_rounded),
                           onTap: () => Navigator.push(
                             context,
-                            MaterialPageRoute(builder: (_) => const EmployeeManagementScreen()),
+                            MaterialPageRoute(builder: (_) => const ReceiptSettingsScreen()),
                           ),
                         ),
-                      ],
-                      const SizedBox(height: 10),
-                      SizedBox(
-                        width: double.infinity,
-                        child: OutlinedButton.icon(
-                          icon: const Icon(Icons.point_of_sale_rounded, color: AppTheme.accentOrange),
-                          label: const Text('Tes Buka Laci Kasir RJ11 (Hardware ESC/POS)',
-                              style: TextStyle(color: AppTheme.accentOrange)),
-                          onPressed: () async {
-                            final thermalPrinter = printerProv.getPreferredPrinterFor('thermal');
-                            final res = await PrinterManager.openCashDrawer(thermalPrinter);
-                            await auth.logAction('buka_laci', 'Tes buka laci kasir (${res.message})');
-                            if (context.mounted) {
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(
-                                  content: Text(res.message),
-                                  backgroundColor: res.success ? AppTheme.success : AppTheme.accentOrange,
-                                ),
-                              );
-                            }
-                          },
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 16),
-
-                // Fondasi Multi-Device, Laci Kas & Foreground Service (Tahap 1)
-                Consumer<SettingsProvider>(
-                  builder: (_, sProv, _) => Container(
-                    padding: const EdgeInsets.all(16),
-                    decoration: AppTheme.cardDecoration(),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        const Text(
-                          'Fondasi Multi-Device, Laci Kas & Android Service',
-                          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
-                        ),
-                        const SizedBox(height: 6),
-                        const Text(
-                          'Tentukan mode shift/laci kas (Shared vs Individual) dan kelola penugasan laci kas. Server LAN aktif akan diaktifkan pada Tahap 2.',
-                          style: TextStyle(fontSize: 12, color: AppTheme.textMuted),
-                        ),
-                        const SizedBox(height: 12),
-                        DropdownButtonFormField<String>(
-                          initialValue: sProv.drawerMode,
-                          isExpanded: true,
-                          isDense: false,
-                          itemHeight: null,
-                          decoration: const InputDecoration(
-                            labelText: 'Mode Operasional Laci Kas',
-                            prefixIcon: Icon(Icons.point_of_sale_rounded),
-                            contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                        if (auth.hasPermission(AppPermissions.manageEmployees)) ...[
+                          const Divider(height: 1),
+                          ListTile(
+                            contentPadding: EdgeInsets.zero,
+                            leading: CircleAvatar(
+                              backgroundColor: Colors.purple.shade50,
+                              child: const Icon(Icons.manage_accounts_rounded, color: AppTheme.accentPurple),
+                            ),
+                            title: const Text('Manajemen Karyawan & Hak Akses'),
+                            subtitle: const Text('Tambah karyawan, atur 7 role & 15 izin granular'),
+                            trailing: const Icon(Icons.chevron_right_rounded),
+                            onTap: () => Navigator.push(
+                              context,
+                              MaterialPageRoute(builder: (_) => const EmployeeManagementScreen()),
+                            ),
                           ),
-                          selectedItemBuilder: (_) => DrawerMode.all
-                              .map(
-                                (m) => Align(
-                                  alignment: AlignmentDirectional.centerStart,
-                                  child: Text(
-                                    DrawerMode.label(m),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    softWrap: false,
-                                  ),
-                                ),
-                              )
-                              .toList(),
-                          items: DrawerMode.all
-                              .map((m) => DropdownMenuItem(
-                                    value: m,
-                                    child: Text(DrawerMode.label(m), maxLines: 1, overflow: TextOverflow.ellipsis),
-                                  ))
-                              .toList(),
-                          onChanged: (val) async {
-                            if (val == null || val == sProv.drawerMode) return;
-                            try {
-                              await sProv.updateDrawerMode(val, actor: auth.currentUser);
-                              if (context.mounted) {
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  SnackBar(
-                                    content: Text('Mode laci kas diubah ke $val'),
-                                    backgroundColor: AppTheme.success,
-                                  ),
-                                );
-                              }
-                            } catch (e) {
-                              if (context.mounted) {
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  SnackBar(
-                                    content: Text(e.toString().replaceFirst('Bad state: ', '')),
-                                    backgroundColor: AppTheme.accentRed,
-                                  ),
-                                );
-                              }
-                            }
-                          },
-                        ),
+                        ],
                         const SizedBox(height: 10),
-                        Wrap(
-                          spacing: 10,
-                          runSpacing: 8,
-                          children: [
-                            OutlinedButton.icon(
-                              icon: const Icon(Icons.wifi_tethering_rounded),
-                              label: const Text('Server LAN & Terminal Staff'),
-                              onPressed: () {
-                                Navigator.push(
-                                  context,
-                                  MaterialPageRoute(
-                                    builder: (_) => const MultiDeviceServerScreen(),
+                        SizedBox(
+                          width: double.infinity,
+                          child: OutlinedButton.icon(
+                            icon: const Icon(Icons.point_of_sale_rounded, color: AppTheme.accentOrange),
+                            label: const Text('Tes Buka Laci Kasir RJ11 (Hardware ESC/POS)',
+                                style: TextStyle(color: AppTheme.accentOrange)),
+                            onPressed: () async {
+                              final thermalPrinter = printerProv.getPreferredPrinterFor('thermal');
+                              final res = await PrinterManager.openCashDrawer(thermalPrinter);
+                              await auth.logAction('buka_laci', 'Tes buka laci kasir (${res.message})');
+                              if (context.mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                    content: Text(res.message),
+                                    backgroundColor: res.success ? AppTheme.success : AppTheme.accentOrange,
                                   ),
                                 );
-                              },
-                            ),
-                            OutlinedButton.icon(
-                              icon: const Icon(Icons.assignment_ind_rounded),
-                              label: Text('Kelola Laci & Assignment (${sProv.cashRegisters.length})'),
-                              onPressed: _showCashRegisterManagerDialog,
-                            ),
-                            OutlinedButton.icon(
-                              icon: Icon(
-                                _fgsStatus.isRunning ? Icons.check_circle_outline : Icons.layers_outlined,
-                                color: _fgsStatus.isRunning ? AppTheme.success : AppTheme.primaryGreen,
-                              ),
-                              label: Text(
-                                _fgsStatus.isRunning
-                                    ? 'FGS Shell Aktif (${_fgsStatus.ipSummary})'
-                                    : 'Uji FGS specialUse Shell',
-                              ),
-                              onPressed: () async {
-                                final next = _fgsStatus.isRunning
-                                    ? await ServerLifecycleBridge.stopForegroundServerShell()
-                                    : await ServerLifecycleBridge.startForegroundServerShell(
-                                        storeName: sProv.storeName,
-                                      );
-                                if (mounted) {
-                                  setState(() => _fgsStatus = next);
-                                }
-                              },
-                            ),
-                          ],
+                              }
+                            },
+                          ),
                         ),
                       ],
                     ),
                   ),
+                ),
+                const SizedBox(height: 16),
+
+                // Kasir Multi-HP & Laci Kas
+                Consumer<SettingsProvider>(
+                  builder: (_, sProv, _) {
+                    final srvProv = _tryReadServer(context, listen: true);
+                    final isSrvRunning = srvProv?.isRunning ?? false;
+                    return Container(
+                      padding: const EdgeInsets.all(16),
+                      decoration: AppTheme.cardDecoration(),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            'Kasir Multi-HP & Laci Kas',
+                            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+                          ),
+                          const SizedBox(height: 4),
+                          const Text(
+                            'Hubungkan HP Kasir Staff lewat Wi-Fi toko dan pilih apakah kasir memakai 1 laci bersama atau laci masing-masing.',
+                            style: TextStyle(fontSize: 12, color: AppTheme.textMuted),
+                          ),
+                          if (srvProv != null) ...[
+                            const SizedBox(height: 8),
+                            Material(
+                              type: MaterialType.transparency,
+                              child: SwitchListTile(
+                                contentPadding: EdgeInsets.zero,
+                                title: const Text(
+                                  'Aktifkan Server Multi-HP (Wi-Fi / LAN)',
+                                  style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13.5),
+                                ),
+                                subtitle: Text(
+                                  isSrvRunning
+                                      ? 'Aktif (${srvProv.localIps.firstOrNull ?? "-"}:${srvProv.port}) • ${srvProv.connectedSockets.length} HP tersambung'
+                                      : 'Mati — nyalakan hanya jika memakai lebih dari 1 HP kasir',
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    color: isSrvRunning ? AppTheme.success : AppTheme.textMuted,
+                                  ),
+                                ),
+                                value: isSrvRunning,
+                                onChanged: srvProv.isBusy
+                                    ? null
+                                    : (val) async {
+                                        if (val) {
+                                          await srvProv.startServer(port: srvProv.port);
+                                        } else {
+                                          await srvProv.stopServer();
+                                        }
+                                      },
+                              ),
+                            ),
+                          ],
+                          const SizedBox(height: 10),
+                          DropdownButtonFormField<String>(
+                            initialValue: sProv.drawerMode,
+                            isExpanded: true,
+                            isDense: false,
+                            itemHeight: null,
+                            decoration: const InputDecoration(
+                              labelText: 'Mode Laci Kas',
+                              prefixIcon: Icon(Icons.point_of_sale_rounded),
+                              contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                            ),
+                            selectedItemBuilder: (_) => DrawerMode.all
+                                .map(
+                                  (m) => Align(
+                                    alignment: AlignmentDirectional.centerStart,
+                                    child: Text(
+                                      _friendlyDrawerModeLabel(m),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      softWrap: false,
+                                    ),
+                                  ),
+                                )
+                                .toList(),
+                            items: DrawerMode.all
+                                .map((m) => DropdownMenuItem(
+                                      value: m,
+                                      child: Text(
+                                        _friendlyDrawerModeLabel(m),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ))
+                                .toList(),
+                            onChanged: (val) async {
+                              if (val == null || val == sProv.drawerMode) return;
+                              try {
+                                await sProv.updateDrawerMode(val, actor: auth.currentUser);
+                                if (context.mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(
+                                      content: Text('Mode laci diubah ke ${_friendlyDrawerModeLabel(val)}'),
+                                      backgroundColor: AppTheme.success,
+                                    ),
+                                  );
+                                }
+                              } catch (e) {
+                                if (context.mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(
+                                      content: Text(e.toString().replaceFirst('Bad state: ', '')),
+                                      backgroundColor: AppTheme.accentRed,
+                                    ),
+                                  );
+                                }
+                              }
+                            },
+                          ),
+                          const SizedBox(height: 12),
+                          Wrap(
+                            spacing: 10,
+                            runSpacing: 8,
+                            children: [
+                              ElevatedButton.icon(
+                                icon: const Icon(Icons.qr_code_2_rounded, size: 18),
+                                label: const Text('Atur HP Staff & QR Pairing'),
+                                onPressed: () {
+                                  Navigator.push(
+                                    context,
+                                    MaterialPageRoute(
+                                      builder: (_) => const MultiDeviceServerScreen(),
+                                    ),
+                                  );
+                                },
+                              ),
+                              OutlinedButton.icon(
+                                icon: const Icon(Icons.point_of_sale_rounded, size: 18),
+                                label: Text('Kelola Laci Kas (${sProv.cashRegisters.length})'),
+                                onPressed: _showCashRegisterManagerDialog,
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    );
+                  },
                 ),
                 const SizedBox(height: 16),
 

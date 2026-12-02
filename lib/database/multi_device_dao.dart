@@ -1507,4 +1507,47 @@ class MultiDeviceDao {
       whereArgs: [jobUuid],
     );
   }
+
+  /// Mengantrekan ulang seluruh print job yang gagal secara massal dengan tetap
+  /// mempertahankan `drawer_pulse_sent` (anti buka laci ganda).
+  Future<({int count, List<int?> printerIds})> retryAllFailedPrintJobs() async {
+    final db = await _dbHelper.database;
+    return await db.transaction((txn) async {
+      final rows = await txn.query(
+        'print_jobs',
+        columns: ['id', 'printer_id'],
+        where: 'status = ?',
+        whereArgs: [PrintJobStatus.failed],
+      );
+      if (rows.isEmpty) {
+        return (count: 0, printerIds: <int?>[]);
+      }
+      final printerIds = rows
+          .map((r) => (r['printer_id'] as num?)?.toInt())
+          .toSet()
+          .toList();
+      final updated = await txn.update(
+        'print_jobs',
+        {
+          'status': PrintJobStatus.queued,
+          'error_message': '',
+          'completed_at': null,
+        },
+        where: 'status = ?',
+        whereArgs: [PrintJobStatus.failed],
+      );
+      return (count: updated, printerIds: printerIds);
+    });
+  }
+
+  /// Membersihkan riwayat antrean cetak yang sudah selesai (`submitted`) atau dibatalkan (`cancelled`)
+  /// agar halaman antrean printer tetap ringkas.
+  Future<int> clearCompletedPrintJobs() async {
+    final db = await _dbHelper.database;
+    return await db.delete(
+      'print_jobs',
+      where: 'status IN (?, ?)',
+      whereArgs: [PrintJobStatus.submitted, PrintJobStatus.cancelled],
+    );
+  }
 }

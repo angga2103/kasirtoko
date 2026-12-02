@@ -31,6 +31,122 @@ void _notifyStaffAccountabilityChange(
   } catch (_) {}
 }
 
+EvidencePhotoModel? _findEvidencePhoto(
+  List<EvidencePhotoModel> allPhotos, {
+  String photoUuid = '',
+  String linkedId = '',
+}) {
+  if (photoUuid.isNotEmpty) {
+    for (final p in allPhotos) {
+      if (p.photoUuid == photoUuid) return p;
+    }
+  }
+  if (linkedId.isNotEmpty) {
+    for (final p in allPhotos) {
+      if (p.linkedId == linkedId) return p;
+    }
+  }
+  return null;
+}
+
+Future<void> _showEvidencePreviewDialog(
+  BuildContext context, {
+  required String title,
+  String photoUuid = '',
+  String filePath = '',
+  String hash = '',
+  String linkedId = '',
+  List<EvidencePhotoModel> allPhotos = const [],
+}) async {
+  final matched = _findEvidencePhoto(
+    allPhotos,
+    photoUuid: photoUuid,
+    linkedId: linkedId,
+  );
+  final path = filePath.isNotEmpty ? filePath : (matched?.filePath ?? '');
+  final resolvedHash = hash.isNotEmpty ? hash : (matched?.sha256Hex ?? '');
+  final fileExists = path.isNotEmpty && File(path).existsSync();
+  String? verifyMsg;
+  bool verifyOk = false;
+
+  await showDialog<void>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setDlg) => AlertDialog(
+        insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
+        title: Text(title, style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.bold)),
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 420),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(10),
+                  child: Container(
+                    height: 220,
+                    color: Colors.grey.shade200,
+                    child: fileExists
+                        ? Image.file(File(path), fit: BoxFit.contain)
+                        : const Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Icon(Icons.image_not_supported_rounded, size: 42, color: Colors.grey),
+                              SizedBox(height: 6),
+                              Text('File foto bukti tidak tersedia di perangkat ini.',
+                                  style: TextStyle(fontSize: 12, color: AppTheme.textMuted)),
+                            ],
+                          ),
+                  ),
+                ),
+                if (matched != null) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    'Diunggah oleh ${matched.uploadedByName} • ${DateHelper.formatFull(matched.createdAt)}',
+                    style: const TextStyle(fontSize: 11.5, color: AppTheme.textSecondary),
+                  ),
+                ],
+                if (resolvedHash.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  OutlinedButton.icon(
+                    icon: const Icon(Icons.verified_user_outlined, size: 16),
+                    label: const Text('Cek Keaslian Foto'),
+                    onPressed: () async {
+                      final ok = await EvidencePhotoService.verifyFileSha256(path, resolvedHash);
+                      if (!ctx.mounted) return;
+                      setDlg(() {
+                        verifyOk = ok;
+                        verifyMsg = ok
+                            ? 'Foto asli — utuh dan cocok dengan rekaman keamanan.'
+                            : 'File foto hilang atau sudah berubah!';
+                      });
+                    },
+                  ),
+                ],
+                if (verifyMsg != null) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    verifyMsg!,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: verifyOk ? AppTheme.primaryGreen : AppTheme.accentRed,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Tutup')),
+        ],
+      ),
+    ),
+  );
+}
+
 class CashierDepositsSupervisionTab extends StatefulWidget {
   final Map<String, dynamic> report;
   final bool loading;
@@ -79,6 +195,36 @@ class CashierDepositsSupervisionTab extends StatefulWidget {
 class _CashierDepositsSupervisionTabState
     extends State<CashierDepositsSupervisionTab> {
   final _dao = CashierAccountabilityDao();
+  bool _showAdvancedFilters = false;
+  bool _showFullKpi = false;
+
+  ({String label, Color color}) _unifiedSessionStatus(
+    CashierAccountabilitySessionModel s,
+  ) {
+    if (s.depositStatus == DepositStatus.pendingAdmin) {
+      return (label: 'Menunggu ACC Admin', color: AppTheme.accentBlue);
+    }
+    if (s.discrepancyStatus == DiscrepancyStatus.underInvestigation) {
+      return (label: 'Selisih Perlu Diperiksa', color: AppTheme.accentOrange);
+    }
+    if (s.discrepancyStatus == DiscrepancyStatus.shortage &&
+        s.settlementStatus != SettlementStatus.settled &&
+        s.settlementStatus != SettlementStatus.adjustedByAdmin) {
+      return (label: 'Kurang / Belum Lunas', color: AppTheme.accentRed);
+    }
+    if (s.discrepancyStatus == DiscrepancyStatus.surplus &&
+        s.settlementStatus != SettlementStatus.settled &&
+        s.settlementStatus != SettlementStatus.adjustedByAdmin) {
+      return (label: 'Ada Kelebihan (Perlu Cek)', color: AppTheme.accentBlue);
+    }
+    if (s.remainingRecognizedToDeposit > 0.01) {
+      return (
+        label: s.isOpen ? 'Shift Berjalan' : 'Belum Setor Penuh',
+        color: s.isOpen ? Colors.teal : AppTheme.accentOrange,
+      );
+    }
+    return (label: 'Selesai & Cocok', color: AppTheme.primaryGreen);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -95,10 +241,18 @@ class _CashierDepositsSupervisionTabState
             .toList();
     final pendingExpenses =
         (widget.report['allPendingExpenses'] as List<CashFlowModel>?) ?? const [];
+    final pendingPayments =
+        ((widget.report['payments'] as List<CashierShortagePaymentModel>?) ?? const [])
+            .where((p) => p.isPending)
+            .toList();
+    final evidencePhotos =
+        (widget.report['evidencePhotos'] as List<EvidencePhotoModel>?) ?? const [];
     final sharedRollup =
         (widget.report['sharedStorageRollup'] as List<dynamic>?) ?? const [];
     final branches =
         (widget.report['branches'] as List<String>?) ?? const <String>[];
+    final pendingActionCount =
+        pendingDeposits.length + pendingExpenses.length + pendingPayments.length;
 
     return RefreshIndicator(
       onRefresh: widget.onRefresh,
@@ -116,6 +270,9 @@ class _CashierDepositsSupervisionTabState
             canSelectCashier: widget.canAdminVerify,
             depositStatusFilter: widget.depositStatusFilter,
             settlementStatusFilter: widget.settlementStatusFilter,
+            showAdvanced: _showAdvancedFilters,
+            onToggleAdvanced: () =>
+                setState(() => _showAdvancedFilters = !_showAdvancedFilters),
             onDatePresetChanged: widget.onDatePresetChanged,
             onBranchChanged: widget.onBranchChanged,
             onCashierChanged: widget.onCashierChanged,
@@ -130,45 +287,83 @@ class _CashierDepositsSupervisionTabState
               child: Center(child: CircularProgressIndicator()),
             )
           else ...[
-            _KpiGrid(kpis: kpis),
+            _KpiGrid(
+              kpis: kpis,
+              expanded: _showFullKpi,
+              onToggleExpanded: () => setState(() => _showFullKpi = !_showFullKpi),
+            ),
             const SizedBox(height: 12),
 
-            if (sharedRollup.isNotEmpty) ...[
-              Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: Colors.blueGrey.shade50,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: Colors.blueGrey.shade200),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text(
-                      'Ringkasan Wadah Penyimpanan Bersama (Tanggung Jawab Kasir Tetap Terpisah)',
-                      style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5),
-                    ),
-                    const SizedBox(height: 6),
-                    for (final item in sharedRollup.whereType<Map<String, dynamic>>())
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 4),
-                        child: Text(
-                          '• ${item['storageLabel']}: ${(item['cashiers'] as Set<String>).join(", ")} | Sisa Diakui: ${CurrencyHelper.format((item['totalExpectedRemaining'] as num?)?.toDouble() ?? 0.0)} (${item['openCount']} sesi aktif)',
-                          style: const TextStyle(fontSize: 11.5),
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 12),
-            ],
-
-            if (widget.canAdminVerify && pendingExpenses.isNotEmpty) ...[
+            if (widget.canAdminVerify && pendingActionCount > 0) ...[
               _SectionTitle(
-                'Pengajuan Pengeluaran Staff Menunggu Verifikasi (${pendingExpenses.length})',
-                Colors.orange,
+                'Perlu Tindakan Admin ($pendingActionCount)',
+                AppTheme.accentOrange,
               ),
               const SizedBox(height: 6),
+              for (final dep in pendingDeposits)
+                Card(
+                  margin: const EdgeInsets.only(bottom: 8),
+                  child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Expanded(
+                              child: Text(
+                                'Setoran • ${dep.cashierName}',
+                                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5),
+                              ),
+                            ),
+                            Text(
+                              CurrencyHelper.format(dep.reportedAmount),
+                              style: const TextStyle(
+                                fontWeight: FontWeight.bold,
+                                color: AppTheme.accentBlue,
+                              ),
+                            ),
+                          ],
+                        ),
+                        Text(
+                          'Wadah: ${dep.storageLocation} • ${DateHelper.formatFull(dep.reportedAt)}',
+                          style: const TextStyle(fontSize: 11.5, color: AppTheme.textSecondary),
+                        ),
+                        if (dep.cashierNote.isNotEmpty)
+                          Text(dep.cashierNote, style: const TextStyle(fontSize: 11.5)),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
+                          children: [
+                            ElevatedButton.icon(
+                              icon: const Icon(Icons.check_circle_outline_rounded, size: 16),
+                              label: const Text('Terima'),
+                              onPressed: actor == null
+                                  ? null
+                                  : () => _showVerifyDepositDialog(actor, deposit: dep),
+                            ),
+                            if (dep.evidencePhotoPath.isNotEmpty || dep.evidencePhotoUuid.isNotEmpty)
+                              OutlinedButton.icon(
+                                icon: const Icon(Icons.photo_outlined, size: 16),
+                                label: const Text('Lihat Foto'),
+                                onPressed: () => _showEvidencePreviewDialog(
+                                  context,
+                                  title: 'Bukti Setoran • ${dep.cashierName}',
+                                  photoUuid: dep.evidencePhotoUuid,
+                                  filePath: dep.evidencePhotoPath,
+                                  hash: dep.evidenceHash,
+                                  linkedId: dep.depositCode,
+                                  allPhotos: evidencePhotos,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
               for (final exp in pendingExpenses)
                 Card(
                   margin: const EdgeInsets.only(bottom: 8),
@@ -182,7 +377,7 @@ class _CashierDepositsSupervisionTabState
                           children: [
                             Expanded(
                               child: Text(
-                                '${exp.cashierName} • ${exp.category}',
+                                'Pengeluaran • ${exp.cashierName} (${exp.category})',
                                 style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
                               ),
                             ),
@@ -198,14 +393,9 @@ class _CashierDepositsSupervisionTabState
                         if (exp.note.isNotEmpty)
                           Text(exp.note, style: const TextStyle(fontSize: 12)),
                         Text(
-                          'Status: Belum Diverifikasi Admin (belum mengurangi saldo resmi) • ${DateHelper.formatFull(exp.date)}',
+                          'Menunggu persetujuan Admin • ${DateHelper.formatFull(exp.date)}',
                           style: const TextStyle(fontSize: 11, color: AppTheme.textMuted),
                         ),
-                        if (exp.evidencePhotoPath.isNotEmpty)
-                          Text(
-                            'Foto Hash: ${exp.evidenceHash.length >= 12 ? exp.evidenceHash.substring(0, 12) : exp.evidenceHash}...',
-                            style: const TextStyle(fontSize: 10.5, color: AppTheme.accentBlue),
-                          ),
                         const SizedBox(height: 8),
                         Wrap(
                           spacing: 8,
@@ -213,7 +403,7 @@ class _CashierDepositsSupervisionTabState
                           children: [
                             ElevatedButton.icon(
                               icon: const Icon(Icons.check_circle_outline_rounded, size: 16),
-                              label: const Text('Setujui & Kurangi Saldo'),
+                              label: const Text('Setujui'),
                               style: ElevatedButton.styleFrom(
                                 backgroundColor: AppTheme.primaryGreen,
                               ),
@@ -228,6 +418,96 @@ class _CashierDepositsSupervisionTabState
                                   ? null
                                   : () => _handleReviewExpense(actor, exp, false),
                             ),
+                            if (exp.evidencePhotoPath.isNotEmpty || exp.evidencePhotoUuid.isNotEmpty)
+                              OutlinedButton.icon(
+                                icon: const Icon(Icons.photo_outlined, size: 16),
+                                label: const Text('Lihat Foto'),
+                                onPressed: () => _showEvidencePreviewDialog(
+                                  context,
+                                  title: 'Bukti Pengeluaran • ${exp.cashierName}',
+                                  photoUuid: exp.evidencePhotoUuid,
+                                  filePath: exp.evidencePhotoPath,
+                                  hash: exp.evidenceHash,
+                                  allPhotos: evidencePhotos,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              for (final pay in pendingPayments)
+                Card(
+                  margin: const EdgeInsets.only(bottom: 8),
+                  child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Expanded(
+                              child: Text(
+                                'Cicilan Selisih • ${pay.cashierName}',
+                                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                              ),
+                            ),
+                            Text(
+                              CurrencyHelper.format(pay.amount),
+                              style: const TextStyle(
+                                fontWeight: FontWeight.bold,
+                                color: AppTheme.primaryGreen,
+                              ),
+                            ),
+                          ],
+                        ),
+                        Text(
+                          '${pay.paymentMethod.toUpperCase()} • ${DateHelper.formatFull(pay.submittedAt)}',
+                          style: const TextStyle(fontSize: 11.5, color: AppTheme.textSecondary),
+                        ),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
+                          children: [
+                            ElevatedButton.icon(
+                              icon: const Icon(Icons.check_rounded, size: 16),
+                              label: const Text('Konfirmasi'),
+                              onPressed: actor == null
+                                  ? null
+                                  : () async {
+                                      await _dao.confirmShortagePaymentByAdmin(
+                                        paymentId: pay.id!,
+                                        approve: true,
+                                        admin: actor,
+                                      );
+                                      if (context.mounted) {
+                                        _notifyStaffAccountabilityChange(
+                                          context,
+                                          action: 'shortage_payment_confirmed',
+                                          cashierId: pay.cashierId,
+                                          sessionId: pay.accountabilitySessionId,
+                                        );
+                                      }
+                                      await widget.onRefresh();
+                                    },
+                            ),
+                            if (pay.evidencePhotoPath.isNotEmpty || pay.evidencePhotoUuid.isNotEmpty)
+                              OutlinedButton.icon(
+                                icon: const Icon(Icons.photo_outlined, size: 16),
+                                label: const Text('Lihat Foto'),
+                                onPressed: () => _showEvidencePreviewDialog(
+                                  context,
+                                  title: 'Bukti Bayar • ${pay.cashierName}',
+                                  photoUuid: pay.evidencePhotoUuid,
+                                  filePath: pay.evidencePhotoPath,
+                                  hash: pay.evidenceHash,
+                                  linkedId: pay.paymentCode,
+                                  allPhotos: evidencePhotos,
+                                ),
+                              ),
                           ],
                         ),
                       ],
@@ -237,37 +517,38 @@ class _CashierDepositsSupervisionTabState
               const SizedBox(height: 10),
             ],
 
-            if (widget.canAdminVerify && pendingDeposits.isNotEmpty) ...[
-              _SectionTitle(
-                'Setoran Menunggu Konfirmasi Admin (${pendingDeposits.length})',
-                AppTheme.accentBlue,
-              ),
-              const SizedBox(height: 6),
-              for (final dep in pendingDeposits)
-                Card(
-                  margin: const EdgeInsets.only(bottom: 8),
-                  child: ListTile(
-                    title: Text(
-                      '${dep.cashierName} • ${dep.depositCode}',
-                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5),
-                    ),
-                    subtitle: Text(
-                      'Dilaporkan: ${CurrencyHelper.format(dep.reportedAmount)} • Wadah: ${dep.storageLocation}\n${DateHelper.formatFull(dep.reportedAt)}${dep.cashierNote.isNotEmpty ? "\nCatatan: ${dep.cashierNote}" : ""}',
-                      style: const TextStyle(fontSize: 11.5),
-                    ),
-                    trailing: ElevatedButton(
-                      onPressed: actor == null
-                          ? null
-                          : () => _showVerifyDepositDialog(actor, deposit: dep),
-                      child: const Text('Terima'),
-                    ),
-                  ),
+            if (sharedRollup.isNotEmpty) ...[
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: Colors.blueGrey.shade50,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: Colors.blueGrey.shade200),
                 ),
-              const SizedBox(height: 10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Ringkasan Wadah Bersama (Tanggung Jawab Terpisah)',
+                      style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5),
+                    ),
+                    const SizedBox(height: 6),
+                    for (final item in sharedRollup.whereType<Map<String, dynamic>>())
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 4),
+                        child: Text(
+                          '• ${item['storageLabel']}: ${(item['cashiers'] as Set<String>).join(", ")} | Sisa Wajib Setor: ${CurrencyHelper.format((item['totalExpectedRemaining'] as num?)?.toDouble() ?? 0.0)} (${item['openCount']} aktif)',
+                          style: const TextStyle(fontSize: 11.5),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
             ],
 
             _SectionTitle(
-              'Daftar Sesi Pertanggungjawaban Kasir (${sessions.length})',
+              'Sesi Kasir (${sessions.length})',
               AppTheme.textDark,
             ),
             const SizedBox(height: 8),
@@ -276,88 +557,94 @@ class _CashierDepositsSupervisionTabState
                 padding: const EdgeInsets.all(24),
                 decoration: AppTheme.cardDecoration(),
                 child: const Text(
-                  'Belum ada data sesi pertanggungjawaban kasir pada filter terpilih.',
+                  'Belum ada data sesi kasir pada filter terpilih.',
                   textAlign: TextAlign.center,
                   style: TextStyle(color: AppTheme.textMuted),
                 ),
               )
             else
-              for (final s in sessions)
-                Card(
-                  margin: const EdgeInsets.only(bottom: 10),
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(12),
-                    onTap: () => _showSessionDetailSheet(s, actor),
-                    child: Padding(
-                      padding: const EdgeInsets.all(14),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
+              for (final s in sessions) ...[
+                Builder(
+                  builder: (context) {
+                    final statusInfo = _unifiedSessionStatus(s);
+                    return Card(
+                      margin: const EdgeInsets.only(bottom: 10),
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(12),
+                        onTap: () => _showSessionDetailSheet(s, actor, evidencePhotos),
+                        child: Padding(
+                          padding: const EdgeInsets.all(14),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Expanded(
-                                child: Text(
-                                  '${s.cashierName} • ${s.sessionCode}',
-                                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      '${s.cashierName} • ${s.sessionCode}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  _Pill(
+                                    s.isOpen ? 'TERBUKA' : 'DITUTUP',
+                                    s.isOpen ? AppTheme.primaryGreen : Colors.grey.shade700,
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                'Wadah: ${s.storageLabel}${s.terminalId != 'ADMIN' ? ' • ${s.terminalId}' : ''} • ${DateHelper.formatFull(s.openedAt)}${s.closedAt != null ? " • Selesai: ${DateHelper.formatFull(s.closedAt!)}" : ""}',
+                                style: const TextStyle(fontSize: 11.5, color: AppTheme.textSecondary),
+                              ),
+                              const Divider(height: 14),
+                              Wrap(
+                                spacing: 14,
+                                runSpacing: 6,
+                                children: [
+                                  _MetricChip('Modal', s.openingCash),
+                                  _MetricChip('Tunai Masuk', s.cashSalesNet, color: AppTheme.primaryGreen),
+                                  _MetricChip('Sudah Disetor', s.adminVerifiedDeposit, color: AppTheme.primaryGreen),
+                                  _MetricChip(
+                                    'Sisa Wajib Setor',
+                                    s.remainingRecognizedToDeposit,
+                                    color: s.remainingRecognizedToDeposit > 0.01 ? AppTheme.accentRed : AppTheme.primaryGreen,
+                                  ),
+                                  if (s.nonCashSalesTotal > 0.01)
+                                    _MetricChip('Non-Tunai', s.nonCashSalesTotal, color: AppTheme.accentBlue),
+                                  if (s.adminCashTopup > 0.01)
+                                    _MetricChip('Tambah Kas', s.adminCashTopup, color: Colors.indigo),
+                                  if (s.unverifiedCashExpenses > 0.01)
+                                    _MetricChip('Blm ACC', s.unverifiedCashExpenses, color: AppTheme.accentOrange),
+                                ],
+                              ),
+                              const SizedBox(height: 8),
+                              SizedBox(
+                                width: double.infinity,
+                                child: Wrap(
+                                  alignment: WrapAlignment.spaceBetween,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  spacing: 8,
+                                  runSpacing: 4,
+                                  children: [
+                                    _Pill(statusInfo.label, statusInfo.color),
+                                    const Text(
+                                      'Ketuk untuk detail',
+                                      style: TextStyle(fontSize: 11, color: AppTheme.textMuted),
+                                    ),
+                                  ],
                                 ),
                               ),
-                              _Pill(
-                                s.isOpen ? 'TERBUKA' : 'DITUTUP',
-                                s.isOpen ? AppTheme.primaryGreen : Colors.grey.shade700,
-                              ),
                             ],
                           ),
-                          const SizedBox(height: 4),
-                          Text(
-                            'Wadah: ${s.storageLabel} • Terminal: ${s.terminalId} • ${s.branchName}\nDibuka: ${DateHelper.formatFull(s.openedAt)}${s.closedAt != null ? " • Ditutup: ${DateHelper.formatFull(s.closedAt!)}" : ""}',
-                            style: const TextStyle(fontSize: 11.5, color: AppTheme.textSecondary),
-                          ),
-                          const Divider(height: 14),
-                          Wrap(
-                            spacing: 14,
-                            runSpacing: 6,
-                            children: [
-                              _MetricChip('Modal', s.openingCash),
-                              _MetricChip('Tunai Bersih', s.cashSalesNet, color: AppTheme.primaryGreen),
-                              _MetricChip('Non-Tunai', s.nonCashSalesTotal, color: AppTheme.accentBlue),
-                              if (s.adminCashTopup > 0)
-                                _MetricChip('Tambah Kas', s.adminCashTopup, color: Colors.indigo),
-                              _MetricChip('Harus Disetor', s.recognizedExpectedCash, color: AppTheme.textDark),
-                              if (s.unverifiedCashExpenses > 0)
-                                _MetricChip('Blm Verif Admin', s.unverifiedCashExpenses, color: AppTheme.accentOrange),
-                              _MetricChip('Diterima Admin', s.adminVerifiedDeposit, color: AppTheme.primaryGreen),
-                              _MetricChip(
-                                'Sisa Disetor',
-                                s.remainingRecognizedToDeposit,
-                                color: s.remainingRecognizedToDeposit > 0.01 ? AppTheme.accentRed : AppTheme.primaryGreen,
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 8),
-                          Wrap(
-                            spacing: 6,
-                            runSpacing: 6,
-                            children: [
-                              _Pill(DepositStatus.label(s.depositStatus), Colors.teal),
-                              _Pill(DiscrepancyStatus.label(s.discrepancyStatus),
-                                  s.discrepancyStatus == DiscrepancyStatus.none ? Colors.grey : AppTheme.accentOrange),
-                              _Pill(
-                                SettlementStatus.label(
-                                  s.settlementStatus,
-                                  discrepancyStatus: s.discrepancyStatus,
-                                ),
-                                s.settlementStatus == SettlementStatus.settled ||
-                                        s.settlementStatus == SettlementStatus.adjustedByAdmin
-                                    ? AppTheme.primaryGreen
-                                    : AppTheme.accentRed,
-                              ),
-                            ],
-                          ),
-                        ],
+                        ),
                       ),
-                    ),
-                  ),
+                    );
+                  },
                 ),
+              ],
           ],
         ],
       ),
@@ -524,8 +811,9 @@ class _CashierDepositsSupervisionTabState
 
   Future<void> _showSessionDetailSheet(
     CashierAccountabilitySessionModel s,
-    UserModel? actor,
-  ) async {
+    UserModel? actor, [
+    List<EvidencePhotoModel> evidencePhotos = const [],
+  ]) async {
     final detail = await _dao.getSessionDetail(s.id!);
     if (!mounted) return;
     final sess = detail['session'] as CashierAccountabilitySessionModel;
@@ -602,6 +890,20 @@ class _CashierDepositsSupervisionTabState
                   contentPadding: EdgeInsets.zero,
                   title: Text('${d.depositCode} • Dilaporkan ${CurrencyHelper.format(d.reportedAmount)}', style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
                   subtitle: Text('Diterima Admin: ${d.verifiedAmount != null ? CurrencyHelper.format(d.verifiedAmount!) : "-"} (${d.verificationStatus})', style: const TextStyle(fontSize: 11)),
+                  trailing: (d.evidencePhotoPath.isNotEmpty || d.evidencePhotoUuid.isNotEmpty)
+                      ? TextButton(
+                          onPressed: () => _showEvidencePreviewDialog(
+                            ctx,
+                            title: 'Bukti Setoran • ${d.depositCode}',
+                            photoUuid: d.evidencePhotoUuid,
+                            filePath: d.evidencePhotoPath,
+                            hash: d.evidenceHash,
+                            linkedId: d.depositCode,
+                            allPhotos: evidencePhotos,
+                          ),
+                          child: const Text('Foto', style: TextStyle(fontSize: 11.5)),
+                        )
+                      : null,
                 ),
               const Divider(height: 16),
               _SectionTitle('Pengeluaran & Tambah Kas (${flows.length})', AppTheme.accentOrange),
@@ -611,6 +913,19 @@ class _CashierDepositsSupervisionTabState
                   contentPadding: EdgeInsets.zero,
                   title: Text('${f.category} • ${CurrencyHelper.format(f.amount)}', style: const TextStyle(fontSize: 12.5)),
                   subtitle: Text('${CashFlowApprovalStatus.label(f.approvalStatus)} • ${f.note}', style: const TextStyle(fontSize: 11)),
+                  trailing: (f.evidencePhotoPath.isNotEmpty || f.evidencePhotoUuid.isNotEmpty)
+                      ? TextButton(
+                          onPressed: () => _showEvidencePreviewDialog(
+                            ctx,
+                            title: 'Bukti Pengeluaran • ${f.category}',
+                            photoUuid: f.evidencePhotoUuid,
+                            filePath: f.evidencePhotoPath,
+                            hash: f.evidenceHash,
+                            allPhotos: evidencePhotos,
+                          ),
+                          child: const Text('Foto', style: TextStyle(fontSize: 11.5)),
+                        )
+                      : null,
                 ),
               const Divider(height: 16),
               _SectionTitle('Jejak Audit Kejadian (${events.length})', AppTheme.textDark),
@@ -705,6 +1020,30 @@ class DiscrepancySettlementTab extends StatefulWidget {
 
 class _DiscrepancySettlementTabState extends State<DiscrepancySettlementTab> {
   final _dao = CashierAccountabilityDao();
+  String _caseFilter = 'active'; // 'active' | 'settled' | 'all'
+
+  bool _isActiveCase(CashierDiscrepancyCaseModel dc) {
+    if (dc.liabilityDecision == LiabilityDecision.pendingReview) return true;
+    if (dc.remainingObligation > 0.01) return true;
+    return dc.settlementStatus != SettlementStatus.settled &&
+        dc.settlementStatus != SettlementStatus.adjustedByAdmin;
+  }
+
+  String _friendlyDecisionLabel(String raw) {
+    switch (raw) {
+      case LiabilityDecision.cashierLiability:
+        return 'Ditanggung Kasir';
+      case LiabilityDecision.storeAdjustment:
+        return 'Ditanggung Toko (Pemakluman)';
+      case LiabilityDecision.dismissedSystemCause:
+        return 'Salah Sistem / Pembulatan';
+      case LiabilityDecision.surplusVerified:
+        return 'Uang Lebih Masuk Kas Toko';
+      case LiabilityDecision.pendingReview:
+      default:
+        return 'Menunggu Keputusan Admin';
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -715,6 +1054,24 @@ class _DiscrepancySettlementTabState extends State<DiscrepancySettlementTab> {
         ((widget.report['payments'] as List<CashierShortagePaymentModel>?) ?? const [])
             .where((p) => p.isPending)
             .toList();
+    final evidencePhotos =
+        (widget.report['evidencePhotos'] as List<EvidencePhotoModel>?) ?? const [];
+
+    final activeCases = cases.where(_isActiveCase).toList();
+    final settledCases = cases.where((c) => !_isActiveCase(c)).toList();
+    final List<CashierDiscrepancyCaseModel> displayedCases;
+    switch (_caseFilter) {
+      case 'settled':
+        displayedCases = settledCases;
+        break;
+      case 'all':
+        displayedCases = cases;
+        break;
+      case 'active':
+      default:
+        displayedCases = activeCases;
+        break;
+    }
 
     return RefreshIndicator(
       onRefresh: widget.onRefresh,
@@ -723,7 +1080,7 @@ class _DiscrepancySettlementTabState extends State<DiscrepancySettlementTab> {
         children: [
           if (widget.canAdminDecide && pendingPayments.isNotEmpty) ...[
             _SectionTitle(
-              'Cicilan / Pelunasan Kekurangan Menunggu Konfirmasi (${pendingPayments.length})',
+              'Cicilan / Pelunasan Menunggu Konfirmasi (${pendingPayments.length})',
               AppTheme.accentBlue,
             ),
             const SizedBox(height: 6),
@@ -732,46 +1089,71 @@ class _DiscrepancySettlementTabState extends State<DiscrepancySettlementTab> {
                 margin: const EdgeInsets.only(bottom: 8),
                 child: Padding(
                   padding: const EdgeInsets.all(12),
-                  child: Row(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              '${pay.cashierName} • ${pay.paymentCode}',
-                              style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '${pay.cashierName} • ${pay.paymentCode}',
+                                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                                ),
+                                Text(
+                                  'Nominal: ${CurrencyHelper.format(pay.amount)} (${pay.paymentMethod.toUpperCase()}) • ${DateHelper.formatFull(pay.submittedAt)}',
+                                  style: const TextStyle(fontSize: 11.5),
+                                ),
+                                if (pay.note.isNotEmpty)
+                                  Text(pay.note, style: const TextStyle(fontSize: 11, color: AppTheme.textSecondary)),
+                              ],
                             ),
-                            Text(
-                              'Nominal: ${CurrencyHelper.format(pay.amount)} (${pay.paymentMethod.toUpperCase()}) • ${DateHelper.formatFull(pay.submittedAt)}',
-                              style: const TextStyle(fontSize: 11.5),
-                            ),
-                            if (pay.note.isNotEmpty)
-                              Text(pay.note, style: const TextStyle(fontSize: 11, color: AppTheme.textSecondary)),
-                          ],
-                        ),
+                          ),
+                        ],
                       ),
-                      const SizedBox(width: 8),
-                      ElevatedButton(
-                        onPressed: actor == null
-                            ? null
-                            : () async {
-                                await _dao.confirmShortagePaymentByAdmin(
-                                  paymentId: pay.id!,
-                                  approve: true,
-                                  admin: actor,
-                                );
-                                if (context.mounted) {
-                                  _notifyStaffAccountabilityChange(
-                                    context,
-                                    action: 'shortage_payment_confirmed',
-                                    cashierId: pay.cashierId,
-                                    sessionId: pay.accountabilitySessionId,
-                                  );
-                                }
-                                await widget.onRefresh();
-                              },
-                        child: const Text('Konfirmasi'),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        children: [
+                          ElevatedButton(
+                            onPressed: actor == null
+                                ? null
+                                : () async {
+                                    await _dao.confirmShortagePaymentByAdmin(
+                                      paymentId: pay.id!,
+                                      approve: true,
+                                      admin: actor,
+                                    );
+                                    if (context.mounted) {
+                                      _notifyStaffAccountabilityChange(
+                                        context,
+                                        action: 'shortage_payment_confirmed',
+                                        cashierId: pay.cashierId,
+                                        sessionId: pay.accountabilitySessionId,
+                                      );
+                                    }
+                                    await widget.onRefresh();
+                                  },
+                            child: const Text('Konfirmasi'),
+                          ),
+                          if (pay.evidencePhotoPath.isNotEmpty || pay.evidencePhotoUuid.isNotEmpty)
+                            OutlinedButton.icon(
+                              icon: const Icon(Icons.photo_outlined, size: 16),
+                              label: const Text('Lihat Foto'),
+                              onPressed: () => _showEvidencePreviewDialog(
+                                context,
+                                title: 'Bukti Bayar • ${pay.cashierName}',
+                                photoUuid: pay.evidencePhotoUuid,
+                                filePath: pay.evidencePhotoPath,
+                                hash: pay.evidenceHash,
+                                linkedId: pay.paymentCode,
+                                allPhotos: evidencePhotos,
+                              ),
+                            ),
+                        ],
                       ),
                     ],
                   ),
@@ -781,24 +1163,88 @@ class _DiscrepancySettlementTabState extends State<DiscrepancySettlementTab> {
           ],
 
           _SectionTitle(
-            'Daftar Pemeriksaan Selisih & Penyelesaian (${cases.length})',
+            'Selisih & Pelunasan Kas (${displayedCases.length})',
             AppTheme.textDark,
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              ChoiceChip(
+                label: Text(
+                  'Perlu Tindakan (${activeCases.length})',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: _caseFilter == 'active' ? Colors.white : AppTheme.textDark,
+                  ),
+                ),
+                selected: _caseFilter == 'active',
+                selectedColor: AppTheme.primaryGreen,
+                onSelected: (_) => setState(() => _caseFilter = 'active'),
+              ),
+              ChoiceChip(
+                label: Text(
+                  'Sudah Lunas (${settledCases.length})',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: _caseFilter == 'settled' ? Colors.white : AppTheme.textDark,
+                  ),
+                ),
+                selected: _caseFilter == 'settled',
+                selectedColor: AppTheme.primaryGreen,
+                onSelected: (_) => setState(() => _caseFilter = 'settled'),
+              ),
+              ChoiceChip(
+                label: Text(
+                  'Semua (${cases.length})',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: _caseFilter == 'all' ? Colors.white : AppTheme.textDark,
+                  ),
+                ),
+                selected: _caseFilter == 'all',
+                selectedColor: AppTheme.primaryGreen,
+                onSelected: (_) => setState(() => _caseFilter = 'all'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
           if (widget.loading)
             const Center(child: Padding(padding: EdgeInsets.all(24), child: CircularProgressIndicator()))
-          else if (cases.isEmpty)
+          else if (_caseFilter == 'active' && activeCases.isEmpty && settledCases.isNotEmpty)
+            Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: Colors.green.shade50,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: Colors.green.shade200),
+              ),
+              child: Row(
+                children: [
+                  Icon(Icons.check_circle_rounded, color: Colors.green.shade700, size: 20),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Tidak ada selisih aktif atau tanggungan belum lunas (${settledCases.length} arsip sudah selesai disembunyikan agar ringkas).',
+                      style: TextStyle(fontSize: 12, color: Colors.green.shade900),
+                    ),
+                  ),
+                ],
+              ),
+            )
+          else if (displayedCases.isEmpty)
             Container(
               padding: const EdgeInsets.all(24),
               decoration: AppTheme.cardDecoration(),
               child: const Text(
-                'Belum ada catatan selisih kas pada periode terpilih.',
+                'Belum ada catatan selisih kas pada filter terpilih.',
                 textAlign: TextAlign.center,
                 style: TextStyle(color: AppTheme.textMuted),
               ),
             )
           else
-            for (final dc in cases)
+            for (final dc in displayedCases)
               Card(
                 margin: const EdgeInsets.only(bottom: 10),
                 child: Padding(
@@ -811,9 +1257,12 @@ class _DiscrepancySettlementTabState extends State<DiscrepancySettlementTab> {
                           Expanded(
                             child: Text(
                               '${dc.cashierName} • ${dc.caseCode}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                               style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
                             ),
                           ),
+                          const SizedBox(width: 6),
                           _Pill(
                             dc.discrepancyType == 'surplus' ? 'KELEBIHAN' : 'KEKURANGAN',
                             dc.discrepancyType == 'surplus' ? AppTheme.accentBlue : AppTheme.accentRed,
@@ -822,7 +1271,7 @@ class _DiscrepancySettlementTabState extends State<DiscrepancySettlementTab> {
                       ),
                       const SizedBox(height: 6),
                       Text(
-                        'Keputusan: ${LiabilityDecision.label(dc.liabilityDecision)}',
+                        _friendlyDecisionLabel(dc.liabilityDecision),
                         style: TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w600,
@@ -836,18 +1285,18 @@ class _DiscrepancySettlementTabState extends State<DiscrepancySettlementTab> {
                         spacing: 12,
                         runSpacing: 6,
                         children: [
-                          _MetricChip('Selisih Awal', dc.initialDiscrepancyAmount, color: AppTheme.accentOrange),
-                          _MetricChip('Kewajiban Diakui', dc.recognizedLiabilityAmount, color: AppTheme.accentRed),
-                          _MetricChip('Sudah Dibayar', dc.paidAmount, color: AppTheme.primaryGreen),
-                          if (dc.adjustedAmount > 0)
-                            _MetricChip('Penyesuaian Admin', dc.adjustedAmount, color: AppTheme.accentBlue),
-                          _MetricChip('Sisa Kewajiban', dc.remainingObligation,
-                              color: dc.remainingObligation > 0.01 ? AppTheme.accentRed : AppTheme.primaryGreen),
+                          _MetricChip('Selisih', dc.initialDiscrepancyAmount, color: AppTheme.accentOrange),
+                          _MetricChip('Dibayar / Disesuaikan', dc.paidAmount + dc.adjustedAmount, color: AppTheme.primaryGreen),
+                          _MetricChip(
+                            'Sisa Tanggungan',
+                            dc.remainingObligation,
+                            color: dc.remainingObligation > 0.01 ? AppTheme.accentRed : AppTheme.primaryGreen,
+                          ),
                         ],
                       ),
                       if (dc.investigationNote.isNotEmpty) ...[
                         const SizedBox(height: 6),
-                        Text('Catatan Pemeriksaan: ${dc.investigationNote}', style: const TextStyle(fontSize: 11.5)),
+                        Text('Catatan: ${dc.investigationNote}', style: const TextStyle(fontSize: 11.5)),
                       ],
                       const SizedBox(height: 10),
                       Wrap(
@@ -859,16 +1308,30 @@ class _DiscrepancySettlementTabState extends State<DiscrepancySettlementTab> {
                               icon: const Icon(Icons.fact_check_rounded, size: 16),
                               label: Text(
                                 dc.liabilityDecision == LiabilityDecision.pendingReview
-                                    ? 'Periksa & Putuskan Selisih'
-                                    : 'Ubah Keputusan Pemeriksaan',
+                                    ? 'Putuskan Selisih'
+                                    : 'Ubah Keputusan',
                               ),
                               onPressed: () => _showInvestigateDialog(dc, actor),
                             ),
                           if (dc.liabilityConfirmed && dc.remainingObligation > 0.01 && actor != null)
                             OutlinedButton.icon(
                               icon: const Icon(Icons.payments_rounded, size: 16),
-                              label: const Text('Catat Pembayaran Kekurangan'),
+                              label: const Text('Bayar / Cicil'),
                               onPressed: () => _showShortagePaymentDialog(dc, actor),
+                            ),
+                          if (dc.evidencePhotoPath.isNotEmpty || dc.evidencePhotoUuid.isNotEmpty)
+                            OutlinedButton.icon(
+                              icon: const Icon(Icons.photo_outlined, size: 16),
+                              label: const Text('Lihat Foto'),
+                              onPressed: () => _showEvidencePreviewDialog(
+                                context,
+                                title: 'Bukti Selisih • ${dc.caseCode}',
+                                photoUuid: dc.evidencePhotoUuid,
+                                filePath: dc.evidencePhotoPath,
+                                hash: dc.evidenceHash,
+                                linkedId: dc.caseCode,
+                                allPhotos: evidencePhotos,
+                              ),
                             ),
                         ],
                       ),
@@ -885,29 +1348,49 @@ class _DiscrepancySettlementTabState extends State<DiscrepancySettlementTab> {
     CashierDiscrepancyCaseModel dc,
     UserModel admin,
   ) async {
-    String causeCategory = dc.investigationCategory;
+    String causeCategory = DiscrepancyCauseCategory.all.contains(dc.investigationCategory)
+        ? dc.investigationCategory
+        : DiscrepancyCauseCategory.unknown;
     String decision = dc.discrepancyType == 'surplus'
         ? LiabilityDecision.surplusVerified
         : LiabilityDecision.cashierLiability;
-    final noteCtrl = TextEditingController(text: dc.investigationNote);
-    final adjCtrl = TextEditingController(text: dc.adjustmentReason);
+    final noteCtrl = TextEditingController(
+      text: dc.liabilityDecision == LiabilityDecision.pendingReview
+          ? ''
+          : dc.investigationNote,
+    );
     final customAmtCtrl =
         TextEditingController(text: dc.initialDiscrepancyAmount.toInt().toString());
     ProcessedEvidencePhoto? pickedPhoto;
+    String? errMsg;
 
     final decisionChoices = [
+      if (dc.discrepancyType == 'surplus') LiabilityDecision.surplusVerified,
       LiabilityDecision.cashierLiability,
       LiabilityDecision.storeAdjustment,
       LiabilityDecision.dismissedSystemCause,
-      if (dc.discrepancyType == 'surplus') LiabilityDecision.surplusVerified,
     ];
+    String decisionChoiceLabel(String d) {
+      switch (d) {
+        case LiabilityDecision.cashierLiability:
+          return 'Kasir Ganti Rugi (Bisa Cicil)';
+        case LiabilityDecision.storeAdjustment:
+          return 'Ditanggung Toko (Pemakluman)';
+        case LiabilityDecision.dismissedSystemCause:
+          return 'Salah Sistem / Pembulatan';
+        case LiabilityDecision.surplusVerified:
+          return 'Uang Lebih Masuk Kas Toko';
+        default:
+          return LiabilityDecision.label(d);
+      }
+    }
 
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDlg) => AlertDialog(
           insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
-          title: Text('Pemeriksaan Selisih • ${dc.caseCode}'),
+          title: Text('Putuskan Selisih • ${dc.caseCode}'),
           content: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 440),
             child: SingleChildScrollView(
@@ -916,12 +1399,49 @@ class _DiscrepancySettlementTabState extends State<DiscrepancySettlementTab> {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   DropdownButtonFormField<String>(
+                    initialValue: decision,
+                    isExpanded: true,
+                    isDense: false,
+                    itemHeight: null,
+                    decoration: const InputDecoration(
+                      labelText: 'Keputusan Admin',
+                      contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    ),
+                    selectedItemBuilder: (_) => decisionChoices
+                        .map((d) => Align(
+                              alignment: AlignmentDirectional.centerStart,
+                              child: Text(decisionChoiceLabel(d),
+                                  maxLines: 1, overflow: TextOverflow.ellipsis),
+                            ))
+                        .toList(),
+                    items: decisionChoices
+                        .map((d) => DropdownMenuItem(
+                              value: d,
+                              child: Text(decisionChoiceLabel(d),
+                                  maxLines: 1, overflow: TextOverflow.ellipsis),
+                            ))
+                        .toList(),
+                    onChanged: (v) => setDlg(() => decision = v ?? decision),
+                  ),
+                  const SizedBox(height: 10),
+                  if (decision == LiabilityDecision.cashierLiability) ...[
+                    TextField(
+                      controller: customAmtCtrl,
+                      keyboardType: TextInputType.number,
+                      decoration: const InputDecoration(
+                        labelText: 'Nominal Ganti Rugi Kasir (Rp) *',
+                        prefixText: 'Rp ',
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                  ],
+                  DropdownButtonFormField<String>(
                     initialValue: causeCategory,
                     isExpanded: true,
                     isDense: false,
                     itemHeight: null,
                     decoration: const InputDecoration(
-                      labelText: 'Kategori Penyebab Selisih',
+                      labelText: 'Penyebab (Opsional)',
                       contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                     ),
                     selectedItemBuilder: (_) => DiscrepancyCauseCategory.all
@@ -941,60 +1461,28 @@ class _DiscrepancySettlementTabState extends State<DiscrepancySettlementTab> {
                     onChanged: (v) => setDlg(() => causeCategory = v ?? DiscrepancyCauseCategory.unknown),
                   ),
                   const SizedBox(height: 10),
-                  DropdownButtonFormField<String>(
-                    initialValue: decision,
-                    isExpanded: true,
-                    isDense: false,
-                    itemHeight: null,
-                    decoration: const InputDecoration(
-                      labelText: 'Keputusan Resmi Admin',
-                      contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                    ),
-                    selectedItemBuilder: (_) => decisionChoices
-                        .map((d) => Align(
-                              alignment: AlignmentDirectional.centerStart,
-                              child: Text(LiabilityDecision.label(d),
-                                  maxLines: 1, overflow: TextOverflow.ellipsis),
-                            ))
-                        .toList(),
-                    items: decisionChoices
-                        .map((d) => DropdownMenuItem(
-                              value: d,
-                              child: Text(LiabilityDecision.label(d),
-                                  maxLines: 1, overflow: TextOverflow.ellipsis),
-                            ))
-                        .toList(),
-                    onChanged: (v) => setDlg(() => decision = v ?? LiabilityDecision.cashierLiability),
-                  ),
-                  const SizedBox(height: 10),
-                  if (decision == LiabilityDecision.cashierLiability) ...[
-                    TextField(
-                      controller: customAmtCtrl,
-                      keyboardType: TextInputType.number,
-                      decoration: const InputDecoration(
-                        labelText: 'Nominal Kewajiban Diakui (Rp) *',
-                        prefixText: 'Rp ',
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                  ],
                   TextField(
                     controller: noteCtrl,
                     maxLines: 2,
-                    decoration: const InputDecoration(labelText: 'Catatan Hasil Pemeriksaan *'),
+                    decoration: const InputDecoration(
+                      labelText: 'Alasan / Catatan Pemeriksaan *',
+                      hintText: 'Contoh: Salah kembalian Rp 10rb / dimaklumi toko',
+                    ),
+                    onChanged: (_) {
+                      if (errMsg != null) setDlg(() => errMsg = null);
+                    },
                   ),
-                  if (decision == LiabilityDecision.storeAdjustment ||
-                      decision == LiabilityDecision.dismissedSystemCause) ...[
-                    const SizedBox(height: 8),
-                    TextField(
-                      controller: adjCtrl,
-                      decoration: const InputDecoration(labelText: 'Alasan Penyesuaian Admin *'),
+                  if (errMsg != null) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      errMsg!,
+                      style: const TextStyle(fontSize: 12, color: AppTheme.accentRed),
                     ),
                   ],
                   const SizedBox(height: 10),
                   OutlinedButton.icon(
                     icon: const Icon(Icons.photo_camera_rounded),
-                    label: Text(pickedPhoto == null ? 'Foto Bukti Pemeriksaan (Opsional)' : 'Foto Terlampir'),
+                    label: Text(pickedPhoto == null ? 'Foto Bukti (Opsional)' : 'Foto Terlampir'),
                     onPressed: () async {
                       final p = await EvidencePhotoService.pickOrCapture(ctx, prefix: 'disc');
                       if (p != null && ctx.mounted) setDlg(() => pickedPhoto = p);
@@ -1006,12 +1494,24 @@ class _DiscrepancySettlementTabState extends State<DiscrepancySettlementTab> {
           ),
           actions: [
             TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Batal')),
-            ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Simpan Keputusan')),
+            ElevatedButton(
+              onPressed: () {
+                if (noteCtrl.text.trim().isEmpty) {
+                  setDlg(() => errMsg = 'Alasan / catatan wajib diisi singkat.');
+                  return;
+                }
+                Navigator.pop(ctx, true);
+              },
+              child: const Text('Simpan Keputusan'),
+            ),
           ],
         ),
       ),
     );
     if (ok == true) {
+      final unifiedNote = noteCtrl.text.trim();
+      final needsAdjReason = decision == LiabilityDecision.storeAdjustment ||
+          decision == LiabilityDecision.dismissedSystemCause;
       try {
         if (pickedPhoto != null) {
           await _dao.registerEvidencePhoto(
@@ -1033,10 +1533,10 @@ class _DiscrepancySettlementTabState extends State<DiscrepancySettlementTab> {
           discrepancyCaseId: dc.id!,
           admin: admin,
           causeCategory: causeCategory,
-          investigationNote: noteCtrl.text.trim(),
+          investigationNote: unifiedNote,
           decision: decision,
           customLiabilityAmount: double.tryParse(customAmtCtrl.text.replaceAll(RegExp(r'[^0-9]'), '')),
-          adjustmentReason: adjCtrl.text.trim(),
+          adjustmentReason: needsAdjReason ? unifiedNote : '',
           evidencePhotoUuid: pickedPhoto?.photoUuid ?? '',
         );
         if (mounted) {
@@ -1057,7 +1557,6 @@ class _DiscrepancySettlementTabState extends State<DiscrepancySettlementTab> {
       }
     }
     noteCtrl.dispose();
-    adjCtrl.dispose();
     customAmtCtrl.dispose();
   }
 
@@ -1310,6 +1809,8 @@ class _FilterBar extends StatelessWidget {
   final bool canSelectCashier;
   final String depositStatusFilter;
   final String settlementStatusFilter;
+  final bool showAdvanced;
+  final VoidCallback onToggleAdvanced;
   final void Function(String preset) onDatePresetChanged;
   final void Function(String branch) onBranchChanged;
   final void Function(int? cashierId) onCashierChanged;
@@ -1327,6 +1828,8 @@ class _FilterBar extends StatelessWidget {
     required this.canSelectCashier,
     required this.depositStatusFilter,
     required this.settlementStatusFilter,
+    required this.showAdvanced,
+    required this.onToggleAdvanced,
     required this.onDatePresetChanged,
     required this.onBranchChanged,
     required this.onCashierChanged,
@@ -1343,6 +1846,10 @@ class _FilterBar extends StatelessWidget {
       'month': 'Bulan Ini',
       'custom': 'Pilih Rentang',
     };
+    final advancedActiveCount = (branchFilter != 'semua' ? 1 : 0) +
+        (depositStatusFilter != 'semua' ? 1 : 0) +
+        (settlementStatusFilter != 'semua' ? 1 : 0);
+
     return Container(
       padding: const EdgeInsets.all(12),
       decoration: AppTheme.cardDecoration(),
@@ -1366,23 +1873,8 @@ class _FilterBar extends StatelessWidget {
           Wrap(
             spacing: 8,
             runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              if (branches.isNotEmpty)
-                SizedBox(
-                  width: 170,
-                  child: DropdownButtonFormField<String>(
-                    initialValue: branchFilter,
-                    isExpanded: true,
-                    isDense: false,
-                    itemHeight: null,
-                    decoration: const InputDecoration(labelText: 'Cabang', contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8)),
-                    items: [
-                      const DropdownMenuItem(value: 'semua', child: Text('Semua Cabang')),
-                      ...branches.map((b) => DropdownMenuItem(value: b, child: Text(b, overflow: TextOverflow.ellipsis))),
-                    ],
-                    onChanged: (v) => onBranchChanged(v ?? 'semua'),
-                  ),
-                ),
               if (canSelectCashier)
                 SizedBox(
                   width: 170,
@@ -1399,38 +1891,81 @@ class _FilterBar extends StatelessWidget {
                     onChanged: onCashierChanged,
                   ),
                 ),
-              SizedBox(
-                width: 185,
-                child: DropdownButtonFormField<String>(
-                  initialValue: depositStatusFilter,
-                  isExpanded: true,
-                  isDense: false,
-                  itemHeight: null,
-                  decoration: const InputDecoration(labelText: 'Status Setoran', contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8)),
-                  items: [
-                    const DropdownMenuItem(value: 'semua', child: Text('Semua Status')),
-                    ...DepositStatus.all.map((s) => DropdownMenuItem(value: s, child: Text(DepositStatus.label(s), overflow: TextOverflow.ellipsis))),
-                  ],
-                  onChanged: (v) => onDepositStatusChanged(v ?? 'semua'),
+              ActionChip(
+                avatar: Icon(
+                  showAdvanced ? Icons.expand_less_rounded : Icons.tune_rounded,
+                  size: 16,
+                  color: advancedActiveCount > 0 ? AppTheme.primaryGreen : AppTheme.textSecondary,
                 ),
-              ),
-              SizedBox(
-                width: 185,
-                child: DropdownButtonFormField<String>(
-                  initialValue: settlementStatusFilter,
-                  isExpanded: true,
-                  isDense: false,
-                  itemHeight: null,
-                  decoration: const InputDecoration(labelText: 'Penyelesaian', contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8)),
-                  items: [
-                    const DropdownMenuItem(value: 'semua', child: Text('Semua Status')),
-                    ...SettlementStatus.all.map((s) => DropdownMenuItem(value: s, child: Text(SettlementStatus.label(s), overflow: TextOverflow.ellipsis))),
-                  ],
-                  onChanged: (v) => onSettlementStatusChanged(v ?? 'semua'),
+                label: Text(
+                  advancedActiveCount > 0
+                      ? 'Filter Lanjutan ($advancedActiveCount)'
+                      : 'Filter Lanjutan',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: advancedActiveCount > 0 ? AppTheme.primaryGreen : AppTheme.textDark,
+                    fontWeight: advancedActiveCount > 0 ? FontWeight.w600 : FontWeight.normal,
+                  ),
                 ),
+                onPressed: onToggleAdvanced,
               ),
             ],
           ),
+          if (showAdvanced) ...[
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                if (branches.isNotEmpty)
+                  SizedBox(
+                    width: 170,
+                    child: DropdownButtonFormField<String>(
+                      initialValue: branchFilter,
+                      isExpanded: true,
+                      isDense: false,
+                      itemHeight: null,
+                      decoration: const InputDecoration(labelText: 'Cabang', contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8)),
+                      items: [
+                        const DropdownMenuItem(value: 'semua', child: Text('Semua Cabang')),
+                        ...branches.map((b) => DropdownMenuItem(value: b, child: Text(b, overflow: TextOverflow.ellipsis))),
+                      ],
+                      onChanged: (v) => onBranchChanged(v ?? 'semua'),
+                    ),
+                  ),
+                SizedBox(
+                  width: 185,
+                  child: DropdownButtonFormField<String>(
+                    initialValue: depositStatusFilter,
+                    isExpanded: true,
+                    isDense: false,
+                    itemHeight: null,
+                    decoration: const InputDecoration(labelText: 'Status Setoran', contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8)),
+                    items: [
+                      const DropdownMenuItem(value: 'semua', child: Text('Semua Status')),
+                      ...DepositStatus.all.map((s) => DropdownMenuItem(value: s, child: Text(DepositStatus.label(s), overflow: TextOverflow.ellipsis))),
+                    ],
+                    onChanged: (v) => onDepositStatusChanged(v ?? 'semua'),
+                  ),
+                ),
+                SizedBox(
+                  width: 185,
+                  child: DropdownButtonFormField<String>(
+                    initialValue: settlementStatusFilter,
+                    isExpanded: true,
+                    isDense: false,
+                    itemHeight: null,
+                    decoration: const InputDecoration(labelText: 'Status Pelunasan', contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8)),
+                    items: [
+                      const DropdownMenuItem(value: 'semua', child: Text('Semua Status')),
+                      ...SettlementStatus.all.map((s) => DropdownMenuItem(value: s, child: Text(SettlementStatus.label(s), overflow: TextOverflow.ellipsis))),
+                    ],
+                    onChanged: (v) => onSettlementStatusChanged(v ?? 'semua'),
+                  ),
+                ),
+              ],
+            ),
+          ],
         ],
       ),
     );
@@ -1439,49 +1974,109 @@ class _FilterBar extends StatelessWidget {
 
 class _KpiGrid extends StatelessWidget {
   final Map<String, dynamic> kpis;
-  const _KpiGrid({required this.kpis});
+  final bool expanded;
+  final VoidCallback onToggleExpanded;
+
+  const _KpiGrid({
+    required this.kpis,
+    required this.expanded,
+    required this.onToggleExpanded,
+  });
 
   double _d(String k) => (kpis[k] as num?)?.toDouble() ?? 0.0;
   int _i(String k) => (kpis[k] as num?)?.toInt() ?? 0;
 
   @override
   Widget build(BuildContext context) {
-    final cards = [
+    final waitingAcc = _d('totalPendingConfirmation') + _d('totalUnverifiedExpenses');
+    final unpaidOrShort = _d('totalConfirmedUnpaid') > 0.01
+        ? _d('totalConfirmedUnpaid')
+        : _d('totalShortage');
+
+    final coreCards = [
+      ('Wajib Disetor', CurrencyHelper.format(_d('totalExpectedToReceive')), AppTheme.textDark),
+      ('Sudah Diterima', CurrencyHelper.format(_d('totalVerifiedReceived')), AppTheme.primaryGreen),
+      ('Menunggu ACC', CurrencyHelper.format(waitingAcc), waitingAcc > 0.01 ? AppTheme.accentOrange : Colors.blueGrey),
+      ('Belum Lunas / Selisih', CurrencyHelper.format(unpaidOrShort), unpaidOrShort > 0.01 ? AppTheme.accentRed : AppTheme.primaryGreen),
+    ];
+
+    final extraCards = [
       ('Kasir Aktif', '${_i('activeCashiers')}', Colors.teal),
-      ('Sesi Terbuka', '${_i('openSessions')}', AppTheme.primaryGreen),
-      ('Sesi Ditutup', '${_i('closedSessions')}', Colors.blueGrey),
-      ('Total Wajib Disetor', CurrencyHelper.format(_d('totalExpectedToReceive')), AppTheme.textDark),
-      ('Diterima Admin', CurrencyHelper.format(_d('totalVerifiedReceived')), AppTheme.primaryGreen),
-      ('Tunggu Konfirmasi', CurrencyHelper.format(_d('totalPendingConfirmation')), AppTheme.accentBlue),
-      ('Pengeluaran Blm Verif', CurrencyHelper.format(_d('totalUnverifiedExpenses')), AppTheme.accentOrange),
-      ('Total Kekurangan', CurrencyHelper.format(_d('totalShortage')), AppTheme.accentRed),
+      ('Sesi Terbuka / Tutup', '${_i('openSessions')} / ${_i('closedSessions')}', AppTheme.primaryGreen),
+      ('Pengeluaran Blm ACC', CurrencyHelper.format(_d('totalUnverifiedExpenses')), AppTheme.accentOrange),
       ('Total Kelebihan', CurrencyHelper.format(_d('totalSurplus')), AppTheme.accentBlue),
       ('Dalam Pemeriksaan', CurrencyHelper.format(_d('totalUnderInvestigation')), AppTheme.accentOrange),
-      ('Kewajiban Blm Lunas', CurrencyHelper.format(_d('totalConfirmedUnpaid')), AppTheme.accentRed),
-      ('Diselesaikan / Lunas', CurrencyHelper.format(_d('totalSettledObligation')), AppTheme.primaryGreen),
+      ('Sudah Diselesaikan', CurrencyHelper.format(_d('totalSettledObligation')), AppTheme.primaryGreen),
     ];
-    return Wrap(
-      spacing: 8,
-      runSpacing: 8,
-      children: cards.map((c) {
-        return Container(
-          width: 158,
-          padding: const EdgeInsets.all(10),
-          decoration: BoxDecoration(
-            color: c.$3.withValues(alpha: 0.06),
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(color: c.$3.withValues(alpha: 0.25)),
+
+    final shownCards = expanded ? [...coreCards, ...extraCards] : coreCards;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final maxW = constraints.maxWidth;
+            final cols = maxW >= 620 ? 4 : (maxW >= 260 ? 2 : 1);
+            final cardW = ((maxW - (8 * (cols - 1))) / cols).clamp(120.0, 260.0);
+            return Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: shownCards.map((c) {
+                return Container(
+                  width: cardW,
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: c.$3.withValues(alpha: 0.06),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: c.$3.withValues(alpha: 0.25)),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        c.$1,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 10.5, color: AppTheme.textSecondary),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        c.$2,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.bold, color: c.$3),
+                      ),
+                    ],
+                  ),
+                );
+              }).toList(),
+            );
+          },
+        ),
+        const SizedBox(height: 4),
+        Align(
+          alignment: Alignment.centerRight,
+          child: TextButton.icon(
+            style: TextButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              minimumSize: Size.zero,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            onPressed: onToggleExpanded,
+            icon: Icon(
+              expanded ? Icons.keyboard_arrow_up_rounded : Icons.keyboard_arrow_down_rounded,
+              size: 16,
+            ),
+            label: Text(
+              expanded
+                  ? 'Sembunyikan rincian angka'
+                  : 'Lihat rincian lengkap (${_i('openSessions')} aktif • ${_i('closedSessions')} tutup)',
+              style: const TextStyle(fontSize: 11.5),
+            ),
           ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(c.$1, style: const TextStyle(fontSize: 10.5, color: AppTheme.textSecondary)),
-              const SizedBox(height: 2),
-              Text(c.$2, style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.bold, color: c.$3)),
-            ],
-          ),
-        );
-      }).toList(),
+        ),
+      ],
     );
   }
 }

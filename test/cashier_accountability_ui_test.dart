@@ -218,8 +218,8 @@ void main() {
         await tester.pump(const Duration(milliseconds: 100));
 
         // Switch through all 4 tabs cleanly!
-        await tester.ensureVisible(find.text('Pertanggungjawaban Setoran'));
-        await tester.tap(find.text('Pertanggungjawaban Setoran'));
+        await tester.ensureVisible(find.text('Setoran & Kas'));
+        await tester.tap(find.text('Setoran & Kas'));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 500));
         // Ensure async supervision DB query finished & spinner cleared
@@ -242,13 +242,13 @@ void main() {
         expect(find.textContaining('Kasir Budi'), findsWidgets);
         expect(find.textContaining('Setujui'), findsWidgets);
 
-        await tester.ensureVisible(find.text('Selisih & Penyelesaian'));
-        await tester.tap(find.text('Selisih & Penyelesaian'));
+        await tester.ensureVisible(find.text('Selisih & Pelunasan'));
+        await tester.tap(find.text('Selisih & Pelunasan'));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 500));
 
-        await tester.ensureVisible(find.text('Galeri Foto & Hash'));
-        await tester.tap(find.text('Galeri Foto & Hash'));
+        await tester.ensureVisible(find.text('Galeri Foto & Bukti'));
+        await tester.tap(find.text('Galeri Foto & Bukti'));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 500));
 
@@ -310,8 +310,8 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 100));
 
-        await tester.ensureVisible(find.text('Pertanggungjawaban Setoran'));
-        await tester.tap(find.text('Pertanggungjawaban Setoran'));
+        await tester.ensureVisible(find.text('Setoran & Kas'));
+        await tester.tap(find.text('Setoran & Kas'));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 500));
         for (int i = 0; i < 10 && find.byType(CircularProgressIndicator).evaluate().isNotEmpty; i++) {

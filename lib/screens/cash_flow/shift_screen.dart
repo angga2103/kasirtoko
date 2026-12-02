@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../database/cashier_accountability_dao.dart';
 import '../../database/db_helper.dart';
+import '../../models/cash_register.dart';
 import '../../models/cashier_accountability.dart';
 import '../../models/shift.dart';
 import '../../providers/auth_provider.dart';
@@ -225,7 +226,7 @@ class _ShiftScreenState extends State<ShiftScreen> {
                         const SizedBox(height: 8),
                         Text('Kasir: ${shift.cashierName}', style: const TextStyle(fontSize: 13)),
                         Text(
-                          'Laci Kas: #${shift.cashRegisterId} • Terminal: ${shift.terminalId} • Mode: ${shift.drawerMode}',
+                          'Laci Kas: #${shift.cashRegisterId} • Terminal: ${shift.terminalId} • ${shift.drawerMode == DrawerMode.individualDrawer ? "Laci Terpisah" : "Laci Bersama"}',
                           style: const TextStyle(fontSize: 12, color: AppTheme.textMuted),
                         ),
                         Text('Mulai: ${DateHelper.formatFull(shift.startTime)}',
@@ -509,11 +510,52 @@ class _ShiftScreenState extends State<ShiftScreen> {
                 ],
 
                 const SizedBox(height: 16),
-                _buildPersonalAccountabilityCard(
-                  context: context,
-                  cashFlow: cashFlow,
-                  auth: auth,
-                ),
+                if (cashFlow.isAccountabilityOpen)
+                  _buildPersonalAccountabilityCard(
+                    context: context,
+                    cashFlow: cashFlow,
+                    auth: auth,
+                  )
+                else
+                  Container(
+                    decoration: AppTheme.cardDecoration(),
+                    clipBehavior: Clip.antiAlias,
+                    child: Material(
+                      type: MaterialType.transparency,
+                      child: Theme(
+                        data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+                        child: ExpansionTile(
+                          tilePadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+                          childrenPadding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
+                          leading: const Icon(
+                            Icons.account_balance_wallet_outlined,
+                            color: AppTheme.primaryGreen,
+                          ),
+                          title: const Text(
+                            'Kasir Keliling / Tanpa Laci? (Kas Pribadi)',
+                            style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13.5),
+                          ),
+                          subtitle: const Text(
+                            'Opsional: gunakan hanya jika kasir memegang dompet atau tas pinggang terpisah dari laci utama.',
+                            style: TextStyle(fontSize: 11.5, color: AppTheme.textMuted),
+                          ),
+                          children: [
+                            const SizedBox(height: 6),
+                            SizedBox(
+                              width: double.infinity,
+                              child: ElevatedButton.icon(
+                                icon: const Icon(Icons.add_circle_outline_rounded),
+                                label: const Text('Buka Sesi Kasir Pribadi (Dompet / Cash Box)'),
+                                onPressed: auth.currentUser == null
+                                    ? null
+                                    : () => _showOpenPersonalSessionDialog(context, cashFlow, auth),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
 
                 const SizedBox(height: 24),
                 const Text(

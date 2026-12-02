@@ -476,6 +476,25 @@ class PosServerProvider extends ChangeNotifier {
     await refreshStatus();
   }
 
+  Future<int> retryAllFailedPrintJobs() async {
+    final res = await _dao.retryAllFailedPrintJobs();
+    if (res.count > 0) {
+      for (final pid in res.printerIds) {
+        _server.printWorker.scheduleDrain(printerId: pid);
+      }
+      await refreshStatus();
+    }
+    return res.count;
+  }
+
+  Future<int> clearCompletedPrintJobs() async {
+    final deleted = await _dao.clearCompletedPrintJobs();
+    if (deleted > 0) {
+      await refreshStatus();
+    }
+    return deleted;
+  }
+
   void _onServerConnectionsChanged() {
     unawaited(refreshStatus());
   }

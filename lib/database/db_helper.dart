@@ -3331,6 +3331,91 @@ class DatabaseHelper {
     await db.delete('cash_register_assignments', where: 'id = ?', whereArgs: [assignmentId]);
   }
 
+  /// Penyederhanaan penugasan laci kas untuk UI harian: menentukan prioritas otomatis
+  /// berdasarkan tingkat spesifisitas (`Kasir + HP` = 20, `Kasir` = 15, `HP` = 10) serta
+  /// menggantikan aturan lama dengan cakupan yang sama agar tidak terjadi bentrok manual.
+  Future<int> saveSimpleCashRegisterAssignment({
+    required int cashRegisterId,
+    String? terminalId,
+    int? cashierId,
+    UserModel? actor,
+  }) async {
+    final cleanTerm = (terminalId ?? '').trim().isEmpty ? null : terminalId!.trim();
+    if (cleanTerm == null && cashierId == null) {
+      throw StateError('Pilih minimal 1 perangkat/HP atau 1 akun kasir.');
+    }
+
+    final int autoPriority = (cleanTerm != null && cashierId != null)
+        ? 20
+        : (cashierId != null ? 15 : 10);
+
+    final db = await database;
+    return await db.transaction((txn) async {
+      final regRows = await txn.query(
+        'cash_registers',
+        where: 'id = ?',
+        whereArgs: [cashRegisterId],
+        limit: 1,
+      );
+      if (regRows.isEmpty) {
+        throw StateError('Laci kas ID $cashRegisterId tidak ditemukan.');
+      }
+      final reg = CashRegisterModel.fromMap(regRows.first);
+      if (!reg.isActive) {
+        throw StateError('Laci kas "${reg.name}" berstatus nonaktif.');
+      }
+
+      final whereParts = <String>[
+        cleanTerm == null ? 'terminal_id IS NULL' : 'terminal_id = ?',
+        cashierId == null ? 'cashier_id IS NULL' : 'cashier_id = ?',
+      ];
+      final whereArgs = <Object>[];
+      if (cleanTerm != null) whereArgs.add(cleanTerm);
+      if (cashierId != null) whereArgs.add(cashierId);
+      await txn.delete(
+        'cash_register_assignments',
+        where: whereParts.join(' AND '),
+        whereArgs: whereArgs,
+      );
+
+      final model = CashRegisterAssignmentModel(
+        cashRegisterId: cashRegisterId,
+        terminalId: cleanTerm,
+        cashierId: cashierId,
+        priority: autoPriority,
+        isActive: true,
+        assignedBy: actor?.name ?? 'Admin',
+      );
+      final id = await txn.insert('cash_register_assignments', model.toMap());
+
+      if (cleanTerm != null && cashierId == null && cleanTerm != 'ADMIN') {
+        await txn.update(
+          'paired_terminals',
+          {'assigned_register_id': cashRegisterId},
+          where: 'terminal_id = ?',
+          whereArgs: [cleanTerm],
+        );
+      }
+
+      if (actor != null) {
+        await txn.insert('audit_logs', {
+          'timestamp': DateTime.now().toIso8601String(),
+          'user_id': actor.id ?? 0,
+          'user_name': actor.name,
+          'user_role': actor.role,
+          'action_type': 'assign_laci_kas',
+          'module': 'Pengaturan Toko',
+          'object_id': 'REG-${reg.id}',
+          'before_value': '',
+          'after_value':
+              'reg=${reg.registerCode}, terminal=${cleanTerm ?? "*"}, cashier=${cashierId ?? "*"}, auto_priority=$autoPriority',
+          'details': 'Penugasan laci kas ${reg.registerCode} (${reg.name}) diperbarui.',
+        });
+      }
+      return id;
+    });
+  }
+
   /// Deterministically resolves the authorized CashRegister for a cashier + terminal:
   /// 1. Exact (terminal_id + cashier_id) [rank 3]
   /// 2. Cashier-level (cashier_id) [rank 2]
