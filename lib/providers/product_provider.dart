@@ -73,12 +73,43 @@ class ProductProvider extends ChangeNotifier {
     );
   }
 
-  Future<void> saveProduct(ProductModel product) async {
+  Future<void> saveProduct(
+    ProductModel product, {
+    int userId = 1,
+    String userName = 'Admin',
+  }) async {
     if (product.id == null) {
       await DatabaseHelper.instance.insertProduct(product);
     } else {
-      await DatabaseHelper.instance.updateProduct(product);
+      await DatabaseHelper.instance.updateProduct(
+        product,
+        userId: userId,
+        userName: userName,
+      );
     }
+    await loadProducts();
+  }
+
+  Future<void> recordStockOut({
+    required int productId,
+    required String reasonCategory,
+    required double qty,
+    required String note,
+    bool moveToDamagedBucket = false,
+    int userId = 1,
+    String userName = 'Admin',
+    String userRole = '',
+  }) async {
+    await DatabaseHelper.instance.recordProductStockOut(
+      productId: productId,
+      reasonCategory: reasonCategory,
+      qty: qty,
+      note: note,
+      moveToDamagedBucket: moveToDamagedBucket,
+      userId: userId,
+      userName: userName,
+      userRole: userRole,
+    );
     await loadProducts();
   }
 

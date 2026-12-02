@@ -3672,10 +3672,21 @@ class DatabaseHelper {
     return id;
   }
 
-  Future<void> updateProduct(ProductModel product) async {
+  Future<void> updateProduct(
+    ProductModel product, {
+    int userId = 1,
+    String userName = 'Admin',
+  }) async {
     final db = await database;
     int nextVer = 1;
     await db.transaction((txn) async {
+      final oldRows = await txn.query(
+        'products',
+        columns: ['stock', 'track_stock', 'is_service'],
+        where: 'id = ?',
+        whereArgs: [product.id],
+        limit: 1,
+      );
       await txn.update(
         'products',
         product.toMap(),
@@ -3686,6 +3697,34 @@ class DatabaseHelper {
       await txn.delete('tiered_prices', where: 'product_id = ?', whereArgs: [product.id]);
       await txn.delete('product_batches', where: 'product_id = ?', whereArgs: [product.id]);
       await _saveProductRelations(txn, product.id!, product);
+      if (oldRows.isNotEmpty) {
+        final old = oldRows.first;
+        final wasTracked = (old['track_stock'] ?? 1) == 1 && (old['is_service'] ?? 0) != 1;
+        final isTracked = product.trackStock && !product.isService;
+        final oldStock = (old['stock'] as num?)?.toDouble() ?? 0.0;
+        final diff = product.stock - oldStock;
+        if (wasTracked && isTracked && diff.abs() > 0.0001) {
+          await txn.insert('inventory_movements', {
+            'product_id': product.id,
+            'sku': product.code,
+            'product_name': product.name,
+            'movement_type': MovementTypes.manualAdjust,
+            'bucket': 'sellable',
+            'qty_delta': diff,
+            'stock_before': oldStock,
+            'stock_after': product.stock,
+            'bucket_before': oldStock,
+            'bucket_after': product.stock,
+            'reference_type': 'manual_product_edit',
+            'reference_id': product.id,
+            'reference_number': product.code,
+            'user_id': userId,
+            'user_name': userName,
+            'note': 'Edit stok langsung di Master Produk',
+            'created_at': DateTime.now().toIso8601String(),
+          });
+        }
+      }
       nextVer = await bumpSyncVersionTxn(txn, productId: product.id);
     });
     onMultiDeviceEvent?.call('catalog_changed', {'sync_version': nextVer, 'product_id': product.id});
@@ -6378,8 +6417,10 @@ class DatabaseHelper {
   Future<List<InventoryMovementModel>> getInventoryMovements({
     int? productId,
     String? movementType,
+    List<String>? movementTypes,
     DateTime? start,
     DateTime? end,
+    String? searchQuery,
     int limit = 200,
   }) async {
     final db = await database;
@@ -6393,12 +6434,25 @@ class DatabaseHelper {
       whereParts.add('movement_type = ?');
       args.add(movementType);
     }
+    if (movementTypes != null && movementTypes.isNotEmpty) {
+      final placeholders = List.filled(movementTypes.length, '?').join(', ');
+      whereParts.add('movement_type IN ($placeholders)');
+      args.addAll(movementTypes);
+    }
     if (start != null && end != null) {
       whereParts.add('created_at >= ? AND created_at <= ?');
       args.addAll([
         DateTime(start.year, start.month, start.day).toIso8601String(),
         DateTime(end.year, end.month, end.day, 23, 59, 59, 999).toIso8601String(),
       ]);
+    }
+    final cleanQ = (searchQuery ?? '').trim().toLowerCase();
+    if (cleanQ.isNotEmpty) {
+      whereParts.add(
+        '(LOWER(product_name) LIKE ? OR LOWER(sku) LIKE ? OR LOWER(reference_number) LIKE ? OR LOWER(note) LIKE ?)',
+      );
+      final pattern = '%$cleanQ%';
+      args.addAll([pattern, pattern, pattern, pattern]);
     }
     final res = await db.query(
       'inventory_movements',
@@ -6408,6 +6462,169 @@ class DatabaseHelper {
       limit: limit,
     );
     return res.map((e) => InventoryMovementModel.fromMap(e)).toList();
+  }
+
+  /// Ringkasan audit keluar-masuk stok produk dari `inventory_movements`
+  /// berdasarkan penyebab (penjualan, promo gratis, retur, rusak/hilang,
+  /// pemakaian internal, pembelian, opname/edit manual, transfer cabang).
+  Future<Map<String, double>> getStockAuditSummary({
+    int? productId,
+    DateTime? start,
+    DateTime? end,
+  }) async {
+    final db = await database;
+    final whereParts = <String>[];
+    final args = <dynamic>[];
+    if (productId != null) {
+      whereParts.add('product_id = ?');
+      args.add(productId);
+    }
+    if (start != null && end != null) {
+      whereParts.add('created_at >= ? AND created_at <= ?');
+      args.addAll([
+        DateTime(start.year, start.month, start.day).toIso8601String(),
+        DateTime(end.year, end.month, end.day, 23, 59, 59, 999).toIso8601String(),
+      ]);
+    }
+    final whereSql = whereParts.isEmpty ? '' : 'WHERE ${whereParts.join(' AND ')}';
+    final rows = await db.rawQuery('''
+      SELECT
+        COALESCE(SUM(CASE WHEN bucket = 'sellable' AND qty_delta > 0 THEN qty_delta ELSE 0 END), 0) AS total_in,
+        COALESCE(SUM(CASE WHEN bucket = 'sellable' AND qty_delta < 0 THEN ABS(qty_delta) ELSE 0 END), 0) AS total_out,
+        COALESCE(SUM(CASE WHEN movement_type = 'sale_out' THEN ABS(qty_delta) ELSE 0 END), 0) AS sale_out,
+        COALESCE(SUM(CASE WHEN movement_type = 'promo_out' THEN ABS(qty_delta) ELSE 0 END), 0) AS promo_out,
+        COALESCE(SUM(CASE WHEN movement_type = 'void_restore' THEN qty_delta ELSE 0 END), 0) AS void_restore,
+        COALESCE(SUM(CASE WHEN movement_type = 'purchase_in' THEN qty_delta ELSE 0 END), 0) AS purchase_in,
+        COALESCE(SUM(CASE WHEN movement_type = 'return_in' THEN qty_delta ELSE 0 END), 0) AS return_in,
+        COALESCE(SUM(CASE WHEN movement_type = 'exchange_out' THEN ABS(qty_delta) ELSE 0 END), 0) AS exchange_out,
+        COALESCE(SUM(CASE WHEN movement_type = 'quarantine_in' THEN ABS(qty_delta) ELSE 0 END), 0) AS quarantine_in,
+        COALESCE(SUM(CASE WHEN movement_type IN ('damaged_out', 'lost_out') OR (movement_type = 'damaged_in' AND reference_type != 'stock_writeoff') THEN ABS(qty_delta) ELSE 0 END), 0) AS damaged_lost,
+        COALESCE(SUM(CASE WHEN movement_type = 'internal_out' THEN ABS(qty_delta) ELSE 0 END), 0) AS internal_out,
+        COALESCE(SUM(CASE WHEN movement_type = 'transfer_in' THEN qty_delta ELSE 0 END), 0) AS transfer_in,
+        COALESCE(SUM(CASE WHEN movement_type = 'transfer_out' THEN ABS(qty_delta) ELSE 0 END), 0) AS transfer_out,
+        COALESCE(SUM(CASE WHEN movement_type IN ('opname_adjust', 'manual_adjust') THEN qty_delta ELSE 0 END), 0) AS opname_manual_net
+      FROM inventory_movements
+      $whereSql
+    ''', args);
+
+    final r = rows.isNotEmpty ? rows.first : const <String, Object?>{};
+    double val(String k) => (r[k] as num?)?.toDouble() ?? 0.0;
+
+    double promoDiscountTotal = 0.0;
+    if (productId == null && start != null && end != null) {
+      final startIso = DateTime(start.year, start.month, start.day).toIso8601String();
+      final endIso = DateTime(end.year, end.month, end.day, 23, 59, 59, 999).toIso8601String();
+      final promoRows = await db.rawQuery('''
+        SELECT COALESCE(SUM(pu.discount_amount), 0) AS total_disc
+        FROM promo_usages pu
+        JOIN transactions t ON pu.transaction_id = t.id
+        WHERE pu.status != 'voided' AND t.status != 'voided'
+          AND pu.created_at >= ? AND pu.created_at <= ?
+      ''', [startIso, endIso]);
+      promoDiscountTotal = (promoRows.first['total_disc'] as num?)?.toDouble() ?? 0.0;
+    }
+
+    return {
+      'totalIn': val('total_in'),
+      'totalOut': val('total_out'),
+      'saleOut': val('sale_out'),
+      'promoOut': val('promo_out'),
+      'voidRestore': val('void_restore'),
+      'purchaseIn': val('purchase_in'),
+      'returnIn': val('return_in'),
+      'exchangeOut': val('exchange_out'),
+      'quarantineIn': val('quarantine_in'),
+      'damagedLost': val('damaged_lost'),
+      'internalOut': val('internal_out'),
+      'transferIn': val('transfer_in'),
+      'transferOut': val('transfer_out'),
+      'opnameManualNet': val('opname_manual_net'),
+      'promoDiscountTotal': promoDiscountTotal,
+    };
+  }
+
+  /// Mencatat pengeluaran / pengurangan stok langsung karena Barang Rusak/Kadaluarsa,
+  /// Hilang/Susut, atau Pemakaian Internal Toko secara atomik ke `inventory_movements` & `audit_logs`.
+  Future<InventoryMovementModel> recordProductStockOut({
+    required int productId,
+    required String reasonCategory,
+    required double qty,
+    String note = '',
+    bool moveToDamagedBucket = false,
+    int userId = 1,
+    String userName = 'Admin',
+    String userRole = '',
+  }) async {
+    if (qty <= 0) {
+      throw ArgumentError('Jumlah barang harus lebih dari 0.');
+    }
+    const allowed = {
+      MovementTypes.damagedOut,
+      MovementTypes.lostOut,
+      MovementTypes.internalOut,
+    };
+    if (!allowed.contains(reasonCategory)) {
+      throw ArgumentError('Jenis pengeluaran stok tidak valid: $reasonCategory');
+    }
+    final cleanNote = note.trim();
+    if (cleanNote.isEmpty) {
+      throw StateError('Alasan / catatan wajib diisi.');
+    }
+
+    final db = await database;
+    final refNo = 'STK-${DateTime.now().millisecondsSinceEpoch % 1000000}';
+    late InventoryMovementModel createdMovement;
+    await db.transaction((txn) async {
+      await _recordStockMovement(
+        txn,
+        productId: productId,
+        movementType: reasonCategory,
+        bucket: 'sellable',
+        qtyDelta: -qty,
+        referenceType: 'stock_writeoff',
+        referenceNumber: refNo,
+        userId: userId,
+        userName: userName,
+        note: cleanNote,
+        enforceNonNegative: true,
+      );
+      if (reasonCategory == MovementTypes.damagedOut && moveToDamagedBucket) {
+        await _recordStockMovement(
+          txn,
+          productId: productId,
+          movementType: MovementTypes.damagedIn,
+          bucket: 'damaged',
+          qtyDelta: qty,
+          referenceType: 'stock_writeoff',
+          referenceNumber: refNo,
+          userId: userId,
+          userName: userName,
+          note: 'Simpan fisik barang rusak: $cleanNote',
+          enforceNonNegative: false,
+        );
+      }
+      final rows = await txn.query(
+        'inventory_movements',
+        orderBy: 'id DESC',
+        limit: 1,
+      );
+      createdMovement = InventoryMovementModel.fromMap(rows.first);
+      await txn.insert('audit_logs', {
+        'timestamp': DateTime.now().toIso8601String(),
+        'user_id': userId,
+        'user_name': userName,
+        'user_role': userRole,
+        'action_type': 'catat_mutasi_stok',
+        'module': 'stok',
+        'object_id': productId.toString(),
+        'before_value': '${createdMovement.stockBefore}',
+        'after_value': '${createdMovement.stockAfter}',
+        'details':
+            '${MovementTypes.label(reasonCategory)} ${createdMovement.productName} (-$qty) [$refNo]: $cleanNote',
+      });
+    });
+    onMultiDeviceEvent?.call('catalog_changed', {'product_id': productId});
+    return createdMovement;
   }
 
   Future<List<ProductModel>> getQuarantineAndDamagedProducts() async {
@@ -10213,6 +10430,8 @@ class DatabaseHelper {
     );
 
     final validTx = <TransactionModel>[];
+    int voidCount = 0;
+    double voidTotal = 0.0;
     double grossSales = 0.0;
     double totalDiscount = 0.0;
     double cashSales = 0.0;
@@ -10241,7 +10460,11 @@ class DatabaseHelper {
       final itemRows = await db.query('transaction_items', where: 'transaction_id = ?', whereArgs: [t.id]);
       t.items = itemRows.map((e) => TransactionItemModel.fromMap(e)).toList();
 
-      if (t.status == 'voided' || t.status == 'void') continue;
+      if (t.status == 'voided' || t.status == 'void') {
+        voidCount++;
+        voidTotal += t.grandTotal;
+        continue;
+      }
       validTx.add(t);
 
       grossSales += t.grandTotal;
@@ -10516,6 +10739,8 @@ class DatabaseHelper {
         'totalRevenue': grossSales,
         'netSales': netSales,
         'trxCount': validTx.length,
+        'voidCount': voidCount,
+        'voidTotal': voidTotal,
         'totalItemsSold': totalItemsSold,
         'avgTrxValue': avgTrxValue,
         'cashSales': cashSales,

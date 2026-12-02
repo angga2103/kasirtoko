@@ -18,6 +18,7 @@ class _CashFlowScreenState extends State<CashFlowScreen> {
   final TextEditingController _amountCtrl = TextEditingController();
   final TextEditingController _noteCtrl = TextEditingController();
 
+  String _entryMode = 'out'; // 'out' | 'in' | 'transfer'
   String _type = 'out'; // 'in' | 'out'
   String _category = 'Operasional Toko';
   String _accountMode = 'kas_laci'; // 'kas_laci' | 'transfer'
@@ -35,17 +36,37 @@ class _CashFlowScreenState extends State<CashFlowScreen> {
     'Iuran Kebersihan / Keamanan',
     'Listrik & Air Toko',
     'Gaji / Konsumsi Karyawan',
-    'Setor Kas ke Bank (Internal)',
     'Prive / Ambil Kas Owner',
     'Lain-lain',
   ];
 
   final List<String> _incomeCategories = [
     'Modal Tambahan',
-    'Tarik Tunai ke Laci (Internal)',
     'Komisi / Penitipan Barang',
     'Lain-lain',
   ];
+
+  void _selectEntryMode(String mode, {bool setorToBank = true}) {
+    setState(() {
+      _entryMode = mode;
+      if (mode == 'transfer') {
+        _isInternalTransfer = true;
+        _accountMode = 'kas_laci';
+        _type = setorToBank ? 'out' : 'in';
+        _category = setorToBank
+            ? 'Setor Kas ke Bank (Internal)'
+            : 'Tarik Tunai ke Laci (Internal)';
+      } else if (mode == 'in') {
+        _isInternalTransfer = false;
+        _type = 'in';
+        _category = _incomeCategories.first;
+      } else {
+        _isInternalTransfer = false;
+        _type = 'out';
+        _category = _expenseCategories.first;
+      }
+    });
+  }
 
   @override
   void initState() {
@@ -205,7 +226,7 @@ class _CashFlowScreenState extends State<CashFlowScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Arus Kas & Rekonsiliasi Saldo'),
+        title: const Text('Catat Uang Laci & Kas'),
       ),
       body: RefreshIndicator(
         onRefresh: _loadReport,
@@ -284,7 +305,7 @@ class _CashFlowScreenState extends State<CashFlowScreen> {
                               _catChip('Bayar Utang Supplier', _report['totalSupplierPayments'], AppTheme.accentRed),
                               _catChip('Beban Operasional', _report['totalOpExpenses'], AppTheme.accentRed),
                               _catChip('Retur Tunai', _report['totalRefundOut'], Colors.purple),
-                              _catChip('Transfer Internal (Netral)', _report['totalInternalTransfers'], AppTheme.textMuted),
+                              _catChip('Pindah Kas <-> Bank', _report['totalInternalTransfers'], AppTheme.textMuted),
                             ],
                           ),
                         ],
@@ -327,177 +348,159 @@ class _CashFlowScreenState extends State<CashFlowScreen> {
                           children: [
                             const Expanded(
                               child: Text(
-                                'Catat Kas Masuk / Keluar',
+                                'Catat Uang Masuk / Keluar',
                                 style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14.5),
                                 overflow: TextOverflow.ellipsis,
                               ),
                             ),
                             const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  cashFlow.isShiftOpen
-                                      ? 'Laci: ${CurrencyHelper.format(cashFlow.currentShift?.expectedCash ?? 0)}'
-                                      : (cashFlow.isAccountabilityOpen
-                                          ? 'Sesi Kas: ${CurrencyHelper.format(cashFlow.activeAccountabilitySession?.recognizedExpectedCash ?? 0)}'
-                                          : 'Shift / Sesi Tertutup'),
-                                  textAlign: TextAlign.right,
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    fontWeight: FontWeight.bold,
-                                    color: cashFlow.hasActiveCashSession
-                                        ? AppTheme.primaryGreen
-                                        : AppTheme.accentOrange,
-                                  ),
-                                  overflow: TextOverflow.ellipsis,
+                            Expanded(
+                              child: Text(
+                                cashFlow.isShiftOpen
+                                    ? 'Laci: ${CurrencyHelper.format(cashFlow.currentShift?.expectedCash ?? 0)}'
+                                    : (cashFlow.isAccountabilityOpen
+                                        ? 'Sesi Kas: ${CurrencyHelper.format(cashFlow.activeAccountabilitySession?.recognizedExpectedCash ?? 0)}'
+                                        : 'Shift / Sesi Tertutup'),
+                                textAlign: TextAlign.right,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.bold,
+                                  color: cashFlow.hasActiveCashSession
+                                      ? AppTheme.primaryGreen
+                                      : AppTheme.accentOrange,
                                 ),
+                                overflow: TextOverflow.ellipsis,
                               ),
+                            ),
                           ],
                         ),
                         const SizedBox(height: 12),
-                        Row(
-                          children: [
-                            Expanded(
-                              child: Material(
-                                color: _type == 'out' ? AppTheme.accentRedSoft : AppTheme.lightGreyBg,
-                                borderRadius: BorderRadius.circular(10),
-                                child: InkWell(
-                                  onTap: () => setState(() {
-                                    _type = 'out';
-                                    _category = _expenseCategories.first;
-                                  }),
-                                  borderRadius: BorderRadius.circular(10),
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
-                                    decoration: BoxDecoration(
-                                      borderRadius: BorderRadius.circular(10),
-                                      border: Border.all(
-                                        color: _type == 'out' ? AppTheme.accentRed : AppTheme.borderLight,
-                                      ),
-                                    ),
-                                    child: Row(
-                                      mainAxisAlignment: MainAxisAlignment.center,
-                                      children: [
-                                        Icon(Icons.arrow_upward_rounded, size: 15, color: _type == 'out' ? AppTheme.accentRed : AppTheme.textMuted),
-                                        const SizedBox(width: 4),
-                                        Flexible(
-                                          child: Text(
-                                            'Pengeluaran',
-                                            overflow: TextOverflow.ellipsis,
-                                            style: TextStyle(
-                                              fontSize: 12.5,
-                                              fontWeight: _type == 'out' ? FontWeight.bold : FontWeight.w500,
-                                              color: _type == 'out' ? AppTheme.accentRed : AppTheme.textDark,
-                                            ),
-                                          ),
-                                        ),
-                                      ],
-                                    ),
+                        LayoutBuilder(
+                          builder: (ctx, constraints) {
+                            final maxW = constraints.maxWidth;
+                            final cols = maxW >= 340 ? 3 : 2;
+                            final tileW = ((maxW - (8 * (cols - 1))) / cols).clamp(110.0, maxW);
+                            return Wrap(
+                              spacing: 8,
+                              runSpacing: 8,
+                              children: [
+                                SizedBox(
+                                  width: tileW,
+                                  child: _buildModeTile(
+                                    label: 'Bayar / Biaya',
+                                    icon: Icons.arrow_upward_rounded,
+                                    selected: _entryMode == 'out',
+                                    color: AppTheme.accentRed,
+                                    softColor: AppTheme.accentRedSoft,
+                                    onTap: () => _selectEntryMode('out'),
                                   ),
                                 ),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Material(
-                                color: _type == 'in' ? AppTheme.primaryGreenSoft : AppTheme.lightGreyBg,
-                                borderRadius: BorderRadius.circular(10),
-                                child: InkWell(
-                                  onTap: () => setState(() {
-                                    _type = 'in';
-                                    _category = _incomeCategories.first;
-                                  }),
-                                  borderRadius: BorderRadius.circular(10),
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
-                                    decoration: BoxDecoration(
-                                      borderRadius: BorderRadius.circular(10),
-                                      border: Border.all(
-                                        color: _type == 'in' ? AppTheme.primaryGreen : AppTheme.borderLight,
-                                      ),
-                                    ),
-                                    child: Row(
-                                      mainAxisAlignment: MainAxisAlignment.center,
-                                      children: [
-                                        Icon(Icons.arrow_downward_rounded, size: 15, color: _type == 'in' ? AppTheme.primaryGreen : AppTheme.textMuted),
-                                        const SizedBox(width: 4),
-                                        Flexible(
-                                          child: Text(
-                                            'Pemasukan',
-                                            overflow: TextOverflow.ellipsis,
-                                            style: TextStyle(
-                                              fontSize: 12.5,
-                                              fontWeight: _type == 'in' ? FontWeight.bold : FontWeight.w500,
-                                              color: _type == 'in' ? AppTheme.primaryGreen : AppTheme.textDark,
-                                            ),
-                                          ),
-                                        ),
-                                      ],
-                                    ),
+                                SizedBox(
+                                  width: tileW,
+                                  child: _buildModeTile(
+                                    label: 'Uang Masuk',
+                                    icon: Icons.arrow_downward_rounded,
+                                    selected: _entryMode == 'in',
+                                    color: AppTheme.primaryGreen,
+                                    softColor: AppTheme.primaryGreenSoft,
+                                    onTap: () => _selectEntryMode('in'),
                                   ),
                                 ),
-                              ),
-                            ),
-                          ],
+                                SizedBox(
+                                  width: cols == 2 ? maxW : tileW,
+                                  child: _buildModeTile(
+                                    label: 'Pindah Kas <-> Bank',
+                                    icon: Icons.swap_horiz_rounded,
+                                    selected: _entryMode == 'transfer',
+                                    color: AppTheme.accentBlue,
+                                    softColor: Colors.blue.shade50,
+                                    onTap: () => _selectEntryMode('transfer'),
+                                  ),
+                                ),
+                              ],
+                            );
+                          },
                         ),
                         const SizedBox(height: 10),
-                        AppBreakpoints.buildResponsivePair(
-                          minPairWidth: 340,
-                          spacing: 10,
-                          first: DropdownButtonFormField<String>(
-                            initialValue: _category,
-                            isExpanded: true,
-                            isDense: false,
-                            itemHeight: null,
-                            decoration: const InputDecoration(
-                              labelText: 'Kategori',
-                              contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                        if (_entryMode == 'transfer') ...[
+                          AppBreakpoints.buildResponsivePair(
+                            minPairWidth: 320,
+                            spacing: 8,
+                            first: _buildModeTile(
+                              label: 'Setor Laci -> Bank',
+                              icon: Icons.upload_rounded,
+                              selected: _type == 'out',
+                              color: AppTheme.accentBlue,
+                              softColor: Colors.blue.shade50,
+                              onTap: () => _selectEntryMode('transfer', setorToBank: true),
                             ),
-                            selectedItemBuilder: (_) => (_type == 'out' ? _expenseCategories : _incomeCategories)
-                                .map(
-                                  (e) => Align(
-                                    alignment: AlignmentDirectional.centerStart,
-                                    child: Text(e, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
-                                  ),
-                                )
-                                .toList(),
-                            items: (_type == 'out' ? _expenseCategories : _incomeCategories)
-                                .map((e) => DropdownMenuItem(value: e, child: Text(e, maxLines: 1, overflow: TextOverflow.ellipsis)))
-                                .toList(),
-                            onChanged: (val) {
-                              if (val != null) {
-                                setState(() {
-                                  _category = val;
-                                  if (val.contains('Internal')) {
-                                    _isInternalTransfer = true;
-                                  }
-                                });
-                              }
-                            },
-                          ),
-                          second: DropdownButtonFormField<String>(
-                            initialValue: _accountMode,
-                            isExpanded: true,
-                            isDense: false,
-                            itemHeight: null,
-                            decoration: const InputDecoration(
-                              labelText: 'Akun / Dompet',
-                              contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                            second: _buildModeTile(
+                              label: 'Tarik Bank -> Laci',
+                              icon: Icons.download_rounded,
+                              selected: _type == 'in',
+                              color: AppTheme.primaryGreen,
+                              softColor: AppTheme.primaryGreenSoft,
+                              onTap: () => _selectEntryMode('transfer', setorToBank: false),
                             ),
-                            selectedItemBuilder: (_) => const ['Laci Kasir (Tunai)', 'Rekening Bank / QRIS']
-                                .map(
-                                  (l) => Align(
-                                    alignment: AlignmentDirectional.centerStart,
-                                    child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
-                                  ),
-                                )
-                                .toList(),
-                            items: const [
-                              DropdownMenuItem(value: 'kas_laci', child: Text('Laci Kasir (Tunai)', maxLines: 1, overflow: TextOverflow.ellipsis)),
-                              DropdownMenuItem(value: 'transfer', child: Text('Rekening Bank / QRIS', maxLines: 1, overflow: TextOverflow.ellipsis)),
-                            ],
-                            onChanged: (v) => setState(() => _accountMode = v ?? 'kas_laci'),
                           ),
-                        ),
+                          const SizedBox(height: 6),
+                          const Text(
+                            'Memindahkan posisi uang laci <-> bank tanpa mengubah laporan penjualan/laba.',
+                            style: TextStyle(fontSize: 11.5, color: AppTheme.textMuted),
+                          ),
+                        ] else
+                          AppBreakpoints.buildResponsivePair(
+                            minPairWidth: 340,
+                            spacing: 10,
+                            first: DropdownButtonFormField<String>(
+                              key: ValueKey('cf_cat_${_entryMode}_$_category'),
+                              initialValue: _category,
+                              isExpanded: true,
+                              isDense: false,
+                              itemHeight: null,
+                              decoration: const InputDecoration(
+                                labelText: 'Kategori',
+                                contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                              ),
+                              selectedItemBuilder: (_) => (_type == 'out' ? _expenseCategories : _incomeCategories)
+                                  .map(
+                                    (e) => Align(
+                                      alignment: AlignmentDirectional.centerStart,
+                                      child: Text(e, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                                    ),
+                                  )
+                                  .toList(),
+                              items: (_type == 'out' ? _expenseCategories : _incomeCategories)
+                                  .map((e) => DropdownMenuItem(value: e, child: Text(e, maxLines: 1, overflow: TextOverflow.ellipsis)))
+                                  .toList(),
+                              onChanged: (val) {
+                                if (val != null) setState(() => _category = val);
+                              },
+                            ),
+                            second: DropdownButtonFormField<String>(
+                              initialValue: _accountMode,
+                              isExpanded: true,
+                              isDense: false,
+                              itemHeight: null,
+                              decoration: const InputDecoration(
+                                labelText: 'Sumber / Tujuan Dana',
+                                contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                              ),
+                              selectedItemBuilder: (_) => const ['Laci Kasir (Tunai)', 'Rekening Bank / QRIS']
+                                  .map(
+                                    (l) => Align(
+                                      alignment: AlignmentDirectional.centerStart,
+                                      child: Text(l, maxLines: 1, overflow: TextOverflow.ellipsis, softWrap: false),
+                                    ),
+                                  )
+                                  .toList(),
+                              items: const [
+                                DropdownMenuItem(value: 'kas_laci', child: Text('Laci Kasir (Tunai)', maxLines: 1, overflow: TextOverflow.ellipsis)),
+                                DropdownMenuItem(value: 'transfer', child: Text('Rekening Bank / QRIS', maxLines: 1, overflow: TextOverflow.ellipsis)),
+                              ],
+                              onChanged: (v) => setState(() => _accountMode = v ?? 'kas_laci'),
+                            ),
+                          ),
                         const SizedBox(height: 10),
                         TextField(
                           controller: _amountCtrl,
@@ -510,25 +513,20 @@ class _CashFlowScreenState extends State<CashFlowScreen> {
                           controller: _noteCtrl,
                           decoration: const InputDecoration(labelText: 'Keterangan / Penerima'),
                         ),
-                        Material(
-                          color: Colors.transparent,
-                          child: SwitchListTile(
-                            contentPadding: EdgeInsets.zero,
-                            dense: true,
-                            title: const Text('Mutasi / Transfer Internal (Setor atau Tarik Bank)', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
-                            subtitle: const Text('Jika aktif, saldo kas diperbarui tanpa dihitung sebagai pendapatan/beban operasional', style: TextStyle(fontSize: 11)),
-                            value: _isInternalTransfer,
-                            onChanged: (v) => setState(() => _isInternalTransfer = v),
-                          ),
-                        ),
-                        const SizedBox(height: 6),
+                        const SizedBox(height: 10),
                         SizedBox(
                           width: double.infinity,
                           child: ElevatedButton.icon(
                             icon: const Icon(Icons.save_rounded),
-                            label: const Text('Simpan Catatan Arus Kas'),
+                            label: Text(
+                              _entryMode == 'transfer'
+                                  ? 'Catat Pindah Kas <-> Bank'
+                                  : (_type == 'in' ? 'Simpan Uang Masuk' : 'Simpan Pengeluaran'),
+                            ),
                             style: ElevatedButton.styleFrom(
-                              backgroundColor: _type == 'in' ? AppTheme.primaryGreen : AppTheme.accentOrange,
+                              backgroundColor: _entryMode == 'transfer'
+                                  ? AppTheme.accentBlue
+                                  : (_type == 'in' ? AppTheme.primaryGreen : AppTheme.accentOrange),
                             ),
                             onPressed: _submitFlow,
                           ),
@@ -576,6 +574,7 @@ class _CashFlowScreenState extends State<CashFlowScreen> {
                           padding: const EdgeInsets.all(12),
                           decoration: AppTheme.cardDecoration(),
                           child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               CircleAvatar(
                                 radius: 18,
@@ -595,18 +594,35 @@ class _CashFlowScreenState extends State<CashFlowScreen> {
                               const SizedBox(width: 10),
                               Expanded(
                                 child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  crossAxisAlignment: CrossAxisAlignment.stretch,
                                   children: [
-                                    Row(
+                                    Wrap(
+                                      alignment: WrapAlignment.spaceBetween,
+                                      crossAxisAlignment: WrapCrossAlignment.center,
+                                      spacing: 8,
+                                      runSpacing: 2,
                                       children: [
-                                        Flexible(
-                                          child: Text(
-                                            (item['category'] ?? '').toString(),
-                                            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
-                                            overflow: TextOverflow.ellipsis,
+                                        Text(
+                                          (item['category'] ?? '').toString(),
+                                          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                                        ),
+                                        Text(
+                                          '${isIn ? "+" : "-"}${CurrencyHelper.format(amount)}',
+                                          style: TextStyle(
+                                            fontWeight: FontWeight.bold,
+                                            fontSize: 13.5,
+                                            color: isInternal
+                                                ? Colors.blueGrey
+                                                : (isIn ? AppTheme.primaryGreen : AppTheme.accentRed),
                                           ),
                                         ),
-                                        const SizedBox(width: 6),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 3),
+                                    Wrap(
+                                      spacing: 6,
+                                      runSpacing: 2,
+                                      children: [
                                         Container(
                                           padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
                                           decoration: BoxDecoration(
@@ -617,24 +633,16 @@ class _CashFlowScreenState extends State<CashFlowScreen> {
                                         ),
                                       ],
                                     ),
-                                    if (note.isNotEmpty)
+                                    if (note.isNotEmpty) ...[
+                                      const SizedBox(height: 2),
                                       Text(note, style: const TextStyle(fontSize: 11.5, color: AppTheme.textSecondary)),
+                                    ],
+                                    const SizedBox(height: 2),
                                     Text(
                                       '${DateHelper.formatFull(date)} • ${item['cashierName']} • ${sourceType.toUpperCase()}${sourceId.isNotEmpty ? " #$sourceId" : ""}',
                                       style: const TextStyle(fontSize: 10.5, color: AppTheme.textMuted),
                                     ),
                                   ],
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              Text(
-                                '${isIn ? "+" : "-"}${CurrencyHelper.format(amount)}',
-                                style: TextStyle(
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: 13.5,
-                                  color: isInternal
-                                      ? Colors.blueGrey
-                                      : (isIn ? AppTheme.primaryGreen : AppTheme.accentRed),
                                 ),
                               ),
                             ],
@@ -697,6 +705,50 @@ class _CashFlowScreenState extends State<CashFlowScreen> {
     return Text(
       '$label: ${CurrencyHelper.format(val)}',
       style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: val > 0 ? color : AppTheme.textMuted),
+    );
+  }
+
+  Widget _buildModeTile({
+    required String label,
+    required IconData icon,
+    required bool selected,
+    required Color color,
+    required Color softColor,
+    required VoidCallback onTap,
+  }) {
+    return Material(
+      color: selected ? softColor : AppTheme.lightGreyBg,
+      borderRadius: BorderRadius.circular(10),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(10),
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: selected ? color : AppTheme.borderLight),
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(icon, size: 15, color: selected ? color : AppTheme.textMuted),
+              const SizedBox(width: 4),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12.2,
+                    fontWeight: selected ? FontWeight.bold : FontWeight.w500,
+                    color: selected ? color : AppTheme.textDark,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

@@ -16,6 +16,9 @@ class MovementTypes {
   static const String transferIn = 'transfer_in';
   static const String transferVoidReverse = 'transfer_void_reverse';
   static const String internalOut = 'internal_out';
+  static const String damagedOut = 'damaged_out';
+  static const String lostOut = 'lost_out';
+  static const String manualAdjust = 'manual_adjust';
 
   static String label(String type) {
     switch (type) {
@@ -53,8 +56,100 @@ class MovementTypes {
         return 'Pembatalan Transfer Stok';
       case internalOut:
         return 'Pemakaian Internal';
+      case damagedOut:
+        return 'Barang Rusak / Kadaluarsa';
+      case lostOut:
+        return 'Barang Hilang / Susut';
+      case manualAdjust:
+        return 'Edit Stok Manual';
       default:
         return type;
+    }
+  }
+}
+
+class MovementAuditCategories {
+  static const String all = 'all';
+  static const String sale = 'sale';
+  static const String promo = 'promo';
+  static const String purchase = 'purchase';
+  static const String returnExchange = 'return_exchange';
+  static const String damagedLost = 'damaged_lost';
+  static const String internal = 'internal';
+  static const String opnameManual = 'opname_manual';
+  static const String transfer = 'transfer';
+
+  static const List<String> order = [
+    all,
+    sale,
+    promo,
+    returnExchange,
+    damagedLost,
+    internal,
+    purchase,
+    opnameManual,
+    transfer,
+  ];
+
+  static String label(String category) {
+    switch (category) {
+      case sale:
+        return 'Penjualan';
+      case promo:
+        return 'Promo Gratis';
+      case purchase:
+        return 'Pembelian';
+      case returnExchange:
+        return 'Retur & Tukar';
+      case damagedLost:
+        return 'Rusak / Hilang';
+      case internal:
+        return 'Dipakai Toko';
+      case opnameManual:
+        return 'Opname & Edit';
+      case transfer:
+        return 'Transfer Cabang';
+      case all:
+      default:
+        return 'Semua';
+    }
+  }
+
+  static List<String>? typesFor(String category) {
+    switch (category) {
+      case sale:
+        return const [MovementTypes.saleOut, MovementTypes.voidRestore];
+      case promo:
+        return const [MovementTypes.promoOut];
+      case purchase:
+        return const [MovementTypes.purchaseIn, MovementTypes.purchaseVoidOut];
+      case returnExchange:
+        return const [
+          MovementTypes.returnIn,
+          MovementTypes.exchangeOut,
+          MovementTypes.quarantineIn,
+          MovementTypes.quarantineRelease,
+          MovementTypes.returnVoidReverse,
+        ];
+      case damagedLost:
+        return const [
+          MovementTypes.damagedIn,
+          MovementTypes.damagedOut,
+          MovementTypes.lostOut,
+        ];
+      case internal:
+        return const [MovementTypes.internalOut];
+      case opnameManual:
+        return const [MovementTypes.opnameAdjust, MovementTypes.manualAdjust];
+      case transfer:
+        return const [
+          MovementTypes.transferOut,
+          MovementTypes.transferIn,
+          MovementTypes.transferVoidReverse,
+        ];
+      case all:
+      default:
+        return null;
     }
   }
 }

@@ -42,6 +42,9 @@ class SettingsProvider extends ChangeNotifier {
   String _shiftStartHour = '08:00';
   ReceiptConfigModel _receiptConfig = const ReceiptConfigModel();
   String _drawerMode = DrawerMode.sharedDrawer;
+  bool _enableServiceModule = true;
+  bool _enableExpiryModule = true;
+  bool _enableTransferModule = true;
   List<CashRegisterModel> _cashRegisters = [];
   List<CashRegisterAssignmentModel> _assignments = [];
 
@@ -66,6 +69,9 @@ class SettingsProvider extends ChangeNotifier {
   String get shiftStartHour => _shiftStartHour;
   ReceiptConfigModel get receiptConfig => _receiptConfig;
   String get drawerMode => _drawerMode;
+  bool get enableServiceModule => _enableServiceModule;
+  bool get enableExpiryModule => _enableExpiryModule;
+  bool get enableTransferModule => _enableTransferModule;
   List<CashRegisterModel> get cashRegisters => _cashRegisters;
   List<CashRegisterAssignmentModel> get assignments => _assignments;
 
@@ -91,6 +97,9 @@ class SettingsProvider extends ChangeNotifier {
     _printerPaperSize = settings['printer_paper_size'] ?? _printerPaperSize;
     _shiftStartHour = settings['shift_start_hour'] ?? _shiftStartHour;
     _drawerMode = DrawerMode.normalize(settings['drawer_mode']);
+    _enableServiceModule = (settings['enable_service_module'] ?? '1') == '1';
+    _enableExpiryModule = (settings['enable_expiry_module'] ?? '1') == '1';
+    _enableTransferModule = (settings['enable_transfer_module'] ?? '1') == '1';
 
     final rawReceiptJson = settings['receipt_config_json'] ?? '';
     if (rawReceiptJson.isNotEmpty) {
@@ -159,6 +168,9 @@ class SettingsProvider extends ChangeNotifier {
     required String footer,
     required String paperSize,
     required String startHour,
+    bool? enableServiceModule,
+    bool? enableExpiryModule,
+    bool? enableTransferModule,
   }) async {
     _storeName = name;
     _storeAddress = address;
@@ -178,6 +190,9 @@ class SettingsProvider extends ChangeNotifier {
     if (invoiceFormat != null && invoiceFormat.isNotEmpty) _invoiceFormat = invoiceFormat;
     if (taxEnabled != null) _taxEnabled = taxEnabled;
     if (taxRate != null) _taxRate = taxRate;
+    if (enableServiceModule != null) _enableServiceModule = enableServiceModule;
+    if (enableExpiryModule != null) _enableExpiryModule = enableExpiryModule;
+    if (enableTransferModule != null) _enableTransferModule = enableTransferModule;
 
     _receiptFooter = footer;
     _printerPaperSize = paperSize;
@@ -207,7 +222,31 @@ class SettingsProvider extends ChangeNotifier {
     await db.setSetting('printer_paper_size', _printerPaperSize);
     await db.setSetting('shift_start_hour', _shiftStartHour);
     await db.setSetting('receipt_config_json', _receiptConfig.toJson());
+    await db.setSetting('enable_service_module', _enableServiceModule ? '1' : '0');
+    await db.setSetting('enable_expiry_module', _enableExpiryModule ? '1' : '0');
+    await db.setSetting('enable_transfer_module', _enableTransferModule ? '1' : '0');
 
+    notifyListeners();
+  }
+
+  Future<void> updateOptionalModules({
+    bool? enableService,
+    bool? enableExpiry,
+    bool? enableTransfer,
+  }) async {
+    final db = DatabaseHelper.instance;
+    if (enableService != null) {
+      _enableServiceModule = enableService;
+      await db.setSetting('enable_service_module', enableService ? '1' : '0');
+    }
+    if (enableExpiry != null) {
+      _enableExpiryModule = enableExpiry;
+      await db.setSetting('enable_expiry_module', enableExpiry ? '1' : '0');
+    }
+    if (enableTransfer != null) {
+      _enableTransferModule = enableTransfer;
+      await db.setSetting('enable_transfer_module', enableTransfer ? '1' : '0');
+    }
     notifyListeners();
   }
 

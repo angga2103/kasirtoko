@@ -398,30 +398,26 @@ class _WarehouseDocsScreenState extends State<WarehouseDocsScreen>
                   },
                 ),
                 const SizedBox(height: 8),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  alignment: WrapAlignment.center,
-                  children: [
-                    OutlinedButton.icon(
-                      icon: const Icon(Icons.copy_rounded, size: 18),
-                      label: const Text('Salin Kode KTTFR1'),
-                      onPressed: () async {
-                        await Clipboard.setData(ClipboardData(text: qrPayload));
-                        if (!ctx.mounted) return;
-                        Navigator.pop(ctx);
-                        _showSnack('Kode paket KTTFR1 berhasil disalin.');
-                      },
-                    ),
-                    OutlinedButton.icon(
-                      icon: const Icon(Icons.print_rounded, size: 18),
-                      label: const Text('Cetak Dokumen'),
-                      onPressed: () async {
-                        Navigator.pop(ctx);
-                        await _printStockTransfer(transfer, qrPacketData: qrPayload);
-                      },
-                    ),
-                  ],
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.print_rounded, size: 18),
+                  label: const Text('Cetak Dokumen Pengiriman'),
+                  onPressed: () async {
+                    Navigator.pop(ctx);
+                    await _printStockTransfer(transfer, qrPacketData: qrPayload);
+                  },
+                ),
+                TextButton.icon(
+                  icon: const Icon(Icons.copy_rounded, size: 16),
+                  label: const Text(
+                    'Opsi Cadangan: Salin Kode Teks Paket',
+                    style: TextStyle(fontSize: 12, color: AppTheme.textMuted),
+                  ),
+                  onPressed: () async {
+                    await Clipboard.setData(ClipboardData(text: qrPayload));
+                    if (!ctx.mounted) return;
+                    Navigator.pop(ctx);
+                    _showSnack('Kode paket teks cadangan berhasil disalin.');
+                  },
                 ),
               ],
             ),
@@ -531,30 +527,26 @@ class _WarehouseDocsScreenState extends State<WarehouseDocsScreen>
                   },
                 ),
                 const SizedBox(height: 8),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  alignment: WrapAlignment.center,
-                  children: [
-                    OutlinedButton.icon(
-                      icon: const Icon(Icons.copy_rounded, size: 18),
-                      label: const Text('Salin Kode KTACK1'),
-                      onPressed: () async {
-                        await Clipboard.setData(ClipboardData(text: ackPayload));
-                        if (!ctx.mounted) return;
-                        Navigator.pop(ctx);
-                        _showSnack('Kode bukti terima KTACK1 disalin.');
-                      },
-                    ),
-                    OutlinedButton.icon(
-                      icon: const Icon(Icons.print_rounded, size: 18),
-                      label: const Text('Cetak Bukti Terima'),
-                      onPressed: () async {
-                        Navigator.pop(ctx);
-                        await _printStockTransfer(receiveTransfer, qrPacketData: ackPayload);
-                      },
-                    ),
-                  ],
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.print_rounded, size: 18),
+                  label: const Text('Cetak Bukti Terima'),
+                  onPressed: () async {
+                    Navigator.pop(ctx);
+                    await _printStockTransfer(receiveTransfer, qrPacketData: ackPayload);
+                  },
+                ),
+                TextButton.icon(
+                  icon: const Icon(Icons.copy_rounded, size: 16),
+                  label: const Text(
+                    'Opsi Cadangan: Salin Kode Teks Bukti',
+                    style: TextStyle(fontSize: 12, color: AppTheme.textMuted),
+                  ),
+                  onPressed: () async {
+                    await Clipboard.setData(ClipboardData(text: ackPayload));
+                    if (!ctx.mounted) return;
+                    Navigator.pop(ctx);
+                    _showSnack('Kode bukti terima cadangan disalin.');
+                  },
                 ),
               ],
             ),
@@ -580,19 +572,34 @@ class _WarehouseDocsScreenState extends State<WarehouseDocsScreen>
               ),
               const SizedBox(height: 12),
               ListTile(
-                leading: const Icon(Icons.qr_code_scanner_rounded),
-                title: const Text('Scan QR Bukti Terima (KTACK1)'),
+                leading: const Icon(Icons.qr_code_scanner_rounded, color: AppTheme.accentIndigo),
+                title: const Text('Scan QR Bukti Terima'),
+                subtitle: const Text('Arahkan kamera ke layar HP toko penerima'),
                 onTap: () => Navigator.pop(ctx, 'scan'),
               ),
               ListTile(
-                leading: const Icon(Icons.folder_open_rounded),
-                title: const Text('Buka File .ktack dari WhatsApp / File'),
+                leading: const Icon(Icons.folder_open_rounded, color: Colors.teal),
+                title: const Text('Pilih File .ktack dari WhatsApp'),
+                subtitle: const Text('Buka file bukti penerimaan yang dikirim toko tujuan'),
                 onTap: () => Navigator.pop(ctx, 'file'),
               ),
-              ListTile(
-                leading: const Icon(Icons.content_paste_go_rounded),
-                title: const Text('Tempel Kode Teks KTACK1'),
-                onTap: () => Navigator.pop(ctx, 'paste'),
+              Theme(
+                data: Theme.of(ctx).copyWith(dividerColor: Colors.transparent),
+                child: ExpansionTile(
+                  tilePadding: const EdgeInsets.symmetric(horizontal: 12),
+                  title: const Text(
+                    'Opsi Cadangan',
+                    style: TextStyle(fontSize: 12.5, color: AppTheme.textMuted),
+                  ),
+                  children: [
+                    ListTile(
+                      dense: true,
+                      leading: const Icon(Icons.content_paste_go_rounded, size: 19),
+                      title: const Text('Tempel Kode Teks Manual (KTACK1)'),
+                      onTap: () => Navigator.pop(ctx, 'paste'),
+                    ),
+                  ],
+                ),
               ),
             ],
           ),
@@ -1094,12 +1101,37 @@ class _WarehouseDocsScreenState extends State<WarehouseDocsScreen>
                           style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
                         ),
                       ),
+                      PopupMenuButton<String>(
+                        tooltip: 'Opsi Lanjutan',
+                        icon: const Icon(Icons.more_vert_rounded),
+                        onSelected: (val) {
+                          if (val == 'paste') _handlePasteTransferOutCode();
+                        },
+                        itemBuilder: (_) => const [
+                          PopupMenuItem(
+                            value: 'paste',
+                            child: Row(
+                              children: [
+                                Icon(Icons.content_paste_go_rounded, size: 18),
+                                SizedBox(width: 8),
+                                Flexible(
+                                  child: Text(
+                                    'Opsi Cadangan: Tempel Kode Teks',
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
                     ],
                   ),
                   const SizedBox(height: 6),
                   const Text(
-                    'Scan QR Code KTTFR1 atau buka file .kttrf yang dikirim lewat WhatsApp. '
-                    'Stok, barang baru, dan HPP terbaru akan otomatis disinkronkan saat konfirmasi.',
+                    'Scan QR Code dari HP pengirim atau pilih file .kttrf yang dikirim lewat WhatsApp. '
+                    'Stok, barang baru, dan HPP akan disinkronkan saat konfirmasi.',
                     style: TextStyle(fontSize: 12.5),
                   ),
                   const SizedBox(height: 12),
@@ -1118,17 +1150,12 @@ class _WarehouseDocsScreenState extends State<WarehouseDocsScreen>
                       ),
                       ElevatedButton.icon(
                         icon: const Icon(Icons.folder_open_rounded),
-                        label: const Text('Buka File .kttrf (WA)'),
+                        label: const Text('Pilih File .kttrf (WA)'),
                         style: ElevatedButton.styleFrom(
                           backgroundColor: Colors.teal.shade700,
                           foregroundColor: Colors.white,
                         ),
                         onPressed: _handlePickTransferOutFile,
-                      ),
-                      OutlinedButton.icon(
-                        icon: const Icon(Icons.content_paste_go_rounded),
-                        label: const Text('Tempel Kode'),
-                        onPressed: _handlePasteTransferOutCode,
                       ),
                     ],
                   ),

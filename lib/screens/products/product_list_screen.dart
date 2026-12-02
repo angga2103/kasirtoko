@@ -11,6 +11,7 @@ import '../../utils/currency_format.dart';
 import '../scanner/barcode_scanner_screen.dart';
 import 'barcode_generator_screen.dart';
 import 'product_form_screen.dart';
+import 'stock_card_audit_screen.dart';
 
 class ProductListScreen extends StatefulWidget {
   const ProductListScreen({super.key});
@@ -58,10 +59,23 @@ class _ProductListScreenState extends State<ProductListScreen> {
       appBar: AppBar(
         title: const Text('Master Produk & Stok'),
         actions: [
+          IconButton(
+            icon: const Icon(Icons.fact_check_outlined),
+            tooltip: 'Kartu Stok & Audit Mutasi',
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const StockCardAuditScreen()),
+            ),
+          ),
           PopupMenuButton<String>(
             icon: const Icon(Icons.more_vert_rounded),
             onSelected: (val) async {
-              if (val == 'import_excel') {
+              if (val == 'kartu_stok') {
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const StockCardAuditScreen()),
+                );
+              } else if (val == 'import_excel') {
                 final list = await ExcelService.pickAndParseProductsExcel();
                 if (list.isNotEmpty && context.mounted) {
                   final count = await productProv.importProducts(list);
@@ -84,6 +98,16 @@ class _ProductListScreenState extends State<ProductListScreen> {
               }
             },
             itemBuilder: (ctx) => [
+              const PopupMenuItem(
+                value: 'kartu_stok',
+                child: Row(
+                  children: [
+                    Icon(Icons.fact_check_outlined, color: AppTheme.primaryGreen, size: 20),
+                    SizedBox(width: 8),
+                    Text('Kartu Stok & Audit Mutasi'),
+                  ],
+                ),
+              ),
               if (canManage)
                 const PopupMenuItem(
                   value: 'import_excel',
@@ -255,6 +279,48 @@ class _ProductListScreenState extends State<ProductListScreen> {
                                             'Multi Satuan: ${p.units.map((u) => u.unitName).join(', ')}',
                                             style: const TextStyle(fontSize: 10, color: Colors.teal),
                                           ),
+                                        if (p.managesStock && (p.quarantineStock > 0 || p.damagedStock > 0 || auth.hasPermission(AppPermissions.manageStock) || auth.hasPermission(AppPermissions.viewReports))) ...[
+                                          const SizedBox(height: 4),
+                                          Wrap(
+                                            spacing: 6,
+                                            runSpacing: 4,
+                                            children: [
+                                              if (p.quarantineStock > 0)
+                                                Text(
+                                                  'Karantina: ${p.quarantineStock.toInt()}',
+                                                  style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: AppTheme.accentOrange),
+                                                ),
+                                              if (p.damagedStock > 0)
+                                                Text(
+                                                  'Rusak: ${p.damagedStock.toInt()}',
+                                                  style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: AppTheme.accentRed),
+                                                ),
+                                              InkWell(
+                                                onTap: () => Navigator.push(
+                                                  context,
+                                                  MaterialPageRoute(
+                                                    builder: (_) => StockCardAuditScreen(initialProduct: p),
+                                                  ),
+                                                ),
+                                                child: Container(
+                                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                                  decoration: BoxDecoration(
+                                                    color: AppTheme.primaryGreenSoft,
+                                                    borderRadius: BorderRadius.circular(5),
+                                                  ),
+                                                  child: const Text(
+                                                    'Kartu Stok',
+                                                    style: TextStyle(
+                                                      fontSize: 10,
+                                                      fontWeight: FontWeight.w700,
+                                                      color: AppTheme.primaryGreen,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ],
                                       ],
                                     ),
                                   ),
