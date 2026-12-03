@@ -21,6 +21,7 @@ import 'backup_management_screen.dart';
 import 'multi_device_server_screen.dart';
 import 'printer_management_screen.dart';
 import 'receipt_settings_screen.dart';
+import 'sales_relay_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
@@ -858,6 +859,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     icon: const Icon(Icons.point_of_sale_rounded, size: 18),
                     label: Text('Kelola Laci Kas (${sProv.cashRegisters.length})'),
                     onPressed: _showCashRegisterManagerDialog,
+                  ),
+                  OutlinedButton.icon(
+                    icon: const Icon(Icons.local_shipping_outlined, size: 18),
+                    label: const Text('Sinkron Sales Lapangan'),
+                    onPressed: () {
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (_) => const SalesRelayScreen(),
+                        ),
+                      );
+                    },
                   ),
                 ],
               ),

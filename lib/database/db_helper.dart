@@ -11211,4 +11211,72 @@ class DatabaseHelper {
     );
     return rows.map((r) => BackupArtifactModel.fromMap(r)).toList();
   }
+
+  /// Pembungkus transaksi stok publik untuk modul eksternal tepercaya
+  /// (mis. sinkronisasi muatan & retur Sales Lapangan) agar tetap memakai jalur
+  /// tunggal `_recordStockMovement`.
+  Future<void> recordExternalStockMovementTxn(
+    Transaction txn, {
+    required int productId,
+    required String movementType,
+    String bucket = 'sellable',
+    required double qtyDelta,
+    String referenceType = '',
+    int? referenceId,
+    String referenceNumber = '',
+    int userId = 1,
+    String userName = 'Sistem',
+    String note = '',
+    bool enforceNonNegative = true,
+  }) {
+    return _recordStockMovement(
+      txn,
+      productId: productId,
+      movementType: movementType,
+      bucket: bucket,
+      qtyDelta: qtyDelta,
+      referenceType: referenceType,
+      referenceId: referenceId,
+      referenceNumber: referenceNumber,
+      userId: userId,
+      userName: userName,
+      note: note,
+      enforceNonNegative: enforceNonNegative,
+    );
+  }
+
+  /// Pembungkus transaksi arus kas publik agar pencatatan kas masuk/keluar
+  /// dari modul eksternal mengikuti skema & status persetujuan `cash_flows`.
+  Future<int> insertExternalCashFlowTxn(
+    Transaction txn, {
+    int? shiftId,
+    int? cashierId,
+    int? accountabilitySessionId,
+    required String type,
+    required String category,
+    required double amount,
+    required String paymentMethod,
+    required String accountName,
+    required String sourceType,
+    required String sourceId,
+    required String note,
+    required String cashierName,
+  }) {
+    return _insertCashFlowInTxn(
+      txn,
+      shiftId: shiftId,
+      cashierId: cashierId,
+      accountabilitySessionId: accountabilitySessionId,
+      type: type,
+      category: category,
+      amount: amount,
+      paymentMethod: paymentMethod,
+      accountName: accountName,
+      sourceType: sourceType,
+      sourceId: sourceId,
+      note: note,
+      cashierName: cashierName,
+      approvalStatus: CashFlowApprovalStatus.approved,
+    );
+  }
 }
