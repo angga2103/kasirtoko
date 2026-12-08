@@ -131,10 +131,13 @@ class TransferReceivePreview {
 }
 
 class DatabaseHelper {
-  static const int dbVersion = 10;
+  static const int dbVersion = 12;
   static final DatabaseHelper instance = DatabaseHelper._init();
   static Database? _database;
   static String? _testDbPath;
+
+  @visibleForTesting
+  void Function()? debugInjectV12FailureHook;
 
   final Map<String, _TerminalRateState> _terminalRateLimits = {};
   static bool _autoConfiguredTestIterations = false;
@@ -306,6 +309,7 @@ class DatabaseHelper {
     await resetConnection();
     _terminalRateLimits.clear();
     _testDbPath = null;
+    debugInjectV12FailureHook = null;
     if (_autoConfiguredTestIterations) {
       // ignore: invalid_use_of_visible_for_testing_member
       SecurityHelper.resetTestConfiguration();
@@ -744,6 +748,12 @@ class DatabaseHelper {
     }
     if (oldVersion < 10) {
       await _applyV10Upgrade(db);
+    }
+    if (oldVersion < 11) {
+      await _applyV11Upgrade(db);
+    }
+    if (oldVersion < 12) {
+      await _applyV12Upgrade(db);
     }
   }
 
@@ -1575,6 +1585,206 @@ class DatabaseHelper {
       CREATE INDEX IF NOT EXISTS idx_stock_transfer_items_transfer
       ON stock_transfer_items (transfer_id)
     ''');
+  }
+
+  /// V11 migration (non-destructive): Formalizes Sales Relay bridge tables,
+  /// preserves historical van load COGS (`cost_price`), and tags return origin (`source_channel`).
+  Future<void> _applyV11Upgrade(DatabaseExecutor db) async {
+    if (await _tableExists(db, 'return_orders')) {
+      await _addColumnIfMissing(
+        db,
+        'return_orders',
+        'source_channel',
+        "TEXT NOT NULL DEFAULT 'pos'",
+      );
+    }
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS sales_van_loads (
+        product_id INTEGER PRIMARY KEY,
+        product_code TEXT NOT NULL,
+        product_name TEXT NOT NULL,
+        unit TEXT NOT NULL,
+        price REAL NOT NULL DEFAULT 0.0,
+        cost_price REAL NOT NULL DEFAULT 0.0,
+        loaded_qty INTEGER NOT NULL DEFAULT 0 CHECK(loaded_qty >= 0),
+        remaining_qty INTEGER NOT NULL DEFAULT 0 CHECK(remaining_qty >= 0),
+        updated_at TEXT NOT NULL
+      )
+    ''');
+    await _addColumnIfMissing(
+      db,
+      'sales_van_loads',
+      'cost_price',
+      'REAL NOT NULL DEFAULT 0.0',
+    );
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS sales_relay_applied_events (
+        event_id TEXT PRIMARY KEY,
+        event_type TEXT NOT NULL,
+        salesperson_name TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        applied_at TEXT NOT NULL
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS sales_customer_map (
+        sales_customer_uuid TEXT PRIMARY KEY,
+        kasirtoko_customer_id INTEGER NOT NULL,
+        latitude REAL,
+        longitude REAL,
+        location_notes TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+      )
+    ''');
+  }
+
+  /// V12 migration (non-destructive): Multi-Sales van partition (`sales_van_loads_v2`),
+  /// per-van stock ledger (`sales_van_movements`), isolated device registry (`sales_devices`),
+  /// legacy unassigned van bucket (`sales_user_id = 0`), and `session_policies` seed for `sales`.
+  Future<void> _applyV12Upgrade(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS sales_van_loads_v2 (
+        sales_user_id INTEGER NOT NULL DEFAULT 0,
+        salesperson_name TEXT NOT NULL DEFAULT 'Tim Sales',
+        product_id INTEGER NOT NULL,
+        product_code TEXT NOT NULL,
+        product_name TEXT NOT NULL,
+        unit TEXT NOT NULL,
+        price REAL NOT NULL DEFAULT 0.0,
+        cost_price REAL NOT NULL DEFAULT 0.0,
+        loaded_qty INTEGER NOT NULL DEFAULT 0 CHECK(loaded_qty >= 0),
+        remaining_qty INTEGER NOT NULL DEFAULT 0 CHECK(remaining_qty >= 0),
+        returned_good_pending_qty INTEGER NOT NULL DEFAULT 0 CHECK(returned_good_pending_qty >= 0),
+        returned_damaged_pending_qty INTEGER NOT NULL DEFAULT 0 CHECK(returned_damaged_pending_qty >= 0),
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (sales_user_id, product_id)
+      )
+    ''');
+    await _addColumnIfMissing(db, 'sales_van_loads_v2', 'cost_price', 'REAL NOT NULL DEFAULT 0.0');
+    await _addColumnIfMissing(
+      db,
+      'sales_van_loads_v2',
+      'returned_good_pending_qty',
+      'INTEGER NOT NULL DEFAULT 0 CHECK(returned_good_pending_qty >= 0)',
+    );
+    await _addColumnIfMissing(
+      db,
+      'sales_van_loads_v2',
+      'returned_damaged_pending_qty',
+      'INTEGER NOT NULL DEFAULT 0 CHECK(returned_damaged_pending_qty >= 0)',
+    );
+
+    if (await _tableExists(db, 'sales_van_loads')) {
+      final existingV2 = await db.rawQuery('SELECT 1 FROM sales_van_loads_v2 LIMIT 1');
+      if (existingV2.isEmpty) {
+        await db.execute('''
+          INSERT OR IGNORE INTO sales_van_loads_v2 (
+            sales_user_id, salesperson_name, product_id, product_code,
+            product_name, unit, price, cost_price, loaded_qty, remaining_qty, updated_at
+          )
+          SELECT
+            0,
+            'Muatan Legacy (Pra-Fase 2)',
+            product_id,
+            product_code,
+            product_name,
+            unit,
+            price,
+            COALESCE(cost_price, 0.0),
+            loaded_qty,
+            remaining_qty,
+            updated_at
+          FROM sales_van_loads
+          WHERE loaded_qty > 0 OR remaining_qty > 0
+        ''');
+      }
+    }
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS sales_van_movements (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        sales_user_id INTEGER NOT NULL,
+        salesperson_name TEXT NOT NULL DEFAULT '',
+        product_id INTEGER NOT NULL,
+        product_code TEXT NOT NULL DEFAULT '',
+        product_name TEXT NOT NULL DEFAULT '',
+        movement_type TEXT NOT NULL,
+        qty_delta INTEGER NOT NULL,
+        balance_after INTEGER NOT NULL CHECK(balance_after >= 0),
+        unit_cost_price REAL NOT NULL DEFAULT 0.0,
+        reference_type TEXT NOT NULL DEFAULT '',
+        reference_number TEXT NOT NULL DEFAULT '',
+        counterparty_sales_user_id INTEGER,
+        actor_user_id INTEGER NOT NULL DEFAULT 1,
+        actor_name TEXT NOT NULL DEFAULT 'Admin',
+        note TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      )
+    ''');
+    await db.execute('''
+      CREATE INDEX IF NOT EXISTS idx_van_movements_sales_prod
+      ON sales_van_movements (sales_user_id, product_id, id)
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS sales_devices (
+        device_id TEXT PRIMARY KEY,
+        device_code TEXT NOT NULL,
+        sales_user_id INTEGER NOT NULL,
+        device_name TEXT NOT NULL DEFAULT '',
+        device_token_hash TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'active',
+        replaced_by_device_id TEXT,
+        paired_at TEXT NOT NULL,
+        revoked_at TEXT,
+        last_seen_at TEXT,
+        FOREIGN KEY (sales_user_id) REFERENCES users (id)
+      )
+    ''');
+    await db.execute('''
+      CREATE INDEX IF NOT EXISTS idx_sales_devices_user_status
+      ON sales_devices (sales_user_id, status)
+    ''');
+
+    if (await _tableExists(db, 'sales_relay_applied_events')) {
+      await _addColumnIfMissing(
+        db,
+        'sales_relay_applied_events',
+        'sales_user_id',
+        'INTEGER NOT NULL DEFAULT 0',
+      );
+      await _addColumnIfMissing(
+        db,
+        'sales_relay_applied_events',
+        'device_id',
+        "TEXT NOT NULL DEFAULT ''",
+      );
+    }
+
+    if (await _tableExists(db, 'sales_customer_map')) {
+      await db.execute('''
+        CREATE INDEX IF NOT EXISTS idx_sales_cust_map_kid
+        ON sales_customer_map (kasirtoko_customer_id)
+      ''');
+    }
+
+    if (await _tableExists(db, 'session_policies')) {
+      await db.insert(
+        'session_policies',
+        {
+          'role': AppRoles.sales,
+          'max_active_sessions': AppRoles.defaultMaxActiveSessions(AppRoles.sales),
+          'updated_at': DateTime.now().toIso8601String(),
+          'updated_by': 'Migrasi v12',
+        },
+        conflictAlgorithm: ConflictAlgorithm.ignore,
+      );
+    }
+
+    debugInjectV12FailureHook?.call();
   }
 
   /// Increments global monotonic `catalog_sync_version` inside the active transaction
@@ -2454,6 +2664,8 @@ class DatabaseHelper {
     await _applyV8Upgrade(db);
     await _applyV9Upgrade(db);
     await _applyV10Upgrade(db);
+    await _applyV11Upgrade(db);
+    await _applyV12Upgrade(db);
     await _seedInitialData(db);
   }
 
@@ -6697,7 +6909,9 @@ class DatabaseHelper {
       );
       final hasMovements = ((movCountRows.first['c'] as num?)?.toInt() ?? 0) > 0;
 
-      if (ro.refundMethod == RefundMethods.tukarBarang && ro.exchangeItems.isEmpty) {
+      if (ro.sourceChannel != 'sales_field' &&
+          ro.refundMethod == RefundMethods.tukarBarang &&
+          ro.exchangeItems.isEmpty) {
         findings.add({
           'returnId': ro.id,
           'returnNumber': ro.returnNumber,
@@ -11277,6 +11491,35 @@ class DatabaseHelper {
       note: note,
       cashierName: cashierName,
       approvalStatus: CashFlowApprovalStatus.approved,
+    );
+  }
+
+  /// Pembungkus transaksi buku saldo kredit pelanggan untuk modul eksternal tepercaya.
+  Future<double> appendExternalCustomerCreditLedgerTxn(
+    Transaction txn, {
+    required int customerId,
+    required String customerName,
+    required String entryType,
+    required double amount,
+    String referenceType = '',
+    int? referenceId,
+    String referenceNumber = '',
+    int userId = 1,
+    String userName = 'Sistem',
+    String note = '',
+  }) {
+    return _appendCustomerCreditLedgerTxn(
+      txn,
+      customerId: customerId,
+      customerName: customerName,
+      entryType: entryType,
+      amount: amount,
+      referenceType: referenceType,
+      referenceId: referenceId,
+      referenceNumber: referenceNumber,
+      userId: userId,
+      userName: userName,
+      note: note,
     );
   }
 }

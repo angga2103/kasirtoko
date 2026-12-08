@@ -567,12 +567,15 @@ class _EmployeeFormScreenState extends State<EmployeeFormScreen> {
                           },
                         ),
                         if (isEdit && !isOwnerTarget)
-                          SwitchListTile(
-                            contentPadding: EdgeInsets.zero,
-                            title: const Text('Akun Aktif'),
-                            subtitle: const Text('Nonaktifkan agar karyawan tidak bisa login'),
-                            value: _isActive,
-                            onChanged: (v) => setState(() => _isActive = v),
+                          Material(
+                            type: MaterialType.transparency,
+                            child: SwitchListTile(
+                              contentPadding: EdgeInsets.zero,
+                              title: const Text('Akun Aktif'),
+                              subtitle: const Text('Nonaktifkan agar karyawan tidak bisa login'),
+                              value: _isActive,
+                              onChanged: (v) => setState(() => _isActive = v),
+                            ),
                           ),
                       ],
                     ),
@@ -583,24 +586,65 @@ class _EmployeeFormScreenState extends State<EmployeeFormScreen> {
                   Container(
                     padding: const EdgeInsets.all(16),
                     decoration: AppTheme.cardDecoration(),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            const Text('Hak Akses Granular', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
-                            if (!isOwnerTarget)
-                              TextButton(
-                                onPressed: () {
-                                  setState(() {
-                                    _permissions = AppPermissions.defaultForRole(_role);
-                                  });
-                                },
-                                child: const Text('Reset Bawaan Role'),
+                    child: Material(
+                      type: MaterialType.transparency,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                        SizedBox(
+                          width: double.infinity,
+                          child: Wrap(
+                            alignment: WrapAlignment.spaceBetween,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            spacing: 8,
+                            runSpacing: 4,
+                            children: [
+                              const Text(
+                                'Hak Akses Granular',
+                                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
                               ),
-                          ],
+                              if (!isOwnerTarget)
+                                TextButton(
+                                  onPressed: () {
+                                    setState(() {
+                                      _permissions = AppPermissions.defaultForRole(_role);
+                                    });
+                                  },
+                                  child: const Text('Reset Bawaan Role'),
+                                ),
+                            ],
+                          ),
                         ),
+                        if (_role == AppRoles.sales)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 8),
+                            child: Container(
+                              padding: const EdgeInsets.all(10),
+                              decoration: BoxDecoration(
+                                color: (_permissions[AppPermissions.accessPos] ?? false)
+                                    ? Colors.orange.shade50
+                                    : Colors.blue.shade50,
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(
+                                  color: (_permissions[AppPermissions.accessPos] ?? false)
+                                      ? Colors.orange.shade300
+                                      : Colors.blue.shade200,
+                                ),
+                              ),
+                              child: Text(
+                                (_permissions[AppPermissions.accessPos] ?? false)
+                                    ? 'Peringatan: Role Sales Lapangan tetap diblokir dari terminal kasir LAN StafKasirtoko. Disarankan menonaktifkan Akses Kasir (POS) agar selaras dengan kebijakan operasional.'
+                                    : 'Sales Lapangan secara bawaan tidak memiliki Akses Kasir (POS), HPP, maupun Laba, dan dibatasi 1 perangkat aktif.',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: (_permissions[AppPermissions.accessPos] ?? false)
+                                      ? Colors.orange.shade900
+                                      : Colors.blue.shade900,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ),
+                          ),
                         if (isOwnerTarget)
                           const Padding(
                             padding: EdgeInsets.symmetric(vertical: 8),
@@ -625,6 +669,7 @@ class _EmployeeFormScreenState extends State<EmployeeFormScreen> {
                             );
                           }),
                       ],
+                    ),
                     ),
                   ),
                   const SizedBox(height: 20),

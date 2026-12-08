@@ -8,6 +8,7 @@ class AppRoles {
   static const String warehouse = 'warehouse';
   static const String technician = 'technician';
   static const String delivery = 'delivery';
+  static const String sales = 'sales';
 
   static const List<String> all = [
     owner,
@@ -17,6 +18,7 @@ class AppRoles {
     warehouse,
     technician,
     delivery,
+    sales,
   ];
 
   static String displayName(String role) {
@@ -35,6 +37,8 @@ class AppRoles {
         return 'Teknisi / Staff Servis';
       case delivery:
         return 'Staff Pengiriman';
+      case sales:
+        return 'Sales Lapangan';
       default:
         return role;
     }
@@ -51,6 +55,7 @@ class AppRoles {
       case warehouse:
       case technician:
       case delivery:
+      case sales:
       default:
         return 1;
     }
@@ -216,6 +221,25 @@ class AppPermissions {
           manageEmployees: false,
           openCashDrawer: false,
         };
+      case AppRoles.sales:
+        return {
+          viewDashboard: true,
+          accessPos: false,
+          applyDiscount: false,
+          voidTransaction: false,
+          manageProducts: false,
+          manageStock: false,
+          managePurchases: false,
+          viewReports: false,
+          viewCostPrice: false,
+          viewProfit: false,
+          manageCustomers: true,
+          manageService: false,
+          managePrinters: false,
+          manageStoreSettings: false,
+          manageEmployees: false,
+          openCashDrawer: false,
+        };
       default:
         return defaultForRole(AppRoles.cashier);
     }
@@ -271,6 +295,7 @@ class UserModel {
   bool get isWarehouse => role == AppRoles.warehouse;
   bool get isTechnician => role == AppRoles.technician;
   bool get isDelivery => role == AppRoles.delivery;
+  bool get isSales => role == AppRoles.sales;
 
   String get roleDisplay => AppRoles.displayName(role);
 

@@ -145,10 +145,14 @@ class MainActivity : FlutterActivity() {
                         try {
                             if (key.isBlank()) throw IllegalArgumentException("Vault key empty")
                             val wrapped = wrapVaultSecret(value)
-                            getSharedPreferences(VAULT_PREFS, Context.MODE_PRIVATE)
+                            val ok = getSharedPreferences(VAULT_PREFS, Context.MODE_PRIVATE)
                                 .edit()
                                 .putString("rec_$key", wrapped)
-                                .apply()
+                                .commit()
+                            if (!ok) {
+                                mainHandler.post { result.error("VAULT_COMMIT_FAILED", "Gagal flush vault ke disk.", null) }
+                                return@execute
+                            }
                             mainHandler.post { result.success(true) }
                         } catch (e: Exception) {
                             mainHandler.post { result.error("VAULT_PUT_FAILED", e.message, null) }
@@ -180,7 +184,7 @@ class MainActivity : FlutterActivity() {
                         getSharedPreferences(VAULT_PREFS, Context.MODE_PRIVATE)
                             .edit()
                             .remove("rec_$key")
-                            .apply()
+                            .commit()
                     }
                     result.success(true)
                 }

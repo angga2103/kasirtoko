@@ -800,6 +800,17 @@ class MultiDeviceDao {
         failure: const SessionValidationFailure('CASHIER_INACTIVE', 'Akun kasir telah dinonaktifkan oleh Admin.'),
       );
     }
+    if (cashier.isSales || !cashier.hasPermission(AppPermissions.accessPos)) {
+      return (
+        ok: null,
+        failure: SessionValidationFailure(
+          'PERMISSION_DENIED',
+          cashier.isSales
+              ? 'Akun Sales Lapangan tidak diizinkan mengakses terminal kasir LAN.'
+              : 'Akun kasir tidak lagi memiliki izin Akses Kasir (POS).',
+        ),
+      );
+    }
     return (ok: ValidatedSession(session: session, cashier: cashier), failure: null);
   }
 

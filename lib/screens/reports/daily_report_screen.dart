@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../database/db_helper.dart';
+import '../../database/sales_relay_dao.dart';
 import '../../models/product.dart';
 import '../../models/purchase.dart';
 import '../../models/customer_debt.dart';
@@ -37,6 +38,7 @@ class _DailyReportScreenState extends State<DailyReportScreen> with SingleTicker
   String _periodLabel = 'Hari Ini';
 
   Map<String, dynamic> _analytics = {};
+  List<SalespersonKpiSummary> _salesSummaries = const [];
   bool _isLoading = true;
   int _txVisibleLimit = 25;
   String _productSubTab = 'topSelling'; // topSelling | leastSelling | unsold | topRevenue | topProfit | lowStock
@@ -62,9 +64,19 @@ class _DailyReportScreenState extends State<DailyReportScreen> with SingleTicker
   Future<void> _loadData() async {
     setState(() => _isLoading = true);
     final res = await DatabaseHelper.instance.getBusinessAnalyticsReport(_startDate, _endDate);
+    List<SalespersonKpiSummary> salesRes = const [];
+    try {
+      salesRes = await SalesRelayDao().getSalespersonPerformanceSummaries(
+        startDate: _startDate,
+        endDate: _endDate,
+      );
+    } catch (_) {
+      salesRes = const [];
+    }
     if (!mounted) return;
     setState(() {
       _analytics = res;
+      _salesSummaries = salesRes;
       _txVisibleLimit = 25;
       _isLoading = false;
     });
@@ -629,6 +641,10 @@ class _DailyReportScreenState extends State<DailyReportScreen> with SingleTicker
                   ),
                 ),
                 const SizedBox(height: 14),
+                if (_salesSummaries.isNotEmpty) ...[
+                  _buildSalesLapanganSummaryCard(),
+                  const SizedBox(height: 14),
+                ],
 
                 // Search & Paginated Transactions List
                 Row(
@@ -1571,6 +1587,125 @@ class _DailyReportScreenState extends State<DailyReportScreen> with SingleTicker
           ),
           Text(val, style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: color), maxLines: 1, overflow: TextOverflow.ellipsis),
         ],
+      ),
+    );
+  }
+
+  Widget _buildSalesLapanganSummaryCard() {
+    final totalSales = _salesSummaries.fold<double>(
+      0,
+      (s, e) => s + e.totalSalesAmount,
+    );
+    final totalReceived = _salesSummaries.fold<double>(
+      0,
+      (s, e) => s + e.cashAndTransferSalesReceived + e.totalDebtCollected,
+    );
+    final totalCredit = _salesSummaries.fold<double>(
+      0,
+      (s, e) => s + e.creditSalesAmount,
+    );
+    final totalHeld = _salesSummaries.fold<double>(
+      0,
+      (s, e) => s + e.cashHeldBySales,
+    );
+
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: AppTheme.cardBg,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: AppTheme.borderLight),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Row(
+            children: [
+              Icon(Icons.local_shipping_outlined, size: 18, color: AppTheme.primaryGreen),
+              SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Ringkasan Sales Lapangan (Multi-Sales)',
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          const Text(
+            'Rincian kontribusi per sales (bagian dari total toko, tidak dihitung ganda; penjualan kredit dipisah dari kas masuk).',
+            style: TextStyle(fontSize: 11, color: AppTheme.textMuted),
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              _salesMetricPill('Total Nilai Penjualan Sales', CurrencyHelper.format(totalSales)),
+              _salesMetricPill('Uang Diterima + Piutang', CurrencyHelper.format(totalReceived)),
+              _salesMetricPill('Kredit/Kasbon (Non-Tunai)', CurrencyHelper.format(totalCredit)),
+              _salesMetricPill('Saldo Dipegang Tim Sales', CurrencyHelper.format(totalHeld)),
+            ],
+          ),
+          const SizedBox(height: 10),
+          ..._salesSummaries.map(
+            (s) => Container(
+              width: double.infinity,
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: AppTheme.lightGreyBg,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: AppTheme.borderLight),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    s.salespersonName,
+                    style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      _salesMetricPill('Nilai Penjualan', CurrencyHelper.format(s.totalSalesAmount)),
+                      _salesMetricPill('Tunai', CurrencyHelper.format(s.cashSalesAmount)),
+                      _salesMetricPill('Transfer', CurrencyHelper.format(s.transferSalesAmount)),
+                      _salesMetricPill('Kredit/Kasbon', CurrencyHelper.format(s.creditSalesAmount)),
+                      _salesMetricPill('Uang Diterima', CurrencyHelper.format(s.cashAndTransferSalesReceived)),
+                      _salesMetricPill('Pembayaran Piutang', CurrencyHelper.format(s.totalDebtCollected)),
+                      _salesMetricPill('Retur', CurrencyHelper.format(s.totalReturnAmount)),
+                      _salesMetricPill('Refund Tunai', CurrencyHelper.format(s.returnCashRefund)),
+                      _salesMetricPill('Wajib Setor', CurrencyHelper.format(s.estimatedCashDeposit)),
+                      _salesMetricPill('Sudah Disetor', CurrencyHelper.format(s.totalDeposited)),
+                      _salesMetricPill('Saldo Dipegang', CurrencyHelper.format(s.cashHeldBySales)),
+                      _salesMetricPill('Stok Tersisa', '${s.totalRemainingUnits} unit (${CurrencyHelper.format(s.vanValueSelling)})'),
+                      _salesMetricPill('Rusak/Hilang', '${s.damagedUnits} / ${s.lostUnits}'),
+                      _salesMetricPill('Selisih Rekonsiliasi', '${s.reconciliationDeltaUnits} unit'),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _salesMetricPill(String label, String value) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: AppTheme.borderLight),
+      ),
+      child: Text(
+        '$label: $value',
+        style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
       ),
     );
   }

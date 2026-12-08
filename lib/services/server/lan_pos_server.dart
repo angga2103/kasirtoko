@@ -884,7 +884,12 @@ class LanPosServer {
   Future<void> _handleAuthCashiers(HttpRequest req) async {
     final users = await _dbHelper.getUsers();
     final cashiers = users
-        .where((u) => u.isActive && u.hasPermission(AppPermissions.accessPos))
+        .where(
+          (u) =>
+              u.isActive &&
+              !u.isSales &&
+              u.hasPermission(AppPermissions.accessPos),
+        )
         .map((u) => {
               'id': u.id,
               'name': u.name,
@@ -938,12 +943,14 @@ class LanPosServer {
     }
 
     final cashier = attempt.user!;
-    if (!cashier.hasPermission(AppPermissions.accessPos)) {
+    if (cashier.isSales || !cashier.hasPermission(AppPermissions.accessPos)) {
       await _sendError(
         req,
         403,
         'PERMISSION_DENIED',
-        'Akun "${cashier.name}" tidak memiliki hak akses Kasir (POS).',
+        cashier.isSales
+            ? 'Akun Sales Lapangan ("${cashier.name}") tidak diizinkan login ke terminal kasir LAN StafKasirtoko.'
+            : 'Akun "${cashier.name}" tidak memiliki hak akses Kasir (POS).',
       );
       return;
     }
