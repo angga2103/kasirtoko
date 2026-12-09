@@ -670,8 +670,9 @@ void main() {
       // exchangeOutValue = 36.000 -> netReturnAdjustment = 108.000 -> netSales = 36.000
       // HPP awal = 120.000; HPP recovered = 60.000 (Beras) + 30.000 (Minyak layak) = 90.000; exchangeHpp = 30.000 -> adjustedHpp = 60.000
       final now = DateTime.now();
+      final reportStart = now.subtract(const Duration(hours: 3));
       final analytics = await db.getBusinessAnalyticsReport(
-        DateTime(now.year, now.month, now.day),
+        DateTime(reportStart.year, reportStart.month, reportStart.day),
         DateTime(now.year, now.month, now.day, 23, 59, 59),
       );
       final profitMap = analytics['profit'] as Map<String, dynamic>;
@@ -684,7 +685,7 @@ void main() {
 
       // Cek CashFlow: hanya 36.000 keluar untuk RTR-CASH-DMG (bukan tukar_barang / potong_kasbon)
       final cfReport = await db.getCashFlowReport(
-        DateTime(now.year, now.month, now.day),
+        DateTime(reportStart.year, reportStart.month, reportStart.day),
         DateTime(now.year, now.month, now.day, 23, 59, 59),
       );
       expect(cfReport['totalRefundOut'], equals(36000));

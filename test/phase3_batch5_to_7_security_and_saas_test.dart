@@ -73,7 +73,7 @@ class _Batch5To7AdminTransport implements SalesRelayHttpTransport {
           }),
         );
       }
-      // Simulate 245 unknown/benign events returned so Admin chunks ACK into 200 + 45!
+      // Simulate 245 valid customer_upsert events so Admin chunks ACK into 200 + 45!
       final events = List<Map<String, dynamic>>.generate(
         pendingEventCount,
         (i) => {
@@ -82,8 +82,12 @@ class _Batch5To7AdminTransport implements SalesRelayHttpTransport {
           'deviceId': 'dev-1',
           'salesUserId': 0,
           'salespersonName': 'Sales',
-          'eventType': 'noop_ping',
-          'payload': const {},
+          'eventType': 'customer_upsert',
+          'payload': {
+            'id': 'CUST-BULK-${i + 1}',
+            'name': 'Pelanggan Bulk ${i + 1}',
+            'phone': '0812000${i + 1}',
+          },
         },
       );
       return SalesRelayHttpResponse(

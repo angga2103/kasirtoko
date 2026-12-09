@@ -61,7 +61,7 @@ class _SimulatedWorkerRelay implements SalesRelayHttpTransport {
     Map<String, dynamic> body, {
     Map<String, String> headers = const {},
   }) async {
-    if (failNextPost) {
+    if (failNextPost && !uri.path.endsWith('/sales-registry')) {
       failNextPost = false;
       throw const SocketException('Simulasi putus jaringan saat sinkronisasi');
     }
