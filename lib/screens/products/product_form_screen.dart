@@ -457,6 +457,8 @@ class _ProductFormScreenState extends State<ProductFormScreen> {
       costPrice: cost,
       sellingPrice: sell,
       stock: stock,
+      quarantineStock: widget.productToEdit?.quarantineStock ?? 0.0,
+      damagedStock: widget.productToEdit?.damagedStock ?? 0.0,
       minStockAlert: minStock,
       imagePath: _imagePath,
       brand: _brandCtrl.text.trim(),
@@ -471,7 +473,11 @@ class _ProductFormScreenState extends State<ProductFormScreen> {
     );
 
     try {
-      await productProv.saveProduct(product);
+      await productProv.saveProduct(
+        product,
+        userId: auth.currentUser?.id ?? 1,
+        userName: auth.currentUser?.name ?? 'Admin',
+      );
       await auth.logAction(
         widget.productToEdit == null ? 'produk_tambah' : 'produk_ubah',
         '${widget.productToEdit == null ? "Menambah" : "Mengubah"} produk ${product.name} (${product.code})',

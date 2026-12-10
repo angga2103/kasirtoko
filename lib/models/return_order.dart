@@ -64,6 +64,7 @@ class ReturnOrderModel {
   final int? voidedBy;
   final String voidedByName;
   final String voidReason;
+  final String sourceChannel; // 'pos' | 'sales_field'
   List<ReturnItemModel> items;
   List<ReturnExchangeItemModel> exchangeItems;
   List<ReturnSettlementModel> settlements;
@@ -93,12 +94,13 @@ class ReturnOrderModel {
     this.voidedBy,
     this.voidedByName = '',
     this.voidReason = '',
+    this.sourceChannel = 'pos',
     List<ReturnItemModel>? items,
     List<ReturnExchangeItemModel>? exchangeItems,
     List<ReturnSettlementModel>? settlements,
-  })  : items = items ?? [],
-        exchangeItems = exchangeItems ?? [],
-        settlements = settlements ?? [];
+  }) : items = items ?? [],
+       exchangeItems = exchangeItems ?? [],
+       settlements = settlements ?? [];
 
   bool get isVoided => status == 'voided';
   bool get isExchange => refundMethod == RefundMethods.tukarBarang;
@@ -127,6 +129,7 @@ class ReturnOrderModel {
       'voided_by': voidedBy,
       'voided_by_name': voidedByName,
       'void_reason': voidReason,
+      'source_channel': sourceChannel,
     };
   }
 
@@ -154,6 +157,7 @@ class ReturnOrderModel {
       voidedBy: map['voided_by'] as int?,
       voidedByName: (map['voided_by_name'] ?? '').toString(),
       voidReason: (map['void_reason'] ?? '').toString(),
+      sourceChannel: (map['source_channel'] ?? 'pos').toString(),
     );
   }
 }

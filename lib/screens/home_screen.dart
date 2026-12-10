@@ -15,7 +15,9 @@ import '../providers/debt_provider.dart';
 import '../providers/product_provider.dart';
 import '../providers/service_order_provider.dart';
 import '../providers/settings_provider.dart';
+import '../utils/app_info.dart';
 import '../utils/app_theme.dart';
+import 'settings/about_privacy_screen.dart';
 import '../utils/currency_format.dart';
 import '../utils/date_format.dart';
 import 'attendance/attendance_camera_screen.dart';
@@ -24,23 +26,18 @@ import 'cash_flow/cash_flow_screen.dart';
 import 'cash_flow/shift_screen.dart';
 import 'customers/customer_list_screen.dart';
 import 'debts/debt_list_screen.dart';
-import 'employees/employee_management_screen.dart';
 import 'login_screen.dart';
 import 'pos/pos_screen.dart';
 import 'products/barcode_generator_screen.dart';
 import 'products/product_form_screen.dart';
 import 'products/product_list_screen.dart';
+import 'products/stock_card_audit_screen.dart';
 import 'promo/promo_screen.dart';
 import 'purchases/purchase_list_screen.dart';
-import 'reports/audit_log_screen.dart';
 import 'reports/daily_report_screen.dart';
 import 'returns/return_screen.dart';
 import 'scanner/barcode_scanner_screen.dart';
 import 'service/service_list_screen.dart';
-import 'settings/backup_management_screen.dart';
-import 'settings/multi_device_server_screen.dart';
-import 'settings/printer_management_screen.dart';
-import 'settings/receipt_settings_screen.dart';
 import 'settings/settings_screen.dart';
 import 'warehouse/expiry_tracking_screen.dart';
 import 'warehouse/stock_opname_screen.dart';
@@ -278,6 +275,21 @@ class _HomeScreenState extends State<HomeScreen> {
                 onTap: () {
                   Navigator.pop(ctx);
                   _showChangeCredentialsDialog(context);
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.privacy_tip_outlined, color: AppTheme.accentBlue),
+                title: const Text('Tentang Aplikasi & Kebijakan Privasi'),
+                subtitle: const Text(
+                  '${AppInfo.versionDisplay} • ${AppInfo.developerName} (WA ${AppInfo.developerWhatsappDisplay})',
+                  style: TextStyle(fontSize: 11),
+                ),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(builder: (_) => const AboutPrivacyScreen()),
+                  );
                 },
               ),
               ListTile(
@@ -657,7 +669,7 @@ class _HomeScreenState extends State<HomeScreen> {
         color: AppTheme.accentIndigo,
         onTap: _quickScanBarcode,
       ),
-      if (auth.hasPermission(AppPermissions.manageService))
+      if (settings.enableServiceModule && auth.hasPermission(AppPermissions.manageService))
         _QuickActionItem(
           label: 'Servis',
           badge: srvProv.activeCount > 0 ? '${srvProv.activeCount}' : null,
@@ -714,6 +726,11 @@ class _HomeScreenState extends State<HomeScreen> {
     ProductProvider productProv,
     SettingsProvider settings,
   ) {
+    final backupWarning = context.watch<BackupProvider?>()?.hasWarning ?? false;
+    final canOpenSettingsHub = auth.hasPermission(AppPermissions.manageStoreSettings) ||
+        auth.hasPermission(AppPermissions.managePrinters) ||
+        auth.hasPermission(AppPermissions.manageEmployees);
+
     final tiles = <_ModuleItem>[
       _ModuleItem(
         title: 'Shift Kasir',
@@ -722,6 +739,17 @@ class _HomeScreenState extends State<HomeScreen> {
         color: Colors.teal,
         onTap: () => _pushAndRefresh(const ShiftScreen()),
       ),
+      if (auth.hasPermission(AppPermissions.manageStock) ||
+          auth.hasPermission(AppPermissions.manageProducts) ||
+          auth.hasPermission(AppPermissions.viewReports) ||
+          auth.currentUser?.isOwnerOrAdmin == true)
+        _ModuleItem(
+          title: 'Kartu Stok',
+          subtitle: 'Masuk / Keluar / Rusak',
+          icon: Icons.fact_check_outlined,
+          color: AppTheme.primaryGreen,
+          onTap: () => _pushAndRefresh(const StockCardAuditScreen()),
+        ),
       if (auth.hasPermission(AppPermissions.accessPos) || auth.hasPermission(AppPermissions.voidTransaction))
         _ModuleItem(
           title: 'Retur Produk',
@@ -762,7 +790,7 @@ class _HomeScreenState extends State<HomeScreen> {
           color: AppTheme.accentIndigo,
           onTap: () => _pushAndRefresh(const StockOpnameScreen()),
         ),
-      if (auth.hasPermission(AppPermissions.manageStock))
+      if (settings.enableExpiryModule && auth.hasPermission(AppPermissions.manageStock))
         _ModuleItem(
           title: 'Kadaluarsa',
           subtitle: '${productProv.expiringCount} Batch',
@@ -770,13 +798,15 @@ class _HomeScreenState extends State<HomeScreen> {
           color: Colors.amber.shade800,
           onTap: () => _pushAndRefresh(const ExpiryTrackingScreen()),
         ),
-      _ModuleItem(
-        title: 'Surat Jalan',
-        subtitle: 'Kirim / Gudang',
-        icon: Icons.local_shipping_rounded,
-        color: Colors.deepPurple,
-        onTap: () => _pushAndRefresh(const WarehouseDocsScreen()),
-      ),
+      if (settings.enableTransferModule &&
+          (auth.hasPermission(AppPermissions.manageStock) || auth.hasPermission(AppPermissions.accessPos)))
+        _ModuleItem(
+          title: 'Kirim / Terima',
+          subtitle: 'Cabang & SJ Nota',
+          icon: Icons.local_shipping_rounded,
+          color: Colors.deepPurple,
+          onTap: () => _pushAndRefresh(const WarehouseDocsScreen()),
+        ),
       _ModuleItem(
         title: 'Cetak Label',
         subtitle: 'Barcode & QR',
@@ -792,67 +822,31 @@ class _HomeScreenState extends State<HomeScreen> {
         onTap: () => _pushAndRefresh(const AttendanceCameraScreen()),
       ),
       _ModuleItem(
-        title: 'Disiplin Staf',
-        subtitle: 'Rekap Mingguan',
+        title: 'Rekap Absensi',
+        subtitle: 'Kedisiplinan',
         icon: Icons.badge_rounded,
         color: Colors.brown,
-        onTap: () => _pushAndRefresh(const AttendanceHistoryScreen()),
+        onTap: () => _pushAndRefresh(
+          const AttendanceHistoryScreen(focus: AttendanceReportFocus.discipline),
+        ),
       ),
-      if (auth.hasPermission(AppPermissions.managePrinters))
+      if (auth.hasPermission(AppPermissions.accessPos) ||
+          auth.hasPermission(AppPermissions.manageStock) ||
+          auth.currentUser?.isOwnerOrAdmin == true)
         _ModuleItem(
-          title: 'Printer',
-          subtitle: 'Thermal/Laser/DM',
-          icon: Icons.print_rounded,
-          color: Colors.blueGrey.shade700,
-          onTap: () => _pushAndRefresh(const PrinterManagementScreen()),
+          title: 'Setoran Kasir',
+          subtitle: 'Verifikasi & Selisih',
+          icon: Icons.payments_rounded,
+          color: Colors.teal.shade700,
+          onTap: () => _pushAndRefresh(
+            const AttendanceHistoryScreen(focus: AttendanceReportFocus.deposits),
+          ),
         ),
-      if (auth.hasPermission(AppPermissions.managePrinters))
-        _ModuleItem(
-          title: 'Desain Struk',
-          subtitle: 'Template & Copy',
-          icon: Icons.receipt_rounded,
-          color: AppTheme.primaryGreen,
-          onTap: () => _pushAndRefresh(const ReceiptSettingsScreen()),
-        ),
-      if (auth.hasPermission(AppPermissions.manageEmployees))
-        _ModuleItem(
-          title: 'Karyawan',
-          subtitle: 'Role & Hak Akses',
-          icon: Icons.manage_accounts_rounded,
-          color: Colors.purple,
-          onTap: () => _pushAndRefresh(const EmployeeManagementScreen()),
-        ),
-      if (auth.hasPermission(AppPermissions.viewReports))
-        _ModuleItem(
-          title: 'Log Audit',
-          subtitle: 'Riwayat Keamanan',
-          icon: Icons.security_rounded,
-          color: AppTheme.accentRed,
-          onTap: () => _pushAndRefresh(const AuditLogScreen()),
-        ),
-      if (auth.hasPermission(AppPermissions.manageStoreSettings))
-        _ModuleItem(
-          title: 'Server LAN',
-          subtitle: 'Terminal Staff',
-          icon: Icons.wifi_tethering_rounded,
-          color: AppTheme.primaryGreen,
-          onTap: () => _pushAndRefresh(const MultiDeviceServerScreen()),
-        ),
-      if (auth.hasPermission(AppPermissions.manageStoreSettings))
-        _ModuleItem(
-          title: 'Backup Data',
-          subtitle: (context.watch<BackupProvider?>()?.hasWarning ?? false)
-              ? 'Perlu Perhatian'
-              : 'Auto .ktbak',
-          badge: (context.watch<BackupProvider?>()?.hasWarning ?? false) ? '!' : null,
-          icon: Icons.backup_rounded,
-          color: Colors.teal,
-          onTap: () => _pushAndRefresh(const BackupManagementScreen()),
-        ),
-      if (auth.hasPermission(AppPermissions.manageStoreSettings))
+      if (canOpenSettingsHub)
         _ModuleItem(
           title: 'Pengaturan Toko',
-          subtitle: 'Profil & Cetak',
+          subtitle: backupWarning ? 'Backup Perlu Cek' : 'Printer, Backup, SDM',
+          badge: backupWarning ? '!' : null,
           icon: Icons.settings_rounded,
           color: AppTheme.darkBg,
           onTap: () => _pushAndRefresh(const SettingsScreen()),
@@ -863,7 +857,7 @@ class _HomeScreenState extends State<HomeScreen> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         const Text(
-          'Modul Operasional & Manajemen',
+          'Menu Operasional Harian',
           style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: AppTheme.textDark),
         ),
         const SizedBox(height: 10),

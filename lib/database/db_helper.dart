@@ -29,13 +29,17 @@ import '../models/return_settlement.dart';
 import '../models/service_order.dart';
 import '../models/shift.dart';
 import '../models/stock_opname.dart';
+import '../models/stock_transfer.dart';
 import '../models/tiered_price.dart';
 import '../models/transaction.dart';
 import '../models/transaction_item.dart';
 import '../models/transaction_void.dart';
 import '../models/user.dart';
 import '../models/warehouse_doc.dart';
+import '../models/cashier_accountability.dart';
+import '../services/transfer_packet_service.dart';
 import '../utils/security_helper.dart';
+import 'cashier_accountability_dao.dart';
 
 enum AuthAttemptStatus {
   success,
@@ -84,11 +88,56 @@ class BarcodeConflictResult {
   });
 }
 
+class TransferReceiveItemPreview {
+  final StockTransferItemModel packetItem;
+  final ProductModel? localProduct;
+  final String matchMethod; // 'barcode' | 'sku' | 'name' | 'new'
+  final bool willCreateProduct;
+  final bool willUpdateCostPrice;
+  final double currentCostPrice;
+  final double newCostPrice;
+  final double previousStock;
+
+  TransferReceiveItemPreview({
+    required this.packetItem,
+    this.localProduct,
+    required this.matchMethod,
+    required this.willCreateProduct,
+    required this.willUpdateCostPrice,
+    required this.currentCostPrice,
+    required this.newCostPrice,
+    required this.previousStock,
+  });
+}
+
+class TransferReceivePreview {
+  final TransferOutPacketData packet;
+  final bool alreadyReceived;
+  final String existingReceiveDocNumber;
+  final bool isOwnOutgoingTransfer;
+  final List<TransferReceiveItemPreview> items;
+
+  TransferReceivePreview({
+    required this.packet,
+    required this.alreadyReceived,
+    this.existingReceiveDocNumber = '',
+    this.isOwnOutgoingTransfer = false,
+    required this.items,
+  });
+
+  bool get canConfirm => !alreadyReceived && !isOwnOutgoingTransfer && items.isNotEmpty;
+  int get newProductsCount => items.where((i) => i.willCreateProduct).length;
+  int get costUpdatesCount => items.where((i) => i.willUpdateCostPrice).length;
+}
+
 class DatabaseHelper {
-  static const int dbVersion = 8;
+  static const int dbVersion = 12;
   static final DatabaseHelper instance = DatabaseHelper._init();
   static Database? _database;
   static String? _testDbPath;
+
+  @visibleForTesting
+  void Function()? debugInjectV12FailureHook;
 
   final Map<String, _TerminalRateState> _terminalRateLimits = {};
   static bool _autoConfiguredTestIterations = false;
@@ -260,6 +309,7 @@ class DatabaseHelper {
     await resetConnection();
     _terminalRateLimits.clear();
     _testDbPath = null;
+    debugInjectV12FailureHook = null;
     if (_autoConfiguredTestIterations) {
       // ignore: invalid_use_of_visible_for_testing_member
       SecurityHelper.resetTestConfiguration();
@@ -325,6 +375,7 @@ class DatabaseHelper {
     String definition,
   ) async {
     final cols = await db.rawQuery('PRAGMA table_info($table)');
+    if (cols.isEmpty) return;
     final exists = cols.any((c) => c['name'] == columnName);
     if (!exists) {
       await db.execute('ALTER TABLE $table ADD COLUMN $columnName $definition');
@@ -691,6 +742,351 @@ class DatabaseHelper {
 
     if (oldVersion < 8) {
       await _applyV8Upgrade(db);
+    }
+    if (oldVersion < 9) {
+      await _applyV9Upgrade(db, isMigratingExistingData: true);
+    }
+    if (oldVersion < 10) {
+      await _applyV10Upgrade(db);
+    }
+    if (oldVersion < 11) {
+      await _applyV11Upgrade(db);
+    }
+    if (oldVersion < 12) {
+      await _applyV12Upgrade(db);
+    }
+  }
+
+  /// V9 migration: Per-cashier accountability, mixed/split payment breakdown,
+  /// approval-tracked cash expenses, investigation-first discrepancy cases,
+  /// staged deposits/repayments, and SHA-256 linked evidence photos.
+  /// Legacy v1-v8 rows remain intact without synthetic sessions or fake attribution.
+  Future<void> _applyV9Upgrade(
+    DatabaseExecutor db, {
+    bool isMigratingExistingData = false,
+  }) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS transaction_payments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        transaction_id INTEGER NOT NULL,
+        payment_method TEXT NOT NULL,
+        amount REAL NOT NULL DEFAULT 0.0,
+        tendered_amount REAL NOT NULL DEFAULT 0.0,
+        change_amount REAL NOT NULL DEFAULT 0.0,
+        reference_no TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (transaction_id) REFERENCES transactions (id) ON DELETE CASCADE
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_trx_payments_trx ON transaction_payments (transaction_id)',
+    );
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS cashier_accountability_sessions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_code TEXT NOT NULL UNIQUE,
+        cashier_id INTEGER NOT NULL,
+        cashier_name TEXT NOT NULL,
+        terminal_id TEXT NOT NULL DEFAULT 'ADMIN',
+        shift_id INTEGER,
+        cash_register_id INTEGER,
+        branch_name TEXT NOT NULL DEFAULT 'Cabang Utama',
+        storage_type TEXT NOT NULL DEFAULT 'cash_box',
+        storage_label TEXT NOT NULL DEFAULT 'Cash Box / Dompet',
+        opened_at TEXT NOT NULL,
+        closed_at TEXT,
+        session_state TEXT NOT NULL DEFAULT 'open',
+        opening_cash REAL NOT NULL DEFAULT 0.0,
+        cash_sales_net REAL NOT NULL DEFAULT 0.0,
+        other_cash_in REAL NOT NULL DEFAULT 0.0,
+        admin_cash_topup REAL NOT NULL DEFAULT 0.0,
+        non_cash_sales_total REAL NOT NULL DEFAULT 0.0,
+        cash_refunds REAL NOT NULL DEFAULT 0.0,
+        approved_cash_expenses REAL NOT NULL DEFAULT 0.0,
+        unverified_cash_expenses REAL NOT NULL DEFAULT 0.0,
+        recognized_expected_cash REAL NOT NULL DEFAULT 0.0,
+        provisional_expected_after_unverified REAL NOT NULL DEFAULT 0.0,
+        cashier_counted_cash REAL,
+        cashier_reported_deposit REAL NOT NULL DEFAULT 0.0,
+        admin_verified_deposit REAL NOT NULL DEFAULT 0.0,
+        recognized_difference REAL NOT NULL DEFAULT 0.0,
+        deposit_status TEXT NOT NULL DEFAULT 'unsubmitted',
+        discrepancy_status TEXT NOT NULL DEFAULT 'none',
+        settlement_status TEXT NOT NULL DEFAULT 'unsettled',
+        close_idempotency_key TEXT,
+        notes TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (shift_id) REFERENCES shifts (id) ON DELETE SET NULL,
+        FOREIGN KEY (cash_register_id) REFERENCES cash_registers (id) ON DELETE SET NULL
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_acct_sessions_cashier_state ON cashier_accountability_sessions (cashier_id, session_state, opened_at)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_acct_sessions_shift ON cashier_accountability_sessions (shift_id)',
+    );
+    await db.execute(
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_acct_sessions_close_idem ON cashier_accountability_sessions (close_idempotency_key) WHERE close_idempotency_key IS NOT NULL',
+    );
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS evidence_photos (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        photo_uuid TEXT NOT NULL UNIQUE,
+        sha256_hex TEXT NOT NULL,
+        file_path TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL DEFAULT 0,
+        source_origin TEXT NOT NULL DEFAULT 'admin',
+        uploaded_by_id INTEGER NOT NULL DEFAULT 0,
+        uploaded_by_name TEXT NOT NULL DEFAULT '',
+        terminal_id TEXT NOT NULL DEFAULT 'ADMIN',
+        accountability_session_id INTEGER,
+        linked_type TEXT NOT NULL DEFAULT '',
+        linked_id TEXT NOT NULL DEFAULT '',
+        caption TEXT NOT NULL DEFAULT '',
+        idempotency_key TEXT,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (accountability_session_id) REFERENCES cashier_accountability_sessions (id) ON DELETE SET NULL
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_evidence_photos_session ON evidence_photos (accountability_session_id, linked_type)',
+    );
+    await db.execute(
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_evidence_photos_idem ON evidence_photos (idempotency_key) WHERE idempotency_key IS NOT NULL',
+    );
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS cashier_deposits (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        deposit_code TEXT NOT NULL UNIQUE,
+        accountability_session_id INTEGER NOT NULL,
+        cashier_id INTEGER NOT NULL,
+        cashier_name TEXT NOT NULL,
+        shift_id INTEGER,
+        terminal_id TEXT NOT NULL DEFAULT 'ADMIN',
+        deposit_stage TEXT NOT NULL DEFAULT 'partial',
+        reported_amount REAL NOT NULL DEFAULT 0.0,
+        verified_amount REAL,
+        reported_at TEXT NOT NULL,
+        verified_at TEXT,
+        received_by_admin_id INTEGER,
+        received_by_admin_name TEXT NOT NULL DEFAULT '',
+        storage_location TEXT NOT NULL DEFAULT '',
+        custody_holder_name TEXT NOT NULL DEFAULT '',
+        cashier_note TEXT NOT NULL DEFAULT '',
+        admin_note TEXT NOT NULL DEFAULT '',
+        evidence_photo_uuid TEXT NOT NULL DEFAULT '',
+        evidence_photo_path TEXT NOT NULL DEFAULT '',
+        evidence_hash TEXT NOT NULL DEFAULT '',
+        verification_status TEXT NOT NULL DEFAULT 'pending_admin',
+        idempotency_key TEXT,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (accountability_session_id) REFERENCES cashier_accountability_sessions (id) ON DELETE CASCADE
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_cashier_deposits_session ON cashier_deposits (accountability_session_id, verification_status)',
+    );
+    await db.execute(
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_cashier_deposits_idem ON cashier_deposits (idempotency_key) WHERE idempotency_key IS NOT NULL',
+    );
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS cashier_discrepancy_cases (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        case_code TEXT NOT NULL UNIQUE,
+        accountability_session_id INTEGER NOT NULL,
+        cashier_id INTEGER NOT NULL,
+        cashier_name TEXT NOT NULL,
+        discrepancy_type TEXT NOT NULL DEFAULT 'shortage',
+        discrepancy_status TEXT NOT NULL DEFAULT 'under_investigation',
+        settlement_status TEXT NOT NULL DEFAULT 'unsettled',
+        liability_decision TEXT NOT NULL DEFAULT 'pending_review',
+        liability_confirmed INTEGER NOT NULL DEFAULT 0,
+        initial_discrepancy_amount REAL NOT NULL DEFAULT 0.0,
+        recognized_liability_amount REAL NOT NULL DEFAULT 0.0,
+        paid_amount REAL NOT NULL DEFAULT 0.0,
+        adjusted_amount REAL NOT NULL DEFAULT 0.0,
+        remaining_obligation REAL NOT NULL DEFAULT 0.0,
+        investigation_category TEXT NOT NULL DEFAULT 'unknown',
+        investigation_note TEXT NOT NULL DEFAULT '',
+        investigated_by INTEGER,
+        investigated_by_name TEXT NOT NULL DEFAULT '',
+        investigated_at TEXT,
+        adjustment_reason TEXT NOT NULL DEFAULT '',
+        adjusted_by INTEGER,
+        adjusted_by_name TEXT NOT NULL DEFAULT '',
+        adjusted_at TEXT,
+        evidence_photo_uuid TEXT NOT NULL DEFAULT '',
+        evidence_photo_path TEXT NOT NULL DEFAULT '',
+        evidence_hash TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (accountability_session_id) REFERENCES cashier_accountability_sessions (id) ON DELETE CASCADE
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_discrepancy_cases_session ON cashier_discrepancy_cases (accountability_session_id, cashier_id)',
+    );
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS cashier_shortage_payments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        payment_code TEXT NOT NULL UNIQUE,
+        discrepancy_case_id INTEGER NOT NULL,
+        accountability_session_id INTEGER NOT NULL,
+        cashier_id INTEGER NOT NULL,
+        cashier_name TEXT NOT NULL,
+        amount REAL NOT NULL DEFAULT 0.0,
+        payment_method TEXT NOT NULL DEFAULT 'tunai',
+        submitted_by_user_id INTEGER NOT NULL DEFAULT 0,
+        submitted_by_name TEXT NOT NULL DEFAULT '',
+        submitted_at TEXT NOT NULL,
+        confirmation_status TEXT NOT NULL DEFAULT 'pending_admin',
+        confirmed_by_admin_id INTEGER,
+        confirmed_by_admin_name TEXT NOT NULL DEFAULT '',
+        confirmed_at TEXT,
+        evidence_photo_uuid TEXT NOT NULL DEFAULT '',
+        evidence_photo_path TEXT NOT NULL DEFAULT '',
+        evidence_hash TEXT NOT NULL DEFAULT '',
+        note TEXT NOT NULL DEFAULT '',
+        idempotency_key TEXT,
+        FOREIGN KEY (discrepancy_case_id) REFERENCES cashier_discrepancy_cases (id) ON DELETE CASCADE,
+        FOREIGN KEY (accountability_session_id) REFERENCES cashier_accountability_sessions (id) ON DELETE CASCADE
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_shortage_payments_case ON cashier_shortage_payments (discrepancy_case_id, accountability_session_id)',
+    );
+    await db.execute(
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_shortage_payments_idem ON cashier_shortage_payments (idempotency_key) WHERE idempotency_key IS NOT NULL',
+    );
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS cashier_accountability_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        accountability_session_id INTEGER NOT NULL,
+        event_type TEXT NOT NULL,
+        actor_user_id INTEGER NOT NULL DEFAULT 0,
+        actor_name TEXT NOT NULL DEFAULT '',
+        confirmer_user_id INTEGER,
+        confirmer_name TEXT NOT NULL DEFAULT '',
+        reference_type TEXT NOT NULL DEFAULT '',
+        reference_id TEXT NOT NULL DEFAULT '',
+        amount REAL NOT NULL DEFAULT 0.0,
+        note TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (accountability_session_id) REFERENCES cashier_accountability_sessions (id) ON DELETE CASCADE
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_acct_events_session ON cashier_accountability_events (accountability_session_id, created_at)',
+    );
+
+    final hasTransactions = await _tableExists(db, 'transactions');
+    if (hasTransactions) {
+      await _addColumnIfMissing(db, 'transactions', 'cash_amount', 'REAL NOT NULL DEFAULT 0.0');
+      await _addColumnIfMissing(db, 'transactions', 'qris_amount', 'REAL NOT NULL DEFAULT 0.0');
+      await _addColumnIfMissing(db, 'transactions', 'transfer_amount', 'REAL NOT NULL DEFAULT 0.0');
+      await _addColumnIfMissing(db, 'transactions', 'kasbon_amount', 'REAL NOT NULL DEFAULT 0.0');
+      await _addColumnIfMissing(db, 'transactions', 'payment_breakdown_json', "TEXT NOT NULL DEFAULT ''");
+      await _addColumnIfMissing(db, 'transactions', 'accountability_session_id', 'INTEGER');
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_trx_acct_session ON transactions (accountability_session_id)',
+      );
+    }
+
+    final hasCashFlows = await _tableExists(db, 'cash_flows');
+    if (hasCashFlows) {
+      await _addColumnIfMissing(db, 'cash_flows', 'cashier_id', 'INTEGER');
+      await _addColumnIfMissing(db, 'cash_flows', 'accountability_session_id', 'INTEGER');
+      await _addColumnIfMissing(
+        db,
+        'cash_flows',
+        'approval_status',
+        "TEXT NOT NULL DEFAULT 'legacy_pre_v9'",
+      );
+      await _addColumnIfMissing(db, 'cash_flows', 'approved_by', 'INTEGER');
+      await _addColumnIfMissing(db, 'cash_flows', 'approved_by_name', "TEXT NOT NULL DEFAULT ''");
+      await _addColumnIfMissing(db, 'cash_flows', 'approved_at', 'TEXT');
+      await _addColumnIfMissing(db, 'cash_flows', 'rejection_reason', "TEXT NOT NULL DEFAULT ''");
+      await _addColumnIfMissing(db, 'cash_flows', 'evidence_photo_uuid', "TEXT NOT NULL DEFAULT ''");
+      await _addColumnIfMissing(db, 'cash_flows', 'evidence_photo_path', "TEXT NOT NULL DEFAULT ''");
+      await _addColumnIfMissing(db, 'cash_flows', 'evidence_hash', "TEXT NOT NULL DEFAULT ''");
+      await _addColumnIfMissing(db, 'cash_flows', 'idempotency_key', 'TEXT');
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_cash_flows_acct_session ON cash_flows (accountability_session_id, approval_status)',
+      );
+      await db.execute(
+        'CREATE UNIQUE INDEX IF NOT EXISTS idx_cash_flows_idem ON cash_flows (idempotency_key) WHERE idempotency_key IS NOT NULL',
+      );
+    }
+
+    if (await _tableExists(db, 'return_orders')) {
+      await _addColumnIfMissing(db, 'return_orders', 'accountability_session_id', 'INTEGER');
+    }
+    if (await _tableExists(db, 'transaction_voids')) {
+      await _addColumnIfMissing(db, 'transaction_voids', 'accountability_session_id', 'INTEGER');
+    }
+    if (await _tableExists(db, 'customer_debt_payments')) {
+      await _addColumnIfMissing(db, 'customer_debt_payments', 'cashier_id', 'INTEGER');
+      await _addColumnIfMissing(db, 'customer_debt_payments', 'accountability_session_id', 'INTEGER');
+    }
+
+    if (isMigratingExistingData) {
+      // Deterministic payment method breakdown backfill ONLY (never fabricate missing sessions/cashiers/deposits)
+      if (hasTransactions) {
+        await db.execute('''
+          UPDATE transactions
+          SET cash_amount = MAX(0.0, MIN(grand_total, grand_total - COALESCE(credit_used, 0.0)))
+          WHERE payment_method = 'tunai'
+            AND COALESCE(payment_breakdown_json, '') = ''
+            AND cash_amount = 0.0
+            AND qris_amount = 0.0
+            AND transfer_amount = 0.0
+            AND kasbon_amount = 0.0
+        ''');
+        await db.execute('''
+          UPDATE transactions
+          SET qris_amount = MAX(0.0, MIN(grand_total, grand_total - COALESCE(credit_used, 0.0)))
+          WHERE payment_method = 'qris'
+            AND COALESCE(payment_breakdown_json, '') = ''
+            AND cash_amount = 0.0
+            AND qris_amount = 0.0
+            AND transfer_amount = 0.0
+            AND kasbon_amount = 0.0
+        ''');
+        await db.execute('''
+          UPDATE transactions
+          SET transfer_amount = MAX(0.0, MIN(grand_total, grand_total - COALESCE(credit_used, 0.0)))
+          WHERE payment_method = 'transfer'
+            AND COALESCE(payment_breakdown_json, '') = ''
+            AND cash_amount = 0.0
+            AND qris_amount = 0.0
+            AND transfer_amount = 0.0
+            AND kasbon_amount = 0.0
+        ''');
+        await db.execute('''
+          UPDATE transactions
+          SET kasbon_amount = MAX(0.0, MIN(grand_total, grand_total - COALESCE(credit_used, 0.0)))
+          WHERE payment_method = 'kasbon'
+            AND COALESCE(payment_breakdown_json, '') = ''
+            AND cash_amount = 0.0
+            AND qris_amount = 0.0
+            AND transfer_amount = 0.0
+            AND kasbon_amount = 0.0
+        ''');
+      }
+      if (hasCashFlows) {
+        await db.execute('''
+          UPDATE cash_flows
+          SET approval_status = 'legacy_pre_v9'
+          WHERE approval_status IS NULL OR TRIM(approval_status) = ''
+        ''');
+      }
     }
   }
 
@@ -1061,6 +1457,334 @@ class DatabaseHelper {
       CREATE INDEX IF NOT EXISTS idx_promo_usages_promo_date
       ON promo_usages (promo_id, created_at)
     ''');
+  }
+
+  Future<void> _applyV10Upgrade(DatabaseExecutor db) async {
+    if (await _tableExists(db, 'warehouse_docs')) {
+      await _addColumnIfMissing(db, 'warehouse_docs', 'transaction_id', 'INTEGER');
+      await _addColumnIfMissing(
+        db,
+        'warehouse_docs',
+        'invoice_number',
+        "TEXT NOT NULL DEFAULT ''",
+      );
+      await _addColumnIfMissing(db, 'warehouse_docs', 'created_by_id', 'INTEGER');
+      await _addColumnIfMissing(
+        db,
+        'warehouse_docs',
+        'created_by_name',
+        "TEXT NOT NULL DEFAULT ''",
+      );
+      await _addColumnIfMissing(db, 'warehouse_docs', 'sent_at', 'TEXT');
+      await _addColumnIfMissing(db, 'warehouse_docs', 'completed_at', 'TEXT');
+      await _addColumnIfMissing(db, 'warehouse_docs', 'cancelled_at', 'TEXT');
+      await _addColumnIfMissing(
+        db,
+        'warehouse_docs',
+        'cancelled_by_name',
+        "TEXT NOT NULL DEFAULT ''",
+      );
+      await _addColumnIfMissing(
+        db,
+        'warehouse_docs',
+        'cancel_reason',
+        "TEXT NOT NULL DEFAULT ''",
+      );
+      await db.execute('''
+        CREATE INDEX IF NOT EXISTS idx_warehouse_docs_invoice
+        ON warehouse_docs (invoice_number)
+      ''');
+      await db.execute('''
+        CREATE INDEX IF NOT EXISTS idx_warehouse_docs_trx_id
+        ON warehouse_docs (transaction_id)
+      ''');
+    }
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS store_branches (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        branch_code TEXT NOT NULL DEFAULT '',
+        branch_name TEXT NOT NULL,
+        phone TEXT NOT NULL DEFAULT '',
+        address TEXT NOT NULL DEFAULT '',
+        is_active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+      )
+    ''');
+    await db.execute('''
+      CREATE INDEX IF NOT EXISTS idx_store_branches_active
+      ON store_branches (is_active, branch_name)
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS stock_transfers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        transfer_uuid TEXT NOT NULL,
+        doc_number TEXT NOT NULL UNIQUE,
+        transfer_type TEXT NOT NULL,
+        source_branch_name TEXT NOT NULL DEFAULT '',
+        source_branch_phone TEXT NOT NULL DEFAULT '',
+        target_branch_name TEXT NOT NULL DEFAULT '',
+        target_branch_phone TEXT NOT NULL DEFAULT '',
+        target_branch_address TEXT NOT NULL DEFAULT '',
+        driver_name TEXT NOT NULL DEFAULT '',
+        vehicle_number TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'dikirim',
+        packet_checksum TEXT NOT NULL DEFAULT '',
+        ack_applied INTEGER NOT NULL DEFAULT 0,
+        discrepancy_note TEXT NOT NULL DEFAULT '',
+        note TEXT NOT NULL DEFAULT '',
+        created_by_id INTEGER NOT NULL DEFAULT 1,
+        created_by_name TEXT NOT NULL DEFAULT 'Admin',
+        sent_by_id INTEGER,
+        sent_by_name TEXT NOT NULL DEFAULT '',
+        received_by_id INTEGER,
+        received_by_name TEXT NOT NULL DEFAULT '',
+        voided_by_id INTEGER,
+        voided_by_name TEXT NOT NULL DEFAULT '',
+        void_reason TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        sent_at TEXT,
+        received_at TEXT,
+        voided_at TEXT
+      )
+    ''');
+    await db.execute('''
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_stock_transfers_uuid_type
+      ON stock_transfers (transfer_uuid, transfer_type)
+      WHERE status != 'dibatalkan'
+    ''');
+    await db.execute('''
+      CREATE INDEX IF NOT EXISTS idx_stock_transfers_type_created
+      ON stock_transfers (transfer_type, created_at DESC)
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS stock_transfer_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        transfer_id INTEGER NOT NULL,
+        product_id INTEGER,
+        product_sku TEXT NOT NULL DEFAULT '',
+        product_barcode TEXT NOT NULL DEFAULT '',
+        product_name TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT 'Umum',
+        unit_name TEXT NOT NULL DEFAULT 'Pcs',
+        conversion_factor REAL NOT NULL DEFAULT 1.0,
+        qty_sent REAL NOT NULL DEFAULT 0.0,
+        qty_received_good REAL NOT NULL DEFAULT 0.0,
+        qty_damaged REAL NOT NULL DEFAULT 0.0,
+        qty_missing REAL NOT NULL DEFAULT 0.0,
+        cost_price REAL NOT NULL DEFAULT 0.0,
+        selling_price REAL NOT NULL DEFAULT 0.0,
+        base_unit TEXT NOT NULL DEFAULT 'Pcs',
+        item_note TEXT NOT NULL DEFAULT '',
+        FOREIGN KEY (transfer_id) REFERENCES stock_transfers (id) ON DELETE CASCADE
+      )
+    ''');
+    await db.execute('''
+      CREATE INDEX IF NOT EXISTS idx_stock_transfer_items_transfer
+      ON stock_transfer_items (transfer_id)
+    ''');
+  }
+
+  /// V11 migration (non-destructive): Formalizes Sales Relay bridge tables,
+  /// preserves historical van load COGS (`cost_price`), and tags return origin (`source_channel`).
+  Future<void> _applyV11Upgrade(DatabaseExecutor db) async {
+    if (await _tableExists(db, 'return_orders')) {
+      await _addColumnIfMissing(
+        db,
+        'return_orders',
+        'source_channel',
+        "TEXT NOT NULL DEFAULT 'pos'",
+      );
+    }
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS sales_van_loads (
+        product_id INTEGER PRIMARY KEY,
+        product_code TEXT NOT NULL,
+        product_name TEXT NOT NULL,
+        unit TEXT NOT NULL,
+        price REAL NOT NULL DEFAULT 0.0,
+        cost_price REAL NOT NULL DEFAULT 0.0,
+        loaded_qty INTEGER NOT NULL DEFAULT 0 CHECK(loaded_qty >= 0),
+        remaining_qty INTEGER NOT NULL DEFAULT 0 CHECK(remaining_qty >= 0),
+        updated_at TEXT NOT NULL
+      )
+    ''');
+    await _addColumnIfMissing(
+      db,
+      'sales_van_loads',
+      'cost_price',
+      'REAL NOT NULL DEFAULT 0.0',
+    );
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS sales_relay_applied_events (
+        event_id TEXT PRIMARY KEY,
+        event_type TEXT NOT NULL,
+        salesperson_name TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        applied_at TEXT NOT NULL
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS sales_customer_map (
+        sales_customer_uuid TEXT PRIMARY KEY,
+        kasirtoko_customer_id INTEGER NOT NULL,
+        latitude REAL,
+        longitude REAL,
+        location_notes TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+      )
+    ''');
+  }
+
+  /// V12 migration (non-destructive): Multi-Sales van partition (`sales_van_loads_v2`),
+  /// per-van stock ledger (`sales_van_movements`), isolated device registry (`sales_devices`),
+  /// legacy unassigned van bucket (`sales_user_id = 0`), and `session_policies` seed for `sales`.
+  Future<void> _applyV12Upgrade(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS sales_van_loads_v2 (
+        sales_user_id INTEGER NOT NULL DEFAULT 0,
+        salesperson_name TEXT NOT NULL DEFAULT 'Tim Sales',
+        product_id INTEGER NOT NULL,
+        product_code TEXT NOT NULL,
+        product_name TEXT NOT NULL,
+        unit TEXT NOT NULL,
+        price REAL NOT NULL DEFAULT 0.0,
+        cost_price REAL NOT NULL DEFAULT 0.0,
+        loaded_qty INTEGER NOT NULL DEFAULT 0 CHECK(loaded_qty >= 0),
+        remaining_qty INTEGER NOT NULL DEFAULT 0 CHECK(remaining_qty >= 0),
+        returned_good_pending_qty INTEGER NOT NULL DEFAULT 0 CHECK(returned_good_pending_qty >= 0),
+        returned_damaged_pending_qty INTEGER NOT NULL DEFAULT 0 CHECK(returned_damaged_pending_qty >= 0),
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (sales_user_id, product_id)
+      )
+    ''');
+    await _addColumnIfMissing(db, 'sales_van_loads_v2', 'cost_price', 'REAL NOT NULL DEFAULT 0.0');
+    await _addColumnIfMissing(
+      db,
+      'sales_van_loads_v2',
+      'returned_good_pending_qty',
+      'INTEGER NOT NULL DEFAULT 0 CHECK(returned_good_pending_qty >= 0)',
+    );
+    await _addColumnIfMissing(
+      db,
+      'sales_van_loads_v2',
+      'returned_damaged_pending_qty',
+      'INTEGER NOT NULL DEFAULT 0 CHECK(returned_damaged_pending_qty >= 0)',
+    );
+
+    if (await _tableExists(db, 'sales_van_loads')) {
+      final existingV2 = await db.rawQuery('SELECT 1 FROM sales_van_loads_v2 LIMIT 1');
+      if (existingV2.isEmpty) {
+        await db.execute('''
+          INSERT OR IGNORE INTO sales_van_loads_v2 (
+            sales_user_id, salesperson_name, product_id, product_code,
+            product_name, unit, price, cost_price, loaded_qty, remaining_qty, updated_at
+          )
+          SELECT
+            0,
+            'Muatan Legacy (Pra-Fase 2)',
+            product_id,
+            product_code,
+            product_name,
+            unit,
+            price,
+            COALESCE(cost_price, 0.0),
+            loaded_qty,
+            remaining_qty,
+            updated_at
+          FROM sales_van_loads
+          WHERE loaded_qty > 0 OR remaining_qty > 0
+        ''');
+      }
+    }
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS sales_van_movements (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        sales_user_id INTEGER NOT NULL,
+        salesperson_name TEXT NOT NULL DEFAULT '',
+        product_id INTEGER NOT NULL,
+        product_code TEXT NOT NULL DEFAULT '',
+        product_name TEXT NOT NULL DEFAULT '',
+        movement_type TEXT NOT NULL,
+        qty_delta INTEGER NOT NULL,
+        balance_after INTEGER NOT NULL CHECK(balance_after >= 0),
+        unit_cost_price REAL NOT NULL DEFAULT 0.0,
+        reference_type TEXT NOT NULL DEFAULT '',
+        reference_number TEXT NOT NULL DEFAULT '',
+        counterparty_sales_user_id INTEGER,
+        actor_user_id INTEGER NOT NULL DEFAULT 1,
+        actor_name TEXT NOT NULL DEFAULT 'Admin',
+        note TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      )
+    ''');
+    await db.execute('''
+      CREATE INDEX IF NOT EXISTS idx_van_movements_sales_prod
+      ON sales_van_movements (sales_user_id, product_id, id)
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS sales_devices (
+        device_id TEXT PRIMARY KEY,
+        device_code TEXT NOT NULL,
+        sales_user_id INTEGER NOT NULL,
+        device_name TEXT NOT NULL DEFAULT '',
+        device_token_hash TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'active',
+        replaced_by_device_id TEXT,
+        paired_at TEXT NOT NULL,
+        revoked_at TEXT,
+        last_seen_at TEXT,
+        FOREIGN KEY (sales_user_id) REFERENCES users (id)
+      )
+    ''');
+    await db.execute('''
+      CREATE INDEX IF NOT EXISTS idx_sales_devices_user_status
+      ON sales_devices (sales_user_id, status)
+    ''');
+
+    if (await _tableExists(db, 'sales_relay_applied_events')) {
+      await _addColumnIfMissing(
+        db,
+        'sales_relay_applied_events',
+        'sales_user_id',
+        'INTEGER NOT NULL DEFAULT 0',
+      );
+      await _addColumnIfMissing(
+        db,
+        'sales_relay_applied_events',
+        'device_id',
+        "TEXT NOT NULL DEFAULT ''",
+      );
+    }
+
+    if (await _tableExists(db, 'sales_customer_map')) {
+      await db.execute('''
+        CREATE INDEX IF NOT EXISTS idx_sales_cust_map_kid
+        ON sales_customer_map (kasirtoko_customer_id)
+      ''');
+    }
+
+    if (await _tableExists(db, 'session_policies')) {
+      await db.insert(
+        'session_policies',
+        {
+          'role': AppRoles.sales,
+          'max_active_sessions': AppRoles.defaultMaxActiveSessions(AppRoles.sales),
+          'updated_at': DateTime.now().toIso8601String(),
+          'updated_by': 'Migrasi v12',
+        },
+        conflictAlgorithm: ConflictAlgorithm.ignore,
+      );
+    }
+
+    debugInjectV12FailureHook?.call();
   }
 
   /// Increments global monotonic `catalog_sync_version` inside the active transaction
@@ -1938,6 +2662,10 @@ class DatabaseHelper {
     await _applyV6Upgrade(db);
     await _applyV7Upgrade(db);
     await _applyV8Upgrade(db);
+    await _applyV9Upgrade(db);
+    await _applyV10Upgrade(db);
+    await _applyV11Upgrade(db);
+    await _applyV12Upgrade(db);
     await _seedInitialData(db);
   }
 
@@ -2815,6 +3543,91 @@ class DatabaseHelper {
     await db.delete('cash_register_assignments', where: 'id = ?', whereArgs: [assignmentId]);
   }
 
+  /// Penyederhanaan penugasan laci kas untuk UI harian: menentukan prioritas otomatis
+  /// berdasarkan tingkat spesifisitas (`Kasir + HP` = 20, `Kasir` = 15, `HP` = 10) serta
+  /// menggantikan aturan lama dengan cakupan yang sama agar tidak terjadi bentrok manual.
+  Future<int> saveSimpleCashRegisterAssignment({
+    required int cashRegisterId,
+    String? terminalId,
+    int? cashierId,
+    UserModel? actor,
+  }) async {
+    final cleanTerm = (terminalId ?? '').trim().isEmpty ? null : terminalId!.trim();
+    if (cleanTerm == null && cashierId == null) {
+      throw StateError('Pilih minimal 1 perangkat/HP atau 1 akun kasir.');
+    }
+
+    final int autoPriority = (cleanTerm != null && cashierId != null)
+        ? 20
+        : (cashierId != null ? 15 : 10);
+
+    final db = await database;
+    return await db.transaction((txn) async {
+      final regRows = await txn.query(
+        'cash_registers',
+        where: 'id = ?',
+        whereArgs: [cashRegisterId],
+        limit: 1,
+      );
+      if (regRows.isEmpty) {
+        throw StateError('Laci kas ID $cashRegisterId tidak ditemukan.');
+      }
+      final reg = CashRegisterModel.fromMap(regRows.first);
+      if (!reg.isActive) {
+        throw StateError('Laci kas "${reg.name}" berstatus nonaktif.');
+      }
+
+      final whereParts = <String>[
+        cleanTerm == null ? 'terminal_id IS NULL' : 'terminal_id = ?',
+        cashierId == null ? 'cashier_id IS NULL' : 'cashier_id = ?',
+      ];
+      final whereArgs = <Object>[];
+      if (cleanTerm != null) whereArgs.add(cleanTerm);
+      if (cashierId != null) whereArgs.add(cashierId);
+      await txn.delete(
+        'cash_register_assignments',
+        where: whereParts.join(' AND '),
+        whereArgs: whereArgs,
+      );
+
+      final model = CashRegisterAssignmentModel(
+        cashRegisterId: cashRegisterId,
+        terminalId: cleanTerm,
+        cashierId: cashierId,
+        priority: autoPriority,
+        isActive: true,
+        assignedBy: actor?.name ?? 'Admin',
+      );
+      final id = await txn.insert('cash_register_assignments', model.toMap());
+
+      if (cleanTerm != null && cashierId == null && cleanTerm != 'ADMIN') {
+        await txn.update(
+          'paired_terminals',
+          {'assigned_register_id': cashRegisterId},
+          where: 'terminal_id = ?',
+          whereArgs: [cleanTerm],
+        );
+      }
+
+      if (actor != null) {
+        await txn.insert('audit_logs', {
+          'timestamp': DateTime.now().toIso8601String(),
+          'user_id': actor.id ?? 0,
+          'user_name': actor.name,
+          'user_role': actor.role,
+          'action_type': 'assign_laci_kas',
+          'module': 'Pengaturan Toko',
+          'object_id': 'REG-${reg.id}',
+          'before_value': '',
+          'after_value':
+              'reg=${reg.registerCode}, terminal=${cleanTerm ?? "*"}, cashier=${cashierId ?? "*"}, auto_priority=$autoPriority',
+          'details': 'Penugasan laci kas ${reg.registerCode} (${reg.name}) diperbarui.',
+        });
+      }
+      return id;
+    });
+  }
+
   /// Deterministically resolves the authorized CashRegister for a cashier + terminal:
   /// 1. Exact (terminal_id + cashier_id) [rank 3]
   /// 2. Cashier-level (cashier_id) [rank 2]
@@ -3071,10 +3884,21 @@ class DatabaseHelper {
     return id;
   }
 
-  Future<void> updateProduct(ProductModel product) async {
+  Future<void> updateProduct(
+    ProductModel product, {
+    int userId = 1,
+    String userName = 'Admin',
+  }) async {
     final db = await database;
     int nextVer = 1;
     await db.transaction((txn) async {
+      final oldRows = await txn.query(
+        'products',
+        columns: ['stock', 'track_stock', 'is_service'],
+        where: 'id = ?',
+        whereArgs: [product.id],
+        limit: 1,
+      );
       await txn.update(
         'products',
         product.toMap(),
@@ -3085,6 +3909,34 @@ class DatabaseHelper {
       await txn.delete('tiered_prices', where: 'product_id = ?', whereArgs: [product.id]);
       await txn.delete('product_batches', where: 'product_id = ?', whereArgs: [product.id]);
       await _saveProductRelations(txn, product.id!, product);
+      if (oldRows.isNotEmpty) {
+        final old = oldRows.first;
+        final wasTracked = (old['track_stock'] ?? 1) == 1 && (old['is_service'] ?? 0) != 1;
+        final isTracked = product.trackStock && !product.isService;
+        final oldStock = (old['stock'] as num?)?.toDouble() ?? 0.0;
+        final diff = product.stock - oldStock;
+        if (wasTracked && isTracked && diff.abs() > 0.0001) {
+          await txn.insert('inventory_movements', {
+            'product_id': product.id,
+            'sku': product.code,
+            'product_name': product.name,
+            'movement_type': MovementTypes.manualAdjust,
+            'bucket': 'sellable',
+            'qty_delta': diff,
+            'stock_before': oldStock,
+            'stock_after': product.stock,
+            'bucket_before': oldStock,
+            'bucket_after': product.stock,
+            'reference_type': 'manual_product_edit',
+            'reference_id': product.id,
+            'reference_number': product.code,
+            'user_id': userId,
+            'user_name': userName,
+            'note': 'Edit stok langsung di Master Produk',
+            'created_at': DateTime.now().toIso8601String(),
+          });
+        }
+      }
       nextVer = await bumpSyncVersionTxn(txn, productId: product.id);
     });
     onMultiDeviceEvent?.call('catalog_changed', {'sync_version': nextVer, 'product_id': product.id});
@@ -3326,8 +4178,34 @@ class DatabaseHelper {
   }
 
   // ================= TRANSACTIONS & SHIFT SYNC =================
-  Future<void> _ensureSufficientShiftCash(Transaction txn, int? shiftId, double amount) async {
+  Future<void> _ensureSufficientShiftCash(
+    Transaction txn,
+    int? shiftId,
+    double amount, {
+    int? accountabilitySessionId,
+  }) async {
     if (amount <= 0) return;
+    if (shiftId == null && accountabilitySessionId != null) {
+      final acctRows = await txn.query(
+        'cashier_accountability_sessions',
+        where: 'id = ?',
+        whereArgs: [accountabilitySessionId],
+        limit: 1,
+      );
+      if (acctRows.isEmpty) {
+        throw StateError('Data sesi kasir aktif tidak ditemukan.');
+      }
+      final acct = CashierAccountabilitySessionModel.fromMap(acctRows.first);
+      if (!acct.isOpen) {
+        throw StateError('Sesi kasir sudah ditutup dan tidak dapat digunakan untuk transaksi kas.');
+      }
+      if (acct.remainingRecognizedToDeposit + 0.001 < amount) {
+        throw StateError(
+          'Saldo kas yang diakui pada sesi ${acct.sessionCode} tidak mencukupi (Tersedia: Rp ${acct.remainingRecognizedToDeposit.toInt()}, Dibutuhkan: Rp ${amount.toInt()}).',
+        );
+      }
+      return;
+    }
     if (shiftId == null) {
       throw StateError('Shift kasir harus dibuka sebelum mengeluarkan uang tunai dari laci.');
     }
@@ -3346,11 +4224,37 @@ class DatabaseHelper {
     }
   }
 
+  Future<int?> _resolveOpenAccountabilityIdTxn(
+    Transaction txn, {
+    int? requestedId,
+    int? cashierId,
+  }) async {
+    if (requestedId != null) {
+      final rows = await txn.query(
+        'cashier_accountability_sessions',
+        columns: ['id'],
+        where: "id = ? AND session_state = 'open'",
+        whereArgs: [requestedId],
+        limit: 1,
+      );
+      if (rows.isNotEmpty) return (rows.first['id'] as num).toInt();
+    }
+    if (cashierId != null && cashierId > 0) {
+      final open = await CashierAccountabilityDao.getOpenSessionForCashierTxn(
+        txn,
+        cashierId,
+      );
+      return open?.id;
+    }
+    return null;
+  }
+
   Future<int> insertTransaction(
     TransactionModel trx, {
     int? shiftId,
     String? terminalId,
     int? cashRegisterId,
+    int? accountabilitySessionId,
   }) async {
     final db = await database;
     final targetShiftId = shiftId ?? trx.shiftId;
@@ -3370,48 +4274,98 @@ class DatabaseHelper {
         }
       }
 
-      // 1. Strict Shift Enforcement
-      if (targetShiftId == null) {
+      // 1. Shift / Personal Accountability Session Enforcement
+      final reqAcctId = accountabilitySessionId ?? trx.accountabilitySessionId;
+      CashierAccountabilitySessionModel? openPersonalAcct;
+      if (reqAcctId != null) {
+        final acctRows = await txn.query(
+          'cashier_accountability_sessions',
+          where: "id = ? AND session_state = 'open'",
+          whereArgs: [reqAcctId],
+          limit: 1,
+        );
+        if (acctRows.isNotEmpty) {
+          final cand = CashierAccountabilitySessionModel.fromMap(acctRows.first);
+          if (cand.cashierId == trx.cashierId) {
+            openPersonalAcct = cand;
+          }
+        }
+      }
+      openPersonalAcct ??= await CashierAccountabilityDao.getOpenSessionForCashierTxn(
+        txn,
+        trx.cashierId,
+      );
+
+      if (targetShiftId == null && openPersonalAcct == null) {
         throw StateError('Kasir wajib membuka shift terlebih dahulu sebelum melakukan transaksi.');
       }
-      final shiftRows = await txn.query('shifts', where: 'id = ?', whereArgs: [targetShiftId], limit: 1);
-      if (shiftRows.isEmpty || ShiftModel.fromMap(shiftRows.first).status != 'open') {
-        throw StateError('Shift tidak valid atau sudah ditutup. Silakan buka shift aktif terlebih dahulu.');
-      }
-      final activeShift = ShiftModel.fromMap(shiftRows.first);
 
-      // 1b. Deterministic Cash Register & Assignment Enforcement
-      final effectiveTerminal = (terminalId != null && terminalId.trim().isNotEmpty)
-          ? terminalId.trim()
-          : (trx.terminalId.trim().isNotEmpty ? trx.terminalId.trim() : activeShift.terminalId);
-      final requestedRegId = cashRegisterId ?? trx.cashRegisterId;
-      final authorizedReg = await resolveAuthorizedCashRegisterTxn(
-        txn,
-        cashierId: trx.cashierId,
-        terminalId: effectiveTerminal,
-        requestedRegisterId: requestedRegId,
-      );
-      if (activeShift.cashRegisterId != authorizedReg.id) {
-        throw StateError(
-          'Shift aktif #${activeShift.id} terikat pada laci kas #${activeShift.cashRegisterId}, bukan laci #${authorizedReg.id} (${authorizedReg.registerCode}).',
+      int? effectiveShiftId;
+      late String effectiveTerminal;
+      late int effectiveRegId;
+
+      if (targetShiftId != null) {
+        final shiftRows = await txn.query('shifts', where: 'id = ?', whereArgs: [targetShiftId], limit: 1);
+        if (shiftRows.isEmpty || ShiftModel.fromMap(shiftRows.first).status != 'open') {
+          throw StateError('Shift tidak valid atau sudah ditutup. Silakan buka shift aktif terlebih dahulu.');
+        }
+        final activeShift = ShiftModel.fromMap(shiftRows.first);
+
+        // 1b. Deterministic Cash Register & Assignment Enforcement
+        effectiveTerminal = (terminalId != null && terminalId.trim().isNotEmpty)
+            ? terminalId.trim()
+            : (trx.terminalId.trim().isNotEmpty ? trx.terminalId.trim() : activeShift.terminalId);
+        final requestedRegId = cashRegisterId ?? trx.cashRegisterId;
+        final authorizedReg = await resolveAuthorizedCashRegisterTxn(
+          txn,
+          cashierId: trx.cashierId,
+          terminalId: effectiveTerminal,
+          requestedRegisterId: requestedRegId,
         );
-      }
-      if (activeShift.drawerMode == DrawerMode.individualDrawer &&
-          activeShift.cashierId != trx.cashierId) {
-        throw StateError(
-          'Mode INDIVIDUAL_DRAWER: kasir #${trx.cashierId} (${trx.cashierName}) tidak diizinkan bertransaksi pada shift milik kasir #${activeShift.cashierId} (${activeShift.cashierName}).',
-        );
+        if (activeShift.cashRegisterId != authorizedReg.id) {
+          throw StateError(
+            'Shift aktif #${activeShift.id} terikat pada laci kas #${activeShift.cashRegisterId}, bukan laci #${authorizedReg.id} (${authorizedReg.registerCode}).',
+          );
+        }
+        if (activeShift.drawerMode == DrawerMode.individualDrawer &&
+            activeShift.cashierId != trx.cashierId) {
+          throw StateError(
+            'Mode INDIVIDUAL_DRAWER: kasir #${trx.cashierId} (${trx.cashierName}) tidak diizinkan bertransaksi pada shift milik kasir #${activeShift.cashierId} (${activeShift.cashierName}).',
+          );
+        }
+        effectiveShiftId = targetShiftId;
+        effectiveRegId = authorizedReg.id!;
+      } else {
+        // Hardware-free accountability session mode (cashier may operate independently)
+        if (openPersonalAcct!.shiftId != null) {
+          final linkedShift = await txn.query(
+            'shifts',
+            columns: ['id', 'status'],
+            where: 'id = ?',
+            whereArgs: [openPersonalAcct.shiftId],
+            limit: 1,
+          );
+          if (linkedShift.isNotEmpty && linkedShift.first['status'] == 'open') {
+            effectiveShiftId = (linkedShift.first['id'] as num).toInt();
+          }
+        }
+        effectiveTerminal = (terminalId != null && terminalId.trim().isNotEmpty)
+            ? terminalId.trim()
+            : (trx.terminalId.trim().isNotEmpty ? trx.terminalId.trim() : openPersonalAcct.terminalId);
+        effectiveRegId = cashRegisterId ?? openPersonalAcct.cashRegisterId ?? trx.cashRegisterId;
       }
 
       // 2. Strict Registered Customer Rule for Kasbon or Saldo Kredit
-      final needsRegisteredCust = trx.paymentMethod == 'kasbon' ||
+      final bool hasKasbonComponent =
+          trx.paymentMethod == 'kasbon' || (trx.paymentMethod == 'campuran' && trx.kasbonAmount > 0.001);
+      final needsRegisteredCust = hasKasbonComponent ||
           trx.paymentMethod == 'saldo_kredit' ||
           trx.creditUsed > 0;
       String resolvedCustomerName = trx.customerName;
       if (needsRegisteredCust) {
         if (trx.customerId == null) {
           throw StateError(
-            trx.paymentMethod == 'kasbon'
+            hasKasbonComponent
                 ? 'Kasbon hanya diperbolehkan untuk pelanggan yang sudah terdaftar.'
                 : 'Penggunaan Saldo Kredit hanya diperbolehkan untuk pelanggan yang sudah terdaftar.',
           );
@@ -3481,16 +4435,122 @@ class DatabaseHelper {
           ? (branchRows.first['value'] ?? 'Cabang Utama').toString()
           : 'Cabang Utama';
 
+      final remainingDue = (trx.grandTotal - normalizedCreditUsed).clamp(0.0, double.infinity);
+      double cashAmt = 0.0;
+      double qrisAmt = 0.0;
+      double transferAmt = 0.0;
+      double kasbonAmt = 0.0;
+      if (trx.paymentMethod == 'campuran') {
+        cashAmt = trx.cashAmount.clamp(0.0, double.infinity);
+        qrisAmt = trx.qrisAmount.clamp(0.0, double.infinity);
+        transferAmt = trx.transferAmount.clamp(0.0, double.infinity);
+        kasbonAmt = trx.kasbonAmount.clamp(0.0, double.infinity);
+        final partSum = cashAmt + qrisAmt + transferAmt + kasbonAmt;
+        if ((partSum - remainingDue).abs() > 1.0) {
+          throw StateError(
+            'Rincian pembayaran campuran (Rp ${partSum.toInt()}) tidak sesuai dengan sisa tagihan (Rp ${remainingDue.toInt()}).',
+          );
+        }
+      } else if (trx.paymentMethod == 'tunai') {
+        cashAmt = remainingDue;
+      } else if (trx.paymentMethod == 'qris') {
+        qrisAmt = remainingDue;
+      } else if (trx.paymentMethod == 'transfer') {
+        transferAmt = remainingDue;
+      } else if (trx.paymentMethod == 'kasbon') {
+        kasbonAmt = remainingDue;
+      }
+
+      final existingRefs = <String, String>{};
+      for (final b in trx.paymentBreakdown) {
+        final m = (b['method'] ?? '').toString();
+        final r = (b['reference_no'] ?? '').toString().trim();
+        if (m.isNotEmpty && r.isNotEmpty) existingRefs[m] = r;
+      }
+      final breakdownEntries = <Map<String, dynamic>>[];
+      if (normalizedCreditUsed > 0.001) {
+        breakdownEntries.add({
+          'method': 'saldo_kredit',
+          'amount': normalizedCreditUsed,
+          if (existingRefs['saldo_kredit'] != null) 'reference_no': existingRefs['saldo_kredit'],
+        });
+      }
+      if (cashAmt > 0.001) {
+        final tendered = trx.amountPaid >= cashAmt ? trx.amountPaid : cashAmt + trx.changeAmount;
+        breakdownEntries.add({
+          'method': 'tunai',
+          'amount': cashAmt,
+          'tendered': tendered,
+          'change': trx.changeAmount,
+        });
+      }
+      if (qrisAmt > 0.001) {
+        breakdownEntries.add({
+          'method': 'qris',
+          'amount': qrisAmt,
+          if (existingRefs['qris'] != null) 'reference_no': existingRefs['qris'],
+        });
+      }
+      if (transferAmt > 0.001) {
+        breakdownEntries.add({
+          'method': 'transfer',
+          'amount': transferAmt,
+          if (existingRefs['transfer'] != null) 'reference_no': existingRefs['transfer'],
+        });
+      }
+      if (kasbonAmt > 0.001) {
+        breakdownEntries.add({
+          'method': 'kasbon',
+          'amount': kasbonAmt,
+          if (trx.paymentMethod == 'kasbon' && trx.amountPaid > 0.001) 'dp_tunai': trx.amountPaid,
+        });
+      }
+      final breakdownJson = jsonEncode(breakdownEntries);
+
+      final resolvedAcct = await CashierAccountabilityDao.resolveOrCreateActiveSessionTxn(
+        txn,
+        cashierId: trx.cashierId,
+        cashierName: trx.cashierName,
+        terminalId: effectiveTerminal,
+        shiftId: effectiveShiftId,
+        cashRegisterId: effectiveRegId,
+        requestedSessionId: reqAcctId,
+      );
+
       final trxMap = trx.toMap();
-      trxMap['shift_id'] = targetShiftId;
+      if (effectiveShiftId != null) {
+        trxMap['shift_id'] = effectiveShiftId;
+      } else {
+        trxMap.remove('shift_id');
+      }
+      trxMap['accountability_session_id'] = resolvedAcct.id;
       trxMap['terminal_id'] = effectiveTerminal;
-      trxMap['cash_register_id'] = authorizedReg.id;
+      trxMap['cash_register_id'] = effectiveRegId;
+      trxMap['cash_amount'] = cashAmt;
+      trxMap['qris_amount'] = qrisAmt;
+      trxMap['transfer_amount'] = transferAmt;
+      trxMap['kasbon_amount'] = kasbonAmt;
+      trxMap['payment_breakdown_json'] = breakdownJson;
       if (cleanIdemKey != null && cleanIdemKey.isNotEmpty) {
         trxMap['idempotency_key'] = cleanIdemKey;
       }
       trxMap['credit_used'] = normalizedCreditUsed;
+      trxMap['customer_name'] = resolvedCustomerName;
       if (trx.customerId != null) trxMap['customer_id'] = trx.customerId;
       final trxId = await txn.insert('transactions', trxMap);
+
+      final trxNowIso = trx.date.toIso8601String();
+      for (final pb in breakdownEntries) {
+        await txn.insert('transaction_payments', {
+          'transaction_id': trxId,
+          'payment_method': pb['method'],
+          'amount': (pb['amount'] as num).toDouble(),
+          'tendered_amount': (pb['tendered'] as num?)?.toDouble() ?? (pb['amount'] as num).toDouble(),
+          'change_amount': (pb['change'] as num?)?.toDouble() ?? 0.0,
+          'reference_no': (pb['reference_no'] ?? '').toString(),
+          'created_at': trxNowIso,
+        });
+      }
 
       for (final item in trx.items) {
         await txn.insert('transaction_items', {
@@ -3615,39 +4675,45 @@ class DatabaseHelper {
           userName: trx.cashierName,
           note: 'Dipakai belanja Nota #${trx.invoiceNumber}',
         );
-        await txn.rawUpdate(
-          'UPDATE shifts SET total_sales_credit = total_sales_credit + ? WHERE id = ?',
-          [normalizedCreditUsed, targetShiftId],
-        );
+        if (effectiveShiftId != null) {
+          await txn.rawUpdate(
+            'UPDATE shifts SET total_sales_credit = total_sales_credit + ? WHERE id = ?',
+            [normalizedCreditUsed, effectiveShiftId],
+          );
+        }
       }
 
-      // 5. Sync active shift sales totals for remaining net due after credit
-      final remainingDue = (trx.grandTotal - normalizedCreditUsed).clamp(0.0, double.infinity);
-      if (trx.paymentMethod == 'tunai' && remainingDue > 0) {
-        await txn.rawUpdate(
-          'UPDATE shifts SET total_sales_cash = total_sales_cash + ? WHERE id = ?',
-          [remainingDue, targetShiftId],
-        );
-      } else if (trx.paymentMethod == 'qris' && remainingDue > 0) {
-        await txn.rawUpdate(
-          'UPDATE shifts SET total_sales_qris = total_sales_qris + ? WHERE id = ?',
-          [remainingDue, targetShiftId],
-        );
-      } else if (trx.paymentMethod == 'transfer' && remainingDue > 0) {
-        await txn.rawUpdate(
-          'UPDATE shifts SET total_sales_transfer = total_sales_transfer + ? WHERE id = ?',
-          [remainingDue, targetShiftId],
-        );
-      } else if (trx.paymentMethod == 'kasbon' && remainingDue > 0) {
-        await txn.rawUpdate(
-          'UPDATE shifts SET total_sales_kasbon = total_sales_kasbon + ? WHERE id = ?',
-          [remainingDue, targetShiftId],
-        );
-        if (trx.amountPaid > 0) {
+      // 5. Sync active shift sales totals for remaining net due after credit (handles single & campuran)
+      if (effectiveShiftId != null) {
+        if (cashAmt > 0.001) {
           await txn.rawUpdate(
-            'UPDATE shifts SET total_cash_in = total_cash_in + ? WHERE id = ?',
-            [trx.amountPaid, targetShiftId],
+            'UPDATE shifts SET total_sales_cash = total_sales_cash + ? WHERE id = ?',
+            [cashAmt, effectiveShiftId],
           );
+        }
+        if (qrisAmt > 0.001) {
+          await txn.rawUpdate(
+            'UPDATE shifts SET total_sales_qris = total_sales_qris + ? WHERE id = ?',
+            [qrisAmt, effectiveShiftId],
+          );
+        }
+        if (transferAmt > 0.001) {
+          await txn.rawUpdate(
+            'UPDATE shifts SET total_sales_transfer = total_sales_transfer + ? WHERE id = ?',
+            [transferAmt, effectiveShiftId],
+          );
+        }
+        if (kasbonAmt > 0.001) {
+          await txn.rawUpdate(
+            'UPDATE shifts SET total_sales_kasbon = total_sales_kasbon + ? WHERE id = ?',
+            [kasbonAmt, effectiveShiftId],
+          );
+          if (trx.paymentMethod == 'kasbon' && trx.amountPaid > 0) {
+            await txn.rawUpdate(
+              'UPDATE shifts SET total_cash_in = total_cash_in + ? WHERE id = ?',
+              [trx.amountPaid, effectiveShiftId],
+            );
+          }
         }
       }
 
@@ -3656,7 +4722,7 @@ class DatabaseHelper {
         final dueDate = DateTime.now().add(const Duration(days: 30));
         final debtId = await txn.insert('customer_debts', {
           'customer_id': trx.customerId,
-          'customer_name': trx.customerName,
+          'customer_name': resolvedCustomerName,
           'customer_phone': trx.customerPhone,
           'invoice_number': trx.invoiceNumber,
           'total_debt': remainingDue,
@@ -3671,17 +4737,21 @@ class DatabaseHelper {
           await txn.insert('customer_debt_payments', {
             'debt_id': debtId,
             'customer_id': trx.customerId,
+            'cashier_id': trx.cashierId,
+            'accountability_session_id': resolvedAcct.id,
             'amount': trx.amountPaid,
             'payment_method': 'tunai',
-            'shift_id': targetShiftId,
+            'shift_id': effectiveShiftId,
             'cashier_name': trx.cashierName,
             'date': trx.date.toIso8601String(),
             'note': 'DP / Uang Muka Kasbon #${trx.invoiceNumber}',
           });
           await txn.insert('cash_flows', {
-            'shift_id': targetShiftId,
+            'shift_id': effectiveShiftId,
+            'cashier_id': trx.cashierId,
+            'accountability_session_id': resolvedAcct.id,
             'terminal_id': effectiveTerminal,
-            'cash_register_id': authorizedReg.id,
+            'cash_register_id': effectiveRegId,
             'type': 'in',
             'category': 'DP Kasbon',
             'amount': trx.amountPaid,
@@ -3690,11 +4760,33 @@ class DatabaseHelper {
             'source_type': 'kasbon_bayar',
             'source_id': trx.invoiceNumber,
             'is_internal_transfer': 0,
-            'note': 'DP Kasbon ${trx.customerName} (#${trx.invoiceNumber})',
+            'approval_status': CashFlowApprovalStatus.approved,
+            'approved_by': trx.cashierId,
+            'approved_by_name': trx.cashierName,
+            'approved_at': trx.date.toIso8601String(),
+            'note': 'DP Kasbon $resolvedCustomerName (#${trx.invoiceNumber})',
             'date': trx.date.toIso8601String(),
             'cashier_name': trx.cashierName,
           });
         }
+      } else if (trx.paymentMethod == 'campuran' && kasbonAmt > 0.001) {
+        final dueDate = DateTime.now().add(const Duration(days: 30));
+        await txn.insert('customer_debts', {
+          'customer_id': trx.customerId,
+          'customer_name': resolvedCustomerName,
+          'customer_phone': trx.customerPhone,
+          'invoice_number': trx.invoiceNumber,
+          'total_debt': kasbonAmt,
+          'paid_debt': 0.0,
+          'transaction_date': trx.date.toIso8601String(),
+          'due_date': dueDate.toIso8601String(),
+          'last_payment_date': null,
+          'note': '${trx.note} [Sisa Kasbon Campuran]'.trim(),
+        });
+      }
+
+      if (resolvedAcct.id != null) {
+        await CashierAccountabilityDao.recalculateSessionTotalsTxn(txn, resolvedAcct.id!);
       }
 
       return trxId;
@@ -3706,12 +4798,14 @@ class DatabaseHelper {
     int? shiftId,
     String? terminalId,
     int? cashRegisterId,
+    int? accountabilitySessionId,
   }) async {
     final trxId = await insertTransaction(
       trx,
       shiftId: shiftId,
       terminalId: terminalId,
       cashRegisterId: cashRegisterId,
+      accountabilitySessionId: accountabilitySessionId,
     );
     final ids = trx.items.where((i) => !i.isService).map((i) => i.productId).toSet().toList();
     onMultiDeviceEvent?.call('stock_updated', {
@@ -3776,9 +4870,9 @@ class DatabaseHelper {
           AND rs.method = 'tunai'
       ''', [trxId]);
       final alreadyReturnedCash = (returnedCashRows.first['ret_cash'] as num?)?.toDouble() ?? 0.0;
-      final netDue = (trx.grandTotal - trx.creditUsed).clamp(0.0, double.infinity);
-      final refundableCash = (effectiveVoidType == VoidTypes.postPaymentReversal && trx.paymentMethod == 'tunai')
-          ? (netDue - alreadyReturnedCash).clamp(0.0, netDue)
+      final netCashPortion = trx.netCashCollected;
+      final refundableCash = effectiveVoidType == VoidTypes.postPaymentReversal
+          ? (netCashPortion - alreadyReturnedCash).clamp(0.0, netCashPortion)
           : 0.0;
 
       // Determine settlement shift strictly
@@ -3809,20 +4903,48 @@ class DatabaseHelper {
         }
       }
 
-      final bool isSameOpenOrigShift =
-          origShift != null && origShift.isOpen && settlementShift != null && settlementShift.id == origShift.id;
+      final actingCashierId = voidedBy ?? trx.cashierId;
+      final openActorAcctId = await _resolveOpenAccountabilityIdTxn(
+        txn,
+        cashierId: actingCashierId,
+      );
+      final bool origAcctOpen = trx.accountabilitySessionId != null &&
+          (await txn.query(
+            'cashier_accountability_sessions',
+            columns: ['id'],
+            where: "id = ? AND session_state = 'open'",
+            whereArgs: [trx.accountabilitySessionId],
+            limit: 1,
+          ))
+              .isNotEmpty;
+      final int? settlementAcctId = openActorAcctId ?? (origAcctOpen ? trx.accountabilitySessionId : null);
 
-      // CRITICAL: Closed-shift cash reversal MUST be held/blocked if no valid open settlement shift exists!
+      final bool isSameOpenOrigShift =
+          (origShift != null && origShift.isOpen && settlementShift != null && settlementShift.id == origShift.id) ||
+              (origShift == null &&
+                  trx.accountabilitySessionId != null &&
+                  origAcctOpen &&
+                  settlementShift == null);
+
+      // CRITICAL: Closed-shift cash reversal MUST be held/blocked if no valid open settlement shift exists
+      // (unless original trx was created hardware-free and settles in an open accountability session)!
       if (!isSameOpenOrigShift &&
           effectiveVoidType == VoidTypes.postPaymentReversal &&
-          trx.paymentMethod == 'tunai' &&
           refundableCash > 0.001) {
-        if (settlementShift == null || !settlementShift.isOpen) {
+        if (settlementShift != null && settlementShift.isOpen) {
+          await _ensureSufficientShiftCash(txn, settlementShift.id, refundableCash);
+        } else if (origShift == null && settlementAcctId != null) {
+          await _ensureSufficientShiftCash(
+            txn,
+            null,
+            refundableCash,
+            accountabilitySessionId: settlementAcctId,
+          );
+        } else {
           throw StateError(
             'Tidak ada shift aktif yang sah untuk refund tunai Nota #${trx.invoiceNumber}. Refund tunai ditahan hingga ada shift kasir terbuka.',
           );
         }
-        await _ensureSufficientShiftCash(txn, settlementShift.id, refundableCash);
       }
 
       // 1. Restore unreturned inventory safely
@@ -3925,43 +5047,51 @@ class DatabaseHelper {
       int? cashFlowId;
 
       if (isSameOpenOrigShift) {
-        // Void inside the SAME open shift: adjust live open shift totals consistently
-        final targetShiftId = origShift.id!;
-        if (trx.creditUsed > 0) {
-          await txn.rawUpdate(
-            'UPDATE shifts SET total_sales_credit = MAX(0, total_sales_credit - ?) WHERE id = ?',
-            [trx.creditUsed, targetShiftId],
-          );
-        }
-        if (trx.paymentMethod == 'tunai' && netDue > 0) {
-          await txn.rawUpdate(
-            'UPDATE shifts SET total_sales_cash = MAX(0, total_sales_cash - ?) WHERE id = ?',
-            [netDue, targetShiftId],
-          );
-        } else if (trx.paymentMethod == 'qris' && netDue > 0) {
-          await txn.rawUpdate(
-            'UPDATE shifts SET total_sales_qris = MAX(0, total_sales_qris - ?) WHERE id = ?',
-            [netDue, targetShiftId],
-          );
-        } else if (trx.paymentMethod == 'transfer' && netDue > 0) {
-          await txn.rawUpdate(
-            'UPDATE shifts SET total_sales_transfer = MAX(0, total_sales_transfer - ?) WHERE id = ?',
-            [netDue, targetShiftId],
-          );
-        } else if (trx.paymentMethod == 'kasbon' && netDue > 0) {
-          await txn.rawUpdate(
-            'UPDATE shifts SET total_sales_kasbon = MAX(0, total_sales_kasbon - ?) WHERE id = ?',
-            [netDue, targetShiftId],
-          );
+        // Void inside the SAME open shift/session: adjust live open totals consistently (handles single & campuran)
+        final targetShiftId = origShift?.id;
+        if (targetShiftId != null) {
+          if (trx.creditUsed > 0) {
+            await txn.rawUpdate(
+              'UPDATE shifts SET total_sales_credit = MAX(0, total_sales_credit - ?) WHERE id = ?',
+              [trx.creditUsed, targetShiftId],
+            );
+          }
+          if (trx.netCashCollected > 0.001) {
+            await txn.rawUpdate(
+              'UPDATE shifts SET total_sales_cash = MAX(0, total_sales_cash - ?) WHERE id = ?',
+              [trx.netCashCollected, targetShiftId],
+            );
+          }
+          if (trx.effectiveQrisAmount > 0.001) {
+            await txn.rawUpdate(
+              'UPDATE shifts SET total_sales_qris = MAX(0, total_sales_qris - ?) WHERE id = ?',
+              [trx.effectiveQrisAmount, targetShiftId],
+            );
+          }
+          if (trx.effectiveTransferAmount > 0.001) {
+            await txn.rawUpdate(
+              'UPDATE shifts SET total_sales_transfer = MAX(0, total_sales_transfer - ?) WHERE id = ?',
+              [trx.effectiveTransferAmount, targetShiftId],
+            );
+          }
+          if (trx.effectiveKasbonAmount > 0.001) {
+            await txn.rawUpdate(
+              'UPDATE shifts SET total_sales_kasbon = MAX(0, total_sales_kasbon - ?) WHERE id = ?',
+              [trx.effectiveKasbonAmount, targetShiftId],
+            );
+          }
         }
       } else if (effectiveVoidType == VoidTypes.postPaymentReversal) {
         // CLOSED original shift (or cross-shift void): NEVER touch closed original shift!
-        if (trx.paymentMethod == 'tunai' && refundableCash > 0.001 && settlementShift?.id != null) {
+        if (refundableCash > 0.001 &&
+            (settlementShift?.id != null || settlementAcctId != null)) {
           cashFlowId = await _insertCashFlowInTxn(
             txn,
-            shiftId: settlementShift!.id,
-            terminalId: settlementShift.terminalId,
-            cashRegisterId: settlementShift.cashRegisterId,
+            shiftId: settlementShift?.id,
+            cashierId: actingCashierId,
+            accountabilitySessionId: settlementAcctId,
+            terminalId: settlementShift?.terminalId ?? effectiveTerm,
+            cashRegisterId: settlementShift?.cashRegisterId ?? trx.cashRegisterId,
             type: 'out',
             category: 'Refund Void Nota Shift Tertutup',
             amount: refundableCash,
@@ -3972,31 +5102,57 @@ class DatabaseHelper {
             note: 'Refund tunai void Nota #${trx.invoiceNumber} (shift asal #${trx.shiftId ?? "-"}): ${reason.trim()}',
             cashierName: effectiveVoidedByName,
           );
-          await txn.rawUpdate(
-            'UPDATE shifts SET total_return_cash = total_return_cash + ? WHERE id = ?',
-            [refundableCash, settlementShift.id],
-          );
-        } else if ((trx.paymentMethod == 'qris' || trx.paymentMethod == 'transfer') && netDue > 0.001) {
-          cashFlowId = await _insertCashFlowInTxn(
+          if (settlementShift?.id != null) {
+            await txn.rawUpdate(
+              'UPDATE shifts SET total_return_cash = total_return_cash + ? WHERE id = ?',
+              [refundableCash, settlementShift!.id],
+            );
+          }
+        }
+        if (trx.effectiveQrisAmount > 0.001) {
+          final qCf = await _insertCashFlowInTxn(
             txn,
             shiftId: null,
+            cashierId: actingCashierId,
+            accountabilitySessionId: settlementAcctId,
             terminalId: effectiveTerm,
             cashRegisterId: settlementShift?.cashRegisterId ?? trx.cashRegisterId,
             type: 'out',
             category: 'Reversal Void Non-Tunai',
-            amount: netDue,
-            paymentMethod: trx.paymentMethod,
-            accountName: trx.paymentMethod == 'transfer' ? 'Rekening Bank' : 'QRIS / E-Wallet',
+            amount: trx.effectiveQrisAmount,
+            paymentMethod: 'qris',
+            accountName: 'QRIS / E-Wallet',
             sourceType: 'void_reversal',
             sourceId: trx.invoiceNumber,
-            note: 'Reversal non-tunai void Nota #${trx.invoiceNumber}: ${reason.trim()}',
+            note: 'Reversal QRIS void Nota #${trx.invoiceNumber}: ${reason.trim()}',
             cashierName: effectiveVoidedByName,
           );
+          cashFlowId ??= qCf;
+        }
+        if (trx.effectiveTransferAmount > 0.001) {
+          final tCf = await _insertCashFlowInTxn(
+            txn,
+            shiftId: null,
+            cashierId: actingCashierId,
+            accountabilitySessionId: settlementAcctId,
+            terminalId: effectiveTerm,
+            cashRegisterId: settlementShift?.cashRegisterId ?? trx.cashRegisterId,
+            type: 'out',
+            category: 'Reversal Void Non-Tunai',
+            amount: trx.effectiveTransferAmount,
+            paymentMethod: 'transfer',
+            accountName: 'Rekening Bank',
+            sourceType: 'void_reversal',
+            sourceId: trx.invoiceNumber,
+            note: 'Reversal transfer void Nota #${trx.invoiceNumber}: ${reason.trim()}',
+            cashierName: effectiveVoidedByName,
+          );
+          cashFlowId ??= tCf;
         }
       }
 
       // 4. Preserve debt payment history cleanly if a kasbon transaction is voided
-      if (trx.paymentMethod == 'kasbon') {
+      if (trx.paymentMethod == 'kasbon' || trx.effectiveKasbonAmount > 0.001) {
         final debtRows = await txn.query(
           'customer_debts',
           where: 'invoice_number = ?',
@@ -4023,7 +5179,7 @@ class DatabaseHelper {
           : (trx.paymentMethod == 'kasbon' ? 'kasbon_cancel' : trx.paymentMethod);
       final double recordedRefundAmount = effectiveVoidType == VoidTypes.prePaymentVoid
           ? 0.0
-          : (trx.paymentMethod == 'tunai' ? refundableCash : netDue);
+          : (trx.paymentMethod == 'tunai' ? refundableCash : (refundableCash + trx.effectiveQrisAmount + trx.effectiveTransferAmount));
 
       final voidModel = TransactionVoidModel(
         originalTransactionId: trxId,
@@ -4043,7 +5199,18 @@ class DatabaseHelper {
         settlementTerminalId: effectiveTerm,
         cashFlowId: cashFlowId,
       );
-      return await txn.insert('transaction_voids', voidModel.toMap());
+      final voidMap = voidModel.toMap();
+      if (settlementAcctId != null) {
+        voidMap['accountability_session_id'] = settlementAcctId;
+      }
+      final voidRowId = await txn.insert('transaction_voids', voidMap);
+      if (trx.accountabilitySessionId != null && origAcctOpen) {
+        await CashierAccountabilityDao.recalculateSessionTotalsTxn(txn, trx.accountabilitySessionId!);
+      }
+      if (settlementAcctId != null && settlementAcctId != trx.accountabilitySessionId) {
+        await CashierAccountabilityDao.recalculateSessionTotalsTxn(txn, settlementAcctId);
+      }
+      return voidRowId;
     });
   }
 
@@ -4258,7 +5425,23 @@ class DatabaseHelper {
     return name.isNotEmpty && name != 'pelanggan umum';
   }
 
-  Future<void> _ensureOpenShiftTxn(Transaction txn, int? shiftId) async {
+  Future<void> _ensureOpenShiftTxn(
+    Transaction txn,
+    int? shiftId, {
+    int? accountabilitySessionId,
+  }) async {
+    if (shiftId == null && accountabilitySessionId != null) {
+      final acctRows = await txn.query(
+        'cashier_accountability_sessions',
+        columns: ['session_state'],
+        where: 'id = ?',
+        whereArgs: [accountabilitySessionId],
+        limit: 1,
+      );
+      if (acctRows.isNotEmpty && acctRows.first['session_state'] == 'open') {
+        return;
+      }
+    }
     if (shiftId == null) {
       throw StateError('Shift kasir harus terbuka untuk memproses mutasi uang tunai laci.');
     }
@@ -4271,6 +5454,8 @@ class DatabaseHelper {
   Future<int> _insertCashFlowInTxn(
     Transaction txn, {
     int? shiftId,
+    int? cashierId,
+    int? accountabilitySessionId,
     String? terminalId,
     int? cashRegisterId,
     required String type,
@@ -4282,6 +5467,7 @@ class DatabaseHelper {
     required String sourceId,
     required String note,
     required String cashierName,
+    String approvalStatus = CashFlowApprovalStatus.approved,
   }) async {
     String resolvedTerm = (terminalId != null && terminalId.trim().isNotEmpty) ? terminalId.trim() : 'ADMIN';
     int resolvedReg = cashRegisterId ?? 1;
@@ -4298,8 +5484,12 @@ class DatabaseHelper {
         resolvedReg = cashRegisterId ?? ((sRows.first['cash_register_id'] as num?)?.toInt() ?? 1);
       }
     }
+    final nowIso = DateTime.now().toIso8601String();
     return await txn.insert('cash_flows', {
       'shift_id': shiftId,
+      if (cashierId != null) 'cashier_id': cashierId,
+      if (accountabilitySessionId != null)
+        'accountability_session_id': accountabilitySessionId,
       'terminal_id': resolvedTerm,
       'cash_register_id': resolvedReg,
       'type': type,
@@ -4310,8 +5500,14 @@ class DatabaseHelper {
       'source_type': sourceType,
       'source_id': sourceId,
       'is_internal_transfer': 0,
+      'approval_status': approvalStatus,
+      if (approvalStatus == CashFlowApprovalStatus.approved) ...{
+        if (cashierId != null) 'approved_by': cashierId,
+        'approved_by_name': cashierName,
+        'approved_at': nowIso,
+      },
       'note': note,
-      'date': DateTime.now().toIso8601String(),
+      'date': nowIso,
       'cashier_name': cashierName,
     });
   }
@@ -4323,6 +5519,7 @@ class DatabaseHelper {
     required String method,
     required double amount,
     required int? shiftId,
+    int? accountabilitySessionId,
     required int? resolvedCustomerId,
     required String resolvedCustomerName,
     String? excessFallbackMethod,
@@ -4333,7 +5530,12 @@ class DatabaseHelper {
 
     switch (method) {
       case RefundMethods.tunai:
-        await _ensureSufficientShiftCash(txn, shiftId, amount);
+        await _ensureSufficientShiftCash(
+          txn,
+          shiftId,
+          amount,
+          accountabilitySessionId: accountabilitySessionId,
+        );
         int? settlementRegId;
         if (shiftId != null) {
           final sRows = await txn.query(
@@ -4350,6 +5552,8 @@ class DatabaseHelper {
         final cfId = await _insertCashFlowInTxn(
           txn,
           shiftId: shiftId,
+          cashierId: ret.cashierId,
+          accountabilitySessionId: accountabilitySessionId,
           cashRegisterId: settlementRegId,
           type: 'out',
           category: '$labelPrefix Penjualan',
@@ -4389,6 +5593,8 @@ class DatabaseHelper {
         final cfId = await _insertCashFlowInTxn(
           txn,
           shiftId: null,
+          cashierId: ret.cashierId,
+          accountabilitySessionId: accountabilitySessionId,
           type: 'out',
           category: '$labelPrefix Transfer',
           amount: amount,
@@ -4419,6 +5625,8 @@ class DatabaseHelper {
         final cfId = await _insertCashFlowInTxn(
           txn,
           shiftId: null,
+          cashierId: ret.cashierId,
+          accountabilitySessionId: accountabilitySessionId,
           type: 'out',
           category: '$labelPrefix QRIS/E-Wallet',
           amount: amount,
@@ -4751,6 +5959,11 @@ class DatabaseHelper {
       final double differenceAmount =
           ret.refundMethod == RefundMethods.tukarBarang ? (effectiveExchangeTotal - effectiveReturnTotal) : 0.0;
 
+      final settlementAcctId = await _resolveOpenAccountabilityIdTxn(
+        txn,
+        cashierId: ret.cashierId,
+      );
+
       // Insert parent return_orders row
       final insertMap = ReturnOrderModel(
         returnNumber: ret.returnNumber,
@@ -4771,6 +5984,9 @@ class DatabaseHelper {
         differencePaymentMethod: ret.differencePaymentMethod,
         idempotencyKey: idem,
       ).toMap();
+      if (settlementAcctId != null) {
+        insertMap['accountability_session_id'] = settlementAcctId;
+      }
       final retId = await txn.insert('return_orders', insertMap);
 
       // Process returned item records & inventory movements FIRST (so same-SKU restock precedes exchange_out cleanly)
@@ -4892,10 +6108,16 @@ class DatabaseHelper {
           final payDiffMethod =
               ret.differencePaymentMethod.trim().isNotEmpty ? ret.differencePaymentMethod.trim() : RefundMethods.tunai;
           if (payDiffMethod == RefundMethods.tunai) {
-            await _ensureOpenShiftTxn(txn, shiftId);
+            await _ensureOpenShiftTxn(
+              txn,
+              shiftId,
+              accountabilitySessionId: settlementAcctId,
+            );
             final cfId = await _insertCashFlowInTxn(
               txn,
               shiftId: shiftId,
+              cashierId: ret.cashierId,
+              accountabilitySessionId: settlementAcctId,
               type: 'in',
               category: 'Selisih Tukar Barang',
               amount: differenceAmount,
@@ -4906,10 +6128,12 @@ class DatabaseHelper {
               note: 'Tambahan bayar tukar barang #${ret.returnNumber} (Nota #${ret.invoiceNumber})',
               cashierName: ret.cashierName,
             );
-            await txn.rawUpdate(
-              'UPDATE shifts SET total_cash_in = total_cash_in + ? WHERE id = ?',
-              [differenceAmount, shiftId],
-            );
+            if (shiftId != null) {
+              await txn.rawUpdate(
+                'UPDATE shifts SET total_cash_in = total_cash_in + ? WHERE id = ?',
+                [differenceAmount, shiftId],
+              );
+            }
             await txn.insert('return_settlements', {
               'return_order_id': retId,
               'settlement_type': 'tukar_bayar_selisih',
@@ -4933,6 +6157,8 @@ class DatabaseHelper {
             final cfId = await _insertCashFlowInTxn(
               txn,
               shiftId: null,
+              cashierId: ret.cashierId,
+              accountabilitySessionId: settlementAcctId,
               type: 'in',
               category: 'Selisih Tukar Barang ($pm)',
               amount: differenceAmount,
@@ -5000,6 +6226,7 @@ class DatabaseHelper {
             method: diffOutMethod,
             amount: refundDiff,
             shiftId: shiftId,
+            accountabilitySessionId: settlementAcctId,
             resolvedCustomerId: resolvedCustomerId,
             resolvedCustomerName: resolvedCustomerName,
             labelPrefix: 'Selisih Tukar Lebih Murah',
@@ -5013,10 +6240,15 @@ class DatabaseHelper {
           method: ret.refundMethod,
           amount: effectiveReturnTotal,
           shiftId: shiftId,
+          accountabilitySessionId: settlementAcctId,
           resolvedCustomerId: resolvedCustomerId,
           resolvedCustomerName: resolvedCustomerName,
           excessFallbackMethod: ret.differencePaymentMethod,
         );
+      }
+
+      if (settlementAcctId != null) {
+        await CashierAccountabilityDao.recalculateSessionTotalsTxn(txn, settlementAcctId);
       }
 
       return retId;
@@ -5107,6 +6339,7 @@ class DatabaseHelper {
 
       // 3. Reverse financial settlements
       final nowIso = DateTime.now().toIso8601String();
+      final voidAcctId = await _resolveOpenAccountabilityIdTxn(txn, cashierId: userId);
       for (final st in ro.settlements) {
         if (st.amount <= 0.001) continue;
         if (st.direction == 'credit_issued') {
@@ -5172,10 +6405,12 @@ class DatabaseHelper {
         } else if (st.direction == 'out_to_customer') {
           final targetShiftId = shiftId ?? st.shiftId;
           if (st.method == RefundMethods.tunai) {
-            await _ensureOpenShiftTxn(txn, targetShiftId);
+            await _ensureOpenShiftTxn(txn, targetShiftId, accountabilitySessionId: voidAcctId);
             await _insertCashFlowInTxn(
               txn,
               shiftId: targetShiftId,
+              cashierId: userId,
+              accountabilitySessionId: voidAcctId,
               type: 'in',
               category: 'Pembalikan Refund Retur Void',
               amount: st.amount,
@@ -5203,6 +6438,8 @@ class DatabaseHelper {
             await _insertCashFlowInTxn(
               txn,
               shiftId: null,
+              cashierId: userId,
+              accountabilitySessionId: voidAcctId,
               type: 'in',
               category: 'Pembalikan Refund Non-Tunai Void',
               amount: st.amount,
@@ -5217,10 +6454,17 @@ class DatabaseHelper {
         } else if (st.direction == 'in_from_customer') {
           final targetShiftId = shiftId ?? st.shiftId;
           if (st.method == RefundMethods.tunai) {
-            await _ensureSufficientShiftCash(txn, targetShiftId, st.amount);
+            await _ensureSufficientShiftCash(
+              txn,
+              targetShiftId,
+              st.amount,
+              accountabilitySessionId: voidAcctId,
+            );
             await _insertCashFlowInTxn(
               txn,
               shiftId: targetShiftId,
+              cashierId: userId,
+              accountabilitySessionId: voidAcctId,
               type: 'out',
               category: 'Pembalikan Selisih Tukar Void',
               amount: st.amount,
@@ -5242,6 +6486,8 @@ class DatabaseHelper {
             await _insertCashFlowInTxn(
               txn,
               shiftId: null,
+              cashierId: userId,
+              accountabilitySessionId: voidAcctId,
               type: 'out',
               category: 'Pembalikan Selisih Tukar Non-Tunai Void',
               amount: st.amount,
@@ -5254,6 +6500,10 @@ class DatabaseHelper {
             );
           }
         }
+      }
+
+      if (voidAcctId != null) {
+        await CashierAccountabilityDao.recalculateSessionTotalsTxn(txn, voidAcctId);
       }
 
       // 4. Mark return_order voided (immutable history kept intact)
@@ -5379,8 +6629,10 @@ class DatabaseHelper {
   Future<List<InventoryMovementModel>> getInventoryMovements({
     int? productId,
     String? movementType,
+    List<String>? movementTypes,
     DateTime? start,
     DateTime? end,
+    String? searchQuery,
     int limit = 200,
   }) async {
     final db = await database;
@@ -5394,12 +6646,25 @@ class DatabaseHelper {
       whereParts.add('movement_type = ?');
       args.add(movementType);
     }
+    if (movementTypes != null && movementTypes.isNotEmpty) {
+      final placeholders = List.filled(movementTypes.length, '?').join(', ');
+      whereParts.add('movement_type IN ($placeholders)');
+      args.addAll(movementTypes);
+    }
     if (start != null && end != null) {
       whereParts.add('created_at >= ? AND created_at <= ?');
       args.addAll([
         DateTime(start.year, start.month, start.day).toIso8601String(),
         DateTime(end.year, end.month, end.day, 23, 59, 59, 999).toIso8601String(),
       ]);
+    }
+    final cleanQ = (searchQuery ?? '').trim().toLowerCase();
+    if (cleanQ.isNotEmpty) {
+      whereParts.add(
+        '(LOWER(product_name) LIKE ? OR LOWER(sku) LIKE ? OR LOWER(reference_number) LIKE ? OR LOWER(note) LIKE ?)',
+      );
+      final pattern = '%$cleanQ%';
+      args.addAll([pattern, pattern, pattern, pattern]);
     }
     final res = await db.query(
       'inventory_movements',
@@ -5409,6 +6674,169 @@ class DatabaseHelper {
       limit: limit,
     );
     return res.map((e) => InventoryMovementModel.fromMap(e)).toList();
+  }
+
+  /// Ringkasan audit keluar-masuk stok produk dari `inventory_movements`
+  /// berdasarkan penyebab (penjualan, promo gratis, retur, rusak/hilang,
+  /// pemakaian internal, pembelian, opname/edit manual, transfer cabang).
+  Future<Map<String, double>> getStockAuditSummary({
+    int? productId,
+    DateTime? start,
+    DateTime? end,
+  }) async {
+    final db = await database;
+    final whereParts = <String>[];
+    final args = <dynamic>[];
+    if (productId != null) {
+      whereParts.add('product_id = ?');
+      args.add(productId);
+    }
+    if (start != null && end != null) {
+      whereParts.add('created_at >= ? AND created_at <= ?');
+      args.addAll([
+        DateTime(start.year, start.month, start.day).toIso8601String(),
+        DateTime(end.year, end.month, end.day, 23, 59, 59, 999).toIso8601String(),
+      ]);
+    }
+    final whereSql = whereParts.isEmpty ? '' : 'WHERE ${whereParts.join(' AND ')}';
+    final rows = await db.rawQuery('''
+      SELECT
+        COALESCE(SUM(CASE WHEN bucket = 'sellable' AND qty_delta > 0 THEN qty_delta ELSE 0 END), 0) AS total_in,
+        COALESCE(SUM(CASE WHEN bucket = 'sellable' AND qty_delta < 0 THEN ABS(qty_delta) ELSE 0 END), 0) AS total_out,
+        COALESCE(SUM(CASE WHEN movement_type = 'sale_out' THEN ABS(qty_delta) ELSE 0 END), 0) AS sale_out,
+        COALESCE(SUM(CASE WHEN movement_type = 'promo_out' THEN ABS(qty_delta) ELSE 0 END), 0) AS promo_out,
+        COALESCE(SUM(CASE WHEN movement_type = 'void_restore' THEN qty_delta ELSE 0 END), 0) AS void_restore,
+        COALESCE(SUM(CASE WHEN movement_type = 'purchase_in' THEN qty_delta ELSE 0 END), 0) AS purchase_in,
+        COALESCE(SUM(CASE WHEN movement_type = 'return_in' THEN qty_delta ELSE 0 END), 0) AS return_in,
+        COALESCE(SUM(CASE WHEN movement_type = 'exchange_out' THEN ABS(qty_delta) ELSE 0 END), 0) AS exchange_out,
+        COALESCE(SUM(CASE WHEN movement_type = 'quarantine_in' THEN ABS(qty_delta) ELSE 0 END), 0) AS quarantine_in,
+        COALESCE(SUM(CASE WHEN movement_type IN ('damaged_out', 'lost_out') OR (movement_type = 'damaged_in' AND reference_type != 'stock_writeoff') THEN ABS(qty_delta) ELSE 0 END), 0) AS damaged_lost,
+        COALESCE(SUM(CASE WHEN movement_type = 'internal_out' THEN ABS(qty_delta) ELSE 0 END), 0) AS internal_out,
+        COALESCE(SUM(CASE WHEN movement_type = 'transfer_in' THEN qty_delta ELSE 0 END), 0) AS transfer_in,
+        COALESCE(SUM(CASE WHEN movement_type = 'transfer_out' THEN ABS(qty_delta) ELSE 0 END), 0) AS transfer_out,
+        COALESCE(SUM(CASE WHEN movement_type IN ('opname_adjust', 'manual_adjust') THEN qty_delta ELSE 0 END), 0) AS opname_manual_net
+      FROM inventory_movements
+      $whereSql
+    ''', args);
+
+    final r = rows.isNotEmpty ? rows.first : const <String, Object?>{};
+    double val(String k) => (r[k] as num?)?.toDouble() ?? 0.0;
+
+    double promoDiscountTotal = 0.0;
+    if (productId == null && start != null && end != null) {
+      final startIso = DateTime(start.year, start.month, start.day).toIso8601String();
+      final endIso = DateTime(end.year, end.month, end.day, 23, 59, 59, 999).toIso8601String();
+      final promoRows = await db.rawQuery('''
+        SELECT COALESCE(SUM(pu.discount_amount), 0) AS total_disc
+        FROM promo_usages pu
+        JOIN transactions t ON pu.transaction_id = t.id
+        WHERE pu.status != 'voided' AND t.status != 'voided'
+          AND pu.created_at >= ? AND pu.created_at <= ?
+      ''', [startIso, endIso]);
+      promoDiscountTotal = (promoRows.first['total_disc'] as num?)?.toDouble() ?? 0.0;
+    }
+
+    return {
+      'totalIn': val('total_in'),
+      'totalOut': val('total_out'),
+      'saleOut': val('sale_out'),
+      'promoOut': val('promo_out'),
+      'voidRestore': val('void_restore'),
+      'purchaseIn': val('purchase_in'),
+      'returnIn': val('return_in'),
+      'exchangeOut': val('exchange_out'),
+      'quarantineIn': val('quarantine_in'),
+      'damagedLost': val('damaged_lost'),
+      'internalOut': val('internal_out'),
+      'transferIn': val('transfer_in'),
+      'transferOut': val('transfer_out'),
+      'opnameManualNet': val('opname_manual_net'),
+      'promoDiscountTotal': promoDiscountTotal,
+    };
+  }
+
+  /// Mencatat pengeluaran / pengurangan stok langsung karena Barang Rusak/Kadaluarsa,
+  /// Hilang/Susut, atau Pemakaian Internal Toko secara atomik ke `inventory_movements` & `audit_logs`.
+  Future<InventoryMovementModel> recordProductStockOut({
+    required int productId,
+    required String reasonCategory,
+    required double qty,
+    String note = '',
+    bool moveToDamagedBucket = false,
+    int userId = 1,
+    String userName = 'Admin',
+    String userRole = '',
+  }) async {
+    if (qty <= 0) {
+      throw ArgumentError('Jumlah barang harus lebih dari 0.');
+    }
+    const allowed = {
+      MovementTypes.damagedOut,
+      MovementTypes.lostOut,
+      MovementTypes.internalOut,
+    };
+    if (!allowed.contains(reasonCategory)) {
+      throw ArgumentError('Jenis pengeluaran stok tidak valid: $reasonCategory');
+    }
+    final cleanNote = note.trim();
+    if (cleanNote.isEmpty) {
+      throw StateError('Alasan / catatan wajib diisi.');
+    }
+
+    final db = await database;
+    final refNo = 'STK-${DateTime.now().millisecondsSinceEpoch % 1000000}';
+    late InventoryMovementModel createdMovement;
+    await db.transaction((txn) async {
+      await _recordStockMovement(
+        txn,
+        productId: productId,
+        movementType: reasonCategory,
+        bucket: 'sellable',
+        qtyDelta: -qty,
+        referenceType: 'stock_writeoff',
+        referenceNumber: refNo,
+        userId: userId,
+        userName: userName,
+        note: cleanNote,
+        enforceNonNegative: true,
+      );
+      if (reasonCategory == MovementTypes.damagedOut && moveToDamagedBucket) {
+        await _recordStockMovement(
+          txn,
+          productId: productId,
+          movementType: MovementTypes.damagedIn,
+          bucket: 'damaged',
+          qtyDelta: qty,
+          referenceType: 'stock_writeoff',
+          referenceNumber: refNo,
+          userId: userId,
+          userName: userName,
+          note: 'Simpan fisik barang rusak: $cleanNote',
+          enforceNonNegative: false,
+        );
+      }
+      final rows = await txn.query(
+        'inventory_movements',
+        orderBy: 'id DESC',
+        limit: 1,
+      );
+      createdMovement = InventoryMovementModel.fromMap(rows.first);
+      await txn.insert('audit_logs', {
+        'timestamp': DateTime.now().toIso8601String(),
+        'user_id': userId,
+        'user_name': userName,
+        'user_role': userRole,
+        'action_type': 'catat_mutasi_stok',
+        'module': 'stok',
+        'object_id': productId.toString(),
+        'before_value': '${createdMovement.stockBefore}',
+        'after_value': '${createdMovement.stockAfter}',
+        'details':
+            '${MovementTypes.label(reasonCategory)} ${createdMovement.productName} (-$qty) [$refNo]: $cleanNote',
+      });
+    });
+    onMultiDeviceEvent?.call('catalog_changed', {'product_id': productId});
+    return createdMovement;
   }
 
   Future<List<ProductModel>> getQuarantineAndDamagedProducts() async {
@@ -5481,7 +6909,9 @@ class DatabaseHelper {
       );
       final hasMovements = ((movCountRows.first['c'] as num?)?.toInt() ?? 0) > 0;
 
-      if (ro.refundMethod == RefundMethods.tukarBarang && ro.exchangeItems.isEmpty) {
+      if (ro.sourceChannel != 'sales_field' &&
+          ro.refundMethod == RefundMethods.tukarBarang &&
+          ro.exchangeItems.isEmpty) {
         findings.add({
           'returnId': ro.id,
           'returnNumber': ro.returnNumber,
@@ -5678,7 +7108,16 @@ class DatabaseHelper {
       shiftMap['terminal_id'] = cleanTerm;
       shiftMap['cash_register_id'] = authReg.id;
       shiftMap['drawer_mode'] = drawerMode;
-      return await txn.insert('shifts', shiftMap);
+      final newShiftId = await txn.insert('shifts', shiftMap);
+      await CashierAccountabilityDao.resolveOrCreateActiveSessionTxn(
+        txn,
+        cashierId: shift.cashierId,
+        cashierName: shift.cashierName,
+        terminalId: cleanTerm,
+        shiftId: newShiftId,
+        cashRegisterId: authReg.id,
+      );
+      return newShiftId;
     });
   }
 
@@ -5818,10 +7257,28 @@ class DatabaseHelper {
   Future<int> insertCashFlow(CashFlowModel flow) async {
     final db = await database;
     return await db.transaction((txn) async {
-      if (flow.isOut && flow.paymentMethod == 'tunai' && flow.accountName == 'Laci Kasir') {
-        await _ensureSufficientShiftCash(txn, flow.shiftId, flow.amount);
+      final resolvedAcctId = flow.isInternalTransfer
+          ? flow.accountabilitySessionId
+          : await _resolveOpenAccountabilityIdTxn(
+              txn,
+              requestedId: flow.accountabilitySessionId,
+              cashierId: flow.cashierId,
+            );
+      if (flow.isOut &&
+          flow.isApprovedOrLegacy &&
+          flow.paymentMethod == 'tunai' &&
+          flow.accountName == 'Laci Kasir') {
+        await _ensureSufficientShiftCash(
+          txn,
+          flow.shiftId,
+          flow.amount,
+          accountabilitySessionId: resolvedAcctId,
+        );
       }
       final flowMap = flow.toMap();
+      if (resolvedAcctId != null) {
+        flowMap['accountability_session_id'] = resolvedAcctId;
+      }
       if (flow.shiftId != null) {
         final sRows = await txn.query(
           'shifts',
@@ -5840,7 +7297,10 @@ class DatabaseHelper {
         }
       }
       final id = await txn.insert('cash_flows', flowMap);
-      if (flow.shiftId != null && flow.paymentMethod == 'tunai' && flow.accountName == 'Laci Kasir') {
+      if (flow.shiftId != null &&
+          flow.isApprovedOrLegacy &&
+          flow.paymentMethod == 'tunai' &&
+          flow.accountName == 'Laci Kasir') {
         if (flow.isIn) {
           await txn.rawUpdate(
             'UPDATE shifts SET total_cash_in = total_cash_in + ? WHERE id = ?',
@@ -5852,6 +7312,11 @@ class DatabaseHelper {
             [flow.amount, flow.shiftId],
           );
         }
+      }
+      if (resolvedAcctId != null &&
+          !flow.isInternalTransfer &&
+          flow.paymentMethod == 'tunai') {
+        await CashierAccountabilityDao.recalculateSessionTotalsTxn(txn, resolvedAcctId);
       }
       return id;
     });
@@ -5884,21 +7349,28 @@ class DatabaseHelper {
     final startIso = startBoundary.toIso8601String();
     final endIso = endBoundary.toIso8601String();
 
-    // Opening cash balance prior to startBoundary (from shifts starting cash + cash sales + cash_in - cash_out - cash_returns)
+    // Opening cash balance prior to startBoundary (from shifts starting cash + cash sales + cash_in - cash_out)
     final prevShiftStartRes = await db.rawQuery(
       'SELECT COALESCE(SUM(starting_cash), 0) as s FROM shifts WHERE start_time < ?',
       [startIso],
     );
-    final prevSalesCashRes = await db.rawQuery(
-      "SELECT COALESCE(SUM(MAX(0, grand_total - COALESCE(credit_used, 0))), 0) as s FROM transactions WHERE status != 'voided' AND payment_method = 'tunai' AND date < ?",
-      [startIso],
-    );
+    final prevSalesCashRes = await db.rawQuery('''
+      SELECT COALESCE(SUM(
+        CASE
+          WHEN payment_method = 'tunai' AND COALESCE(cash_amount, 0) = 0 AND COALESCE(payment_breakdown_json, '') = ''
+            THEN MAX(0, grand_total - COALESCE(credit_used, 0))
+          ELSE COALESCE(cash_amount, 0)
+        END
+      ), 0) as s
+      FROM transactions
+      WHERE status != 'voided' AND date < ?
+    ''', [startIso]);
     final prevCashInRes = await db.rawQuery(
-      "SELECT COALESCE(SUM(amount), 0) as s FROM cash_flows WHERE type = 'in' AND payment_method = 'tunai' AND date < ?",
+      "SELECT COALESCE(SUM(amount), 0) as s FROM cash_flows WHERE type = 'in' AND payment_method = 'tunai' AND COALESCE(approval_status, 'legacy_pre_v9') IN ('approved', 'legacy_pre_v9') AND date < ?",
       [startIso],
     );
     final prevCashOutRes = await db.rawQuery(
-      "SELECT COALESCE(SUM(amount), 0) as s FROM cash_flows WHERE type = 'out' AND payment_method = 'tunai' AND date < ?",
+      "SELECT COALESCE(SUM(amount), 0) as s FROM cash_flows WHERE type = 'out' AND payment_method = 'tunai' AND COALESCE(approval_status, 'legacy_pre_v9') IN ('approved', 'legacy_pre_v9') AND date < ?",
       [startIso],
     );
 
@@ -5946,14 +7418,17 @@ class DatabaseHelper {
     double totalSalesNonCash = 0.0;
     for (final row in txInRange) {
       final t = TransactionModel.fromMap(row);
-      final netCashOrBank = (t.grandTotal - t.creditUsed).clamp(0.0, t.grandTotal);
-      if (t.paymentMethod == 'tunai' && netCashOrBank > 0) {
-        totalSalesCash += netCashOrBank;
+      final cashPart = t.netCashCollected;
+      final qrisPart = t.effectiveQrisAmount;
+      final transferPart = t.effectiveTransferAmount;
+      final mixNoteSuffix = t.paymentMethod == 'campuran' ? ' [Campuran]' : '';
+      if (cashPart > 0.001) {
+        totalSalesCash += cashPart;
         entries.add({
           'date': t.date,
           'type': 'in',
-          'category': 'Penjualan Tunai',
-          'amount': netCashOrBank,
+          'category': 'Penjualan Tunai$mixNoteSuffix',
+          'amount': cashPart,
           'paymentMethod': 'tunai',
           'accountName': 'Laci Kasir',
           'sourceType': 'penjualan',
@@ -5963,21 +7438,41 @@ class DatabaseHelper {
               ? 'Nota #${t.invoiceNumber} (${t.customerName}) - Potong Kredit Rp ${t.creditUsed.toInt()}'
               : 'Nota #${t.invoiceNumber} (${t.customerName})',
           'isInternalTransfer': false,
+          'approvalStatus': CashFlowApprovalStatus.approved,
         });
-      } else if ((t.paymentMethod == 'qris' || t.paymentMethod == 'transfer') && netCashOrBank > 0) {
-        totalSalesNonCash += netCashOrBank;
+      }
+      if (qrisPart > 0.001) {
+        totalSalesNonCash += qrisPart;
         entries.add({
           'date': t.date,
           'type': 'in',
-          'category': 'Penjualan ${t.paymentMethod.toUpperCase()}',
-          'amount': netCashOrBank,
-          'paymentMethod': t.paymentMethod,
-          'accountName': t.paymentMethod == 'qris' ? 'QRIS' : 'Rekening Bank',
+          'category': 'Penjualan QRIS$mixNoteSuffix',
+          'amount': qrisPart,
+          'paymentMethod': 'qris',
+          'accountName': 'QRIS',
           'sourceType': 'penjualan',
           'sourceId': t.invoiceNumber,
           'cashierName': t.cashierName,
           'note': 'Nota #${t.invoiceNumber} (${t.customerName})',
           'isInternalTransfer': false,
+          'approvalStatus': CashFlowApprovalStatus.approved,
+        });
+      }
+      if (transferPart > 0.001) {
+        totalSalesNonCash += transferPart;
+        entries.add({
+          'date': t.date,
+          'type': 'in',
+          'category': 'Penjualan TRANSFER$mixNoteSuffix',
+          'amount': transferPart,
+          'paymentMethod': 'transfer',
+          'accountName': 'Rekening Bank',
+          'sourceType': 'penjualan',
+          'sourceId': t.invoiceNumber,
+          'cashierName': t.cashierName,
+          'note': 'Nota #${t.invoiceNumber} (${t.customerName})',
+          'isInternalTransfer': false,
+          'approvalStatus': CashFlowApprovalStatus.approved,
         });
       }
     }
@@ -5998,9 +7493,47 @@ class DatabaseHelper {
     double totalInternalTransfers = 0.0;
     double cashInDrawerRange = totalShiftModal + totalSalesCash;
     double cashOutDrawerRange = 0.0;
+    int unverifiedPendingExpensesCount = 0;
+    double unverifiedPendingExpensesTotal = 0.0;
 
     for (final row in cfRows) {
       final f = CashFlowModel.fromMap(row);
+      if (f.isRejected) {
+        entries.add({
+          'date': f.date,
+          'type': f.type,
+          'category': '${f.category} [DITOLAK]',
+          'amount': f.amount,
+          'paymentMethod': f.paymentMethod,
+          'accountName': f.accountName,
+          'sourceType': f.sourceType,
+          'sourceId': f.sourceId,
+          'cashierName': f.cashierName,
+          'note': f.rejectionReason.isNotEmpty ? '${f.note} (Alasan tolak: ${f.rejectionReason})' : f.note,
+          'isInternalTransfer': f.isInternalTransfer,
+          'approvalStatus': f.approvalStatus,
+        });
+        continue;
+      }
+      if (f.isPendingAdmin) {
+        unverifiedPendingExpensesCount++;
+        unverifiedPendingExpensesTotal += f.amount;
+        entries.add({
+          'date': f.date,
+          'type': f.type,
+          'category': '${f.category} [Menunggu Admin]',
+          'amount': f.amount,
+          'paymentMethod': f.paymentMethod,
+          'accountName': f.accountName,
+          'sourceType': f.sourceType,
+          'sourceId': f.sourceId,
+          'cashierName': f.cashierName,
+          'note': '${f.note} [Belum mengurangi kas resmi]'.trim(),
+          'isInternalTransfer': f.isInternalTransfer,
+          'approvalStatus': f.approvalStatus,
+        });
+        continue;
+      }
       if (f.isInternalTransfer) {
         totalInternalTransfers += f.amount;
         if (f.accountName == 'Laci Kasir' && f.paymentMethod == 'tunai') {
@@ -6051,6 +7584,7 @@ class DatabaseHelper {
         'cashierName': f.cashierName,
         'note': f.note,
         'isInternalTransfer': f.isInternalTransfer,
+        'approvalStatus': f.approvalStatus,
       });
     }
 
@@ -6077,6 +7611,8 @@ class DatabaseHelper {
       'totalInternalTransfers': totalInternalTransfers,
       'totalOperationalIn': totalOperationalIn,
       'totalOperationalOut': totalOperationalOut,
+      'unverifiedPendingExpensesCount': unverifiedPendingExpensesCount,
+      'unverifiedPendingExpensesTotal': unverifiedPendingExpensesTotal,
       'entries': entries,
     };
   }
@@ -6372,6 +7908,8 @@ class DatabaseHelper {
     double amountPaid, {
     String paymentMethod = 'tunai',
     int? shiftId,
+    int? cashierId,
+    int? accountabilitySessionId,
     String cashierName = 'Kasir',
     String note = '',
   }) async {
@@ -6388,7 +7926,12 @@ class DatabaseHelper {
       if (actualPayment <= 0) {
         throw StateError('Nominal pembayaran harus lebih dari Rp 0.');
       }
-      if (paymentMethod == 'tunai' && shiftId == null) {
+      final resolvedAcctId = await _resolveOpenAccountabilityIdTxn(
+        txn,
+        requestedId: accountabilitySessionId,
+        cashierId: cashierId,
+      );
+      if (paymentMethod == 'tunai' && shiftId == null && resolvedAcctId == null) {
         throw StateError('Buka shift kasir terlebih dahulu untuk menerima pembayaran kasbon tunai.');
       }
       final newPaid = debt.paidDebt + actualPayment;
@@ -6407,6 +7950,8 @@ class DatabaseHelper {
       await txn.insert('customer_debt_payments', {
         'debt_id': debtId,
         'customer_id': debt.customerId,
+        if (cashierId != null) 'cashier_id': cashierId,
+        if (resolvedAcctId != null) 'accountability_session_id': resolvedAcctId,
         'amount': actualPayment,
         'payment_method': paymentMethod,
         'shift_id': shiftId,
@@ -6417,6 +7962,8 @@ class DatabaseHelper {
 
       await txn.insert('cash_flows', {
         'shift_id': paymentMethod == 'tunai' ? shiftId : null,
+        if (cashierId != null) 'cashier_id': cashierId,
+        if (resolvedAcctId != null) 'accountability_session_id': resolvedAcctId,
         'type': 'in',
         'category': 'Pelunasan Kasbon',
         'amount': actualPayment,
@@ -6425,6 +7972,10 @@ class DatabaseHelper {
         'source_type': 'kasbon_bayar',
         'source_id': debt.invoiceNumber,
         'is_internal_transfer': 0,
+        'approval_status': CashFlowApprovalStatus.approved,
+        if (cashierId != null) 'approved_by': cashierId,
+        'approved_by_name': cashierName,
+        'approved_at': nowIso,
         'note': 'Pelunasan dari ${debt.customerName} (#${debt.invoiceNumber})',
         'date': nowIso,
         'cashier_name': cashierName,
@@ -6435,6 +7986,9 @@ class DatabaseHelper {
           'UPDATE shifts SET total_cash_in = total_cash_in + ? WHERE id = ?',
           [actualPayment, shiftId],
         );
+      }
+      if (resolvedAcctId != null && paymentMethod == 'tunai') {
+        await CashierAccountabilityDao.recalculateSessionTotalsTxn(txn, resolvedAcctId);
       }
     });
   }
@@ -6520,11 +8074,18 @@ class DatabaseHelper {
   Future<int> insertPurchase(
     PurchaseModel purchase, {
     int? shiftId,
+    int? cashierId,
+    int? accountabilitySessionId,
     bool updateProductCostPrice = true,
   }) async {
     final db = await database;
     final targetShiftId = shiftId ?? purchase.shiftId;
     return await db.transaction((txn) async {
+      final resolvedAcctId = await _resolveOpenAccountabilityIdTxn(
+        txn,
+        requestedId: accountabilitySessionId,
+        cashierId: cashierId,
+      );
       final paidSum = purchase.cashPaid + purchase.transferPaid + purchase.creditAmount;
       if ((paidSum - purchase.totalAmount).abs() > 0.01) {
         throw StateError(
@@ -6532,7 +8093,12 @@ class DatabaseHelper {
         );
       }
       if (purchase.cashPaid > 0) {
-        await _ensureSufficientShiftCash(txn, targetShiftId, purchase.cashPaid);
+        await _ensureSufficientShiftCash(
+          txn,
+          targetShiftId,
+          purchase.cashPaid,
+          accountabilitySessionId: resolvedAcctId,
+        );
       }
       if (purchase.transferPaid > 0 && purchase.transferAccount.trim().isEmpty) {
         throw StateError('Pilih atau isi rekening pembayaran untuk komponen transfer.');
@@ -6582,6 +8148,8 @@ class DatabaseHelper {
       if (purchase.cashPaid > 0) {
         await txn.insert('cash_flows', {
           'shift_id': targetShiftId,
+          if (cashierId != null) 'cashier_id': cashierId,
+          if (resolvedAcctId != null) 'accountability_session_id': resolvedAcctId,
           'type': 'out',
           'category': 'Pembelian Stok Tunai',
           'amount': purchase.cashPaid,
@@ -6590,19 +8158,29 @@ class DatabaseHelper {
           'source_type': 'pembelian',
           'source_id': purchase.purchaseNumber,
           'is_internal_transfer': 0,
+          'approval_status': CashFlowApprovalStatus.approved,
+          if (cashierId != null) 'approved_by': cashierId,
+          'approved_by_name': purchase.createdBy,
+          'approved_at': purchase.date.toIso8601String(),
           'note': 'Pembelian #${purchase.purchaseNumber} (${purchase.supplierName})',
           'date': purchase.date.toIso8601String(),
           'cashier_name': purchase.createdBy,
         });
-        await txn.rawUpdate(
-          'UPDATE shifts SET total_cash_out = total_cash_out + ? WHERE id = ?',
-          [purchase.cashPaid, targetShiftId],
-        );
+        if (targetShiftId != null) {
+          await txn.rawUpdate(
+            'UPDATE shifts SET total_cash_out = total_cash_out + ? WHERE id = ?',
+            [purchase.cashPaid, targetShiftId],
+          );
+        }
+        if (resolvedAcctId != null) {
+          await CashierAccountabilityDao.recalculateSessionTotalsTxn(txn, resolvedAcctId);
+        }
       }
 
       if (purchase.transferPaid > 0) {
         await txn.insert('cash_flows', {
           'shift_id': null,
+          if (cashierId != null) 'cashier_id': cashierId,
           'type': 'out',
           'category': 'Pembelian Stok Transfer',
           'amount': purchase.transferPaid,
@@ -6611,6 +8189,7 @@ class DatabaseHelper {
           'source_type': 'pembelian',
           'source_id': purchase.purchaseNumber,
           'is_internal_transfer': 0,
+          'approval_status': CashFlowApprovalStatus.approved,
           'note':
               'Transfer ke ${purchase.supplierName} (#${purchase.purchaseNumber}) Ref: ${purchase.transferRef.isEmpty ? "-" : purchase.transferRef}',
           'date': purchase.date.toIso8601String(),
@@ -6739,6 +8318,8 @@ class DatabaseHelper {
     String accountName = 'Laci Kasir',
     String referenceNumber = '',
     int? shiftId,
+    int? cashierId,
+    int? accountabilitySessionId,
     String paidBy = 'Admin',
     String note = '',
   }) async {
@@ -6753,8 +8334,19 @@ class DatabaseHelper {
       final actualPay = amount > debt.remainingDebt ? debt.remainingDebt : amount;
       if (actualPay <= 0) throw StateError('Nominal pembayaran harus lebih dari Rp 0.');
 
+      final resolvedAcctId = await _resolveOpenAccountabilityIdTxn(
+        txn,
+        requestedId: accountabilitySessionId,
+        cashierId: cashierId,
+      );
+
       if (paymentSource == 'kas_laci') {
-        await _ensureSufficientShiftCash(txn, shiftId, actualPay);
+        await _ensureSufficientShiftCash(
+          txn,
+          shiftId,
+          actualPay,
+          accountabilitySessionId: resolvedAcctId,
+        );
       }
 
       final newPaid = debt.paidDebt + actualPay;
@@ -6786,6 +8378,9 @@ class DatabaseHelper {
 
       await txn.insert('cash_flows', {
         'shift_id': paymentSource == 'kas_laci' ? shiftId : null,
+        if (cashierId != null) 'cashier_id': cashierId,
+        if (paymentSource == 'kas_laci' && resolvedAcctId != null)
+          'accountability_session_id': resolvedAcctId,
         'type': 'out',
         'category': 'Pembayaran Utang Supplier',
         'amount': actualPay,
@@ -6794,6 +8389,10 @@ class DatabaseHelper {
         'source_type': 'utang_supplier_bayar',
         'source_id': debt.purchaseNumber,
         'is_internal_transfer': 0,
+        'approval_status': CashFlowApprovalStatus.approved,
+        if (cashierId != null) 'approved_by': cashierId,
+        'approved_by_name': paidBy,
+        'approved_at': nowIso,
         'note':
             'Bayar utang ${debt.supplierName} (#${debt.purchaseNumber})${referenceNumber.isNotEmpty ? " Ref: $referenceNumber" : ""}',
         'date': nowIso,
@@ -6806,39 +8405,1425 @@ class DatabaseHelper {
           [actualPay, shiftId],
         );
       }
+      if (paymentSource == 'kas_laci' && resolvedAcctId != null) {
+        await CashierAccountabilityDao.recalculateSessionTotalsTxn(txn, resolvedAcctId);
+      }
     });
   }
 
-  // ================= WAREHOUSE DOCS & STOCK OPNAME =================
-  Future<int> insertWarehouseDoc(WarehouseDocModel doc) async {
+  // ================= WAREHOUSE DOCS, BRANCH TRANSFERS & STOCK OPNAME =================
+  Future<int> insertWarehouseDoc(
+    WarehouseDocModel doc, {
+    int? userId,
+    String? userName,
+    String userRole = 'Kasir',
+  }) async {
     final db = await database;
-    return await db.insert('warehouse_docs', doc.toMap());
+    return await db.transaction((txn) async {
+      final dup = await txn.query(
+        'warehouse_docs',
+        columns: ['id'],
+        where: 'LOWER(TRIM(doc_number)) = LOWER(TRIM(?))',
+        whereArgs: [doc.docNumber],
+        limit: 1,
+      );
+      if (dup.isNotEmpty) {
+        throw StateError('Nomor dokumen "${doc.docNumber}" sudah terdaftar.');
+      }
+
+      final now = DateTime.now();
+      final map = doc.toMap();
+      if (userId != null && doc.createdById == null) {
+        map['created_by_id'] = userId;
+      }
+      if ((userName ?? '').isNotEmpty && doc.createdByName.isEmpty) {
+        map['created_by_name'] = userName;
+      }
+      if (doc.status == 'dikirim' && map['sent_at'] == null) {
+        map['sent_at'] = now.toIso8601String();
+      } else if (doc.status == 'selesai' && map['completed_at'] == null) {
+        map['completed_at'] = now.toIso8601String();
+      }
+
+      final id = await txn.insert('warehouse_docs', map);
+      await txn.insert('audit_logs', {
+        'timestamp': now.toIso8601String(),
+        'user_id': userId ?? doc.createdById ?? 1,
+        'user_name': (userName ?? '').isNotEmpty
+            ? userName!
+            : (doc.createdByName.isNotEmpty ? doc.createdByName : 'Admin'),
+        'user_role': userRole,
+        'action_type': 'surat_jalan',
+        'module': 'Inventori',
+        'object_id': doc.docNumber,
+        'before_value': '',
+        'after_value': jsonEncode({
+          'doc_type': doc.docType,
+          'status': doc.status,
+          'invoice_number': doc.invoiceNumber,
+          'recipient_name': doc.recipientName,
+        }),
+        'details':
+            'Buat ${doc.docType == 'ambil_gudang' ? 'Surat Ambil (Legacy)' : 'Surat Jalan'} ${doc.docNumber}'
+            '${doc.invoiceNumber.isNotEmpty ? ' [Nota ${doc.invoiceNumber}]' : ''} '
+            'tujuan ${doc.recipientName}',
+      });
+      return id;
+    });
   }
 
-  Future<void> updateWarehouseDoc(WarehouseDocModel doc) async {
+  Future<void> updateWarehouseDoc(
+    WarehouseDocModel doc, {
+    int? userId,
+    String? userName,
+    String userRole = 'Admin',
+  }) async {
     final db = await database;
-    await db.update(
-      'warehouse_docs',
-      doc.toMap(),
-      where: 'id = ?',
-      whereArgs: [doc.id],
-    );
+    if (doc.id == null) {
+      throw ArgumentError('ID dokumen surat jalan wajib diisi saat memperbarui.');
+    }
+    await db.transaction((txn) async {
+      final existingRows = await txn.query(
+        'warehouse_docs',
+        where: 'id = ?',
+        whereArgs: [doc.id],
+        limit: 1,
+      );
+      if (existingRows.isEmpty) {
+        throw StateError('Dokumen surat jalan tidak ditemukan.');
+      }
+      final existing = WarehouseDocModel.fromMap(existingRows.first);
+      if (existing.isLocked) {
+        throw StateError(
+          'Dokumen ${existing.docNumber} berstatus "${existing.status}" dan terkunci dari perubahan.',
+        );
+      }
+
+      final dup = await txn.query(
+        'warehouse_docs',
+        columns: ['id'],
+        where: 'LOWER(TRIM(doc_number)) = LOWER(TRIM(?)) AND id != ?',
+        whereArgs: [doc.docNumber, doc.id],
+        limit: 1,
+      );
+      if (dup.isNotEmpty) {
+        throw StateError('Nomor dokumen "${doc.docNumber}" sudah digunakan dokumen lain.');
+      }
+
+      final now = DateTime.now();
+      final map = doc.toMap();
+      if (doc.status == 'dikirim' && map['sent_at'] == null) {
+        map['sent_at'] = now.toIso8601String();
+      } else if (doc.status == 'selesai' && map['completed_at'] == null) {
+        map['completed_at'] = now.toIso8601String();
+      }
+
+      await txn.update(
+        'warehouse_docs',
+        map,
+        where: 'id = ?',
+        whereArgs: [doc.id],
+      );
+
+      await txn.insert('audit_logs', {
+        'timestamp': now.toIso8601String(),
+        'user_id': userId ?? 1,
+        'user_name': userName ?? 'Admin',
+        'user_role': userRole,
+        'action_type': 'surat_jalan',
+        'module': 'Inventori',
+        'object_id': doc.docNumber,
+        'before_value': jsonEncode({
+          'recipient_name': existing.recipientName,
+          'status': existing.status,
+          'invoice_number': existing.invoiceNumber,
+        }),
+        'after_value': jsonEncode({
+          'recipient_name': doc.recipientName,
+          'status': doc.status,
+          'invoice_number': doc.invoiceNumber,
+        }),
+        'details': 'Perbarui Surat Jalan ${doc.docNumber} (status: ${doc.status})',
+      });
+    });
   }
 
-  Future<void> updateWarehouseDocStatus(int docId, String status) async {
+  Future<void> updateWarehouseDocStatus(
+    int docId,
+    String status, {
+    int? userId,
+    String? userName,
+    String userRole = 'Kasir',
+  }) async {
     final db = await database;
-    await db.update(
-      'warehouse_docs',
-      {'status': status},
-      where: 'id = ?',
-      whereArgs: [docId],
-    );
+    await db.transaction((txn) async {
+      final rows = await txn.query(
+        'warehouse_docs',
+        where: 'id = ?',
+        whereArgs: [docId],
+        limit: 1,
+      );
+      if (rows.isEmpty) {
+        throw StateError('Dokumen surat jalan tidak ditemukan.');
+      }
+      final existing = WarehouseDocModel.fromMap(rows.first);
+      if (existing.isVoided) {
+        throw StateError('Dokumen ${existing.docNumber} sudah dibatalkan.');
+      }
+      if (existing.status == 'selesai' && status != 'selesai') {
+        throw StateError('Dokumen selesai tidak dapat diubah statusnya.');
+      }
+
+      final nowIso = DateTime.now().toIso8601String();
+      final updates = <String, dynamic>{'status': status};
+      if (status == 'dikirim' && existing.sentAt == null) {
+        updates['sent_at'] = nowIso;
+      } else if (status == 'selesai' && existing.completedAt == null) {
+        updates['completed_at'] = nowIso;
+      }
+
+      await txn.update(
+        'warehouse_docs',
+        updates,
+        where: 'id = ?',
+        whereArgs: [docId],
+      );
+
+      await txn.insert('audit_logs', {
+        'timestamp': nowIso,
+        'user_id': userId ?? 1,
+        'user_name': userName ?? 'Admin',
+        'user_role': userRole,
+        'action_type': 'surat_jalan',
+        'module': 'Inventori',
+        'object_id': existing.docNumber,
+        'before_value': existing.status,
+        'after_value': status,
+        'details': 'Ubah status Surat Jalan ${existing.docNumber}: ${existing.status} -> $status',
+      });
+    });
+  }
+
+  Future<void> voidWarehouseDoc(
+    int docId, {
+    required int userId,
+    required String userName,
+    String userRole = 'Admin',
+    required String reason,
+  }) async {
+    final cleanReason = reason.trim();
+    if (cleanReason.isEmpty) {
+      throw ArgumentError('Alasan pembatalan surat jalan wajib diisi.');
+    }
+    final db = await database;
+    await db.transaction((txn) async {
+      final rows = await txn.query(
+        'warehouse_docs',
+        where: 'id = ?',
+        whereArgs: [docId],
+        limit: 1,
+      );
+      if (rows.isEmpty) {
+        throw StateError('Dokumen surat jalan tidak ditemukan.');
+      }
+      final existing = WarehouseDocModel.fromMap(rows.first);
+      if (existing.isVoided) {
+        throw StateError('Dokumen ${existing.docNumber} sudah dibatalkan sebelumnya.');
+      }
+      final nowIso = DateTime.now().toIso8601String();
+      await txn.update(
+        'warehouse_docs',
+        {
+          'status': 'dibatalkan',
+          'cancelled_at': nowIso,
+          'cancelled_by_name': userName,
+          'cancel_reason': cleanReason,
+        },
+        where: 'id = ?',
+        whereArgs: [docId],
+      );
+      await txn.insert('audit_logs', {
+        'timestamp': nowIso,
+        'user_id': userId,
+        'user_name': userName,
+        'user_role': userRole,
+        'action_type': 'surat_jalan',
+        'module': 'Inventori',
+        'object_id': existing.docNumber,
+        'before_value': existing.status,
+        'after_value': 'dibatalkan',
+        'details':
+            'Batalkan (Void) Surat Jalan ${existing.docNumber} oleh $userName: $cleanReason',
+      });
+    });
   }
 
   Future<List<WarehouseDocModel>> getWarehouseDocs() async {
     final db = await database;
-    final res = await db.query('warehouse_docs', orderBy: 'date DESC');
+    final res = await db.query('warehouse_docs', orderBy: 'date DESC, id DESC');
     return res.map((e) => WarehouseDocModel.fromMap(e)).toList();
+  }
+
+  // ================= BRANCH CONTACTS & INTER-BRANCH STOCK TRANSFERS =================
+  Future<String> _readSettingTxn(DatabaseExecutor db, String key) async {
+    final rows = await db.query(
+      'store_settings',
+      columns: ['value'],
+      where: 'key = ?',
+      whereArgs: [key],
+      limit: 1,
+    );
+    if (rows.isEmpty) return '';
+    return (rows.first['value'] ?? '').toString();
+  }
+
+  Future<List<StoreBranchModel>> getStoreBranches({bool activeOnly = true}) async {
+    final db = await database;
+    final res = await db.query(
+      'store_branches',
+      where: activeOnly ? 'is_active = 1' : null,
+      orderBy: 'branch_name ASC',
+    );
+    return res.map((e) => StoreBranchModel.fromMap(e)).toList();
+  }
+
+  Future<int> saveStoreBranch(StoreBranchModel branch) async {
+    final name = branch.branchName.trim();
+    if (name.isEmpty) {
+      throw ArgumentError('Nama toko/cabang tujuan wajib diisi.');
+    }
+    final db = await database;
+    final normalized = branch.toMap()..['branch_name'] = name;
+    if (branch.id != null) {
+      await db.update(
+        'store_branches',
+        normalized,
+        where: 'id = ?',
+        whereArgs: [branch.id],
+      );
+      return branch.id!;
+    }
+    return await db.insert('store_branches', normalized);
+  }
+
+  Future<void> deleteStoreBranch(int id) async {
+    final db = await database;
+    await db.delete('store_branches', where: 'id = ?', whereArgs: [id]);
+  }
+
+  Future<({ProductModel? product, String matchMethod})> _findProductMatchForTransferItem(
+    DatabaseExecutor db,
+    StockTransferItemModel item,
+  ) async {
+    final barcode = item.productBarcode.trim();
+    final sku = item.productSku.trim();
+    final name = item.productName.trim();
+
+    if (barcode.isNotEmpty) {
+      final rows = await db.query(
+        'products',
+        where: 'TRIM(barcode) = ?',
+        whereArgs: [barcode],
+        orderBy: 'is_active DESC, id ASC',
+        limit: 1,
+      );
+      if (rows.isNotEmpty) {
+        return (product: ProductModel.fromMap(rows.first), matchMethod: 'barcode');
+      }
+    }
+
+    if (sku.isNotEmpty) {
+      final rows = await db.query(
+        'products',
+        where: 'LOWER(TRIM(code)) = LOWER(?)',
+        whereArgs: [sku],
+        orderBy: 'is_active DESC, id ASC',
+        limit: 1,
+      );
+      if (rows.isNotEmpty) {
+        return (product: ProductModel.fromMap(rows.first), matchMethod: 'sku');
+      }
+    }
+
+    if (barcode.isEmpty && sku.isEmpty && name.isNotEmpty) {
+      final rows = await db.query(
+        'products',
+        where: 'LOWER(TRIM(name)) = LOWER(?)',
+        whereArgs: [name],
+        orderBy: 'is_active DESC, id ASC',
+        limit: 1,
+      );
+      if (rows.isNotEmpty) {
+        return (product: ProductModel.fromMap(rows.first), matchMethod: 'name');
+      }
+    }
+
+    return (product: null, matchMethod: 'new');
+  }
+
+  Future<String> _generateUniqueProductCodeTxn(
+    DatabaseExecutor db, {
+    String preferredSku = '',
+    int saltIndex = 0,
+  }) async {
+    final cleanPreferred = preferredSku.trim();
+    if (cleanPreferred.isNotEmpty) {
+      final taken = await db.query(
+        'products',
+        columns: ['id'],
+        where: 'LOWER(TRIM(code)) = LOWER(?)',
+        whereArgs: [cleanPreferred],
+        limit: 1,
+      );
+      if (taken.isEmpty) return cleanPreferred;
+    }
+
+    var attempt = 0;
+    while (true) {
+      final suffix = '${DateTime.now().millisecondsSinceEpoch % 1000000}${saltIndex + attempt}';
+      final candidate = 'TRF-$suffix';
+      final taken = await db.query(
+        'products',
+        columns: ['id'],
+        where: 'LOWER(TRIM(code)) = LOWER(?)',
+        whereArgs: [candidate],
+        limit: 1,
+      );
+      if (taken.isEmpty) return candidate;
+      attempt++;
+    }
+  }
+
+  Future<StockTransferModel> _hydrateStockTransferTxn(
+    DatabaseExecutor db,
+    Map<String, dynamic> row,
+  ) async {
+    final transfer = StockTransferModel.fromMap(row);
+    final itemRows = await db.query(
+      'stock_transfer_items',
+      where: 'transfer_id = ?',
+      whereArgs: [transfer.id],
+      orderBy: 'id ASC',
+    );
+    transfer.items = itemRows.map((e) => StockTransferItemModel.fromMap(e)).toList();
+    return transfer;
+  }
+
+  Future<List<StockTransferModel>> getStockTransfers({
+    String? transferType,
+    String? status,
+    int limit = 200,
+  }) async {
+    final db = await database;
+    final whereParts = <String>[];
+    final whereArgs = <dynamic>[];
+    if (transferType != null && transferType.isNotEmpty) {
+      whereParts.add('transfer_type = ?');
+      whereArgs.add(transferType);
+    }
+    if (status != null && status.isNotEmpty) {
+      whereParts.add('status = ?');
+      whereArgs.add(status);
+    }
+    final rows = await db.query(
+      'stock_transfers',
+      where: whereParts.isEmpty ? null : whereParts.join(' AND '),
+      whereArgs: whereArgs.isEmpty ? null : whereArgs,
+      orderBy: 'created_at DESC, id DESC',
+      limit: limit,
+    );
+    final result = <StockTransferModel>[];
+    for (final row in rows) {
+      result.add(await _hydrateStockTransferTxn(db, row));
+    }
+    return result;
+  }
+
+  Future<StockTransferModel?> getStockTransferById(int id) async {
+    final db = await database;
+    final rows = await db.query(
+      'stock_transfers',
+      where: 'id = ?',
+      whereArgs: [id],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return _hydrateStockTransferTxn(db, rows.first);
+  }
+
+  Future<StockTransferModel> sendBranchTransfer({
+    required String targetBranchName,
+    String targetBranchPhone = '',
+    String targetBranchAddress = '',
+    String driverName = '',
+    String vehicleNumber = '',
+    String note = '',
+    required List<StockTransferItemModel> items,
+    required int userId,
+    required String userName,
+    String userRole = 'Gudang',
+    String? docNumber,
+    String? transferUuid,
+    bool saveBranchContact = true,
+  }) async {
+    final cleanTarget = targetBranchName.trim();
+    if (cleanTarget.isEmpty) {
+      throw ArgumentError('Nama toko/cabang tujuan wajib diisi.');
+    }
+    if (items.isEmpty) {
+      throw ArgumentError('Minimal 1 barang wajib dipilih untuk transfer cabang.');
+    }
+
+    final db = await database;
+    final created = await db.transaction((txn) async {
+      final now = DateTime.now();
+      final uuid = (transferUuid ?? '').trim().isNotEmpty
+          ? transferUuid!.trim()
+          : const Uuid().v4();
+      final stamp =
+          '${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}-'
+          '${now.hour.toString().padLeft(2, '0')}${now.minute.toString().padLeft(2, '0')}${now.second.toString().padLeft(2, '0')}';
+      var finalDocNo = (docNumber ?? '').trim().isNotEmpty
+          ? docNumber!.trim()
+          : 'TRF-OUT-$stamp';
+
+      final dupDoc = await txn.query(
+        'stock_transfers',
+        columns: ['id'],
+        where: 'doc_number = ?',
+        whereArgs: [finalDocNo],
+        limit: 1,
+      );
+      if (dupDoc.isNotEmpty) {
+        finalDocNo = '$finalDocNo-${now.millisecond.toString().padLeft(3, '0')}';
+      }
+
+      final sourceName = await _readSettingTxn(txn, 'store_name');
+      final sourcePhone = await _readSettingTxn(txn, 'store_phone');
+
+      if (saveBranchContact) {
+        final existingBranch = await txn.query(
+          'store_branches',
+          columns: ['id'],
+          where: 'LOWER(TRIM(branch_name)) = LOWER(?)',
+          whereArgs: [cleanTarget],
+          limit: 1,
+        );
+        if (existingBranch.isEmpty) {
+          await txn.insert('store_branches', {
+            'branch_code': '',
+            'branch_name': cleanTarget,
+            'phone': targetBranchPhone.trim(),
+            'address': targetBranchAddress.trim(),
+            'is_active': 1,
+            'created_at': now.toIso8601String(),
+          });
+        }
+      }
+
+      final normalizedItems = <StockTransferItemModel>[];
+      for (final rawItem in items) {
+        if (rawItem.productId == null) {
+          throw ArgumentError('Produk "${rawItem.productName}" harus berasal dari katalog.');
+        }
+        if (rawItem.qtySent <= 0 || rawItem.conversionFactor <= 0) {
+          throw ArgumentError('Jumlah & faktor konversi "${rawItem.productName}" harus > 0.');
+        }
+
+        final pRows = await txn.query(
+          'products',
+          where: 'id = ?',
+          whereArgs: [rawItem.productId],
+          limit: 1,
+        );
+        if (pRows.isEmpty) {
+          throw StateError('Produk "${rawItem.productName}" tidak ditemukan di database.');
+        }
+        final prod = ProductModel.fromMap(pRows.first);
+        if (!prod.managesStock) {
+          throw StateError(
+            'Item "${prod.name}" adalah jasa/non-stok dan tidak dapat dikirim lewat transfer cabang.',
+          );
+        }
+
+        final baseQty = rawItem.qtySent * rawItem.conversionFactor;
+        if (prod.stock + 1e-6 < baseQty) {
+          throw StateError(
+            'Stok "${prod.name}" tidak mencukupi (tersedia: ${prod.stock} ${prod.baseUnit}, dikirim: $baseQty ${prod.baseUnit}).',
+          );
+        }
+
+        normalizedItems.add(
+          rawItem.copyWith(
+            productId: prod.id,
+            productSku: prod.code,
+            productBarcode: prod.barcode,
+            productName: prod.name,
+            category: prod.category,
+            baseUnit: prod.baseUnit,
+            costPrice: prod.costPrice,
+            sellingPrice: prod.sellingPrice,
+          ),
+        );
+      }
+
+      final draftTransfer = StockTransferModel(
+        transferUuid: uuid,
+        docNumber: finalDocNo,
+        transferType: TransferTypes.transferOut,
+        sourceBranchName: sourceName.isNotEmpty ? sourceName : 'Toko Pengirim',
+        sourceBranchPhone: sourcePhone,
+        targetBranchName: cleanTarget,
+        targetBranchPhone: targetBranchPhone.trim(),
+        targetBranchAddress: targetBranchAddress.trim(),
+        driverName: driverName.trim(),
+        vehicleNumber: vehicleNumber.trim(),
+        status: TransferStatuses.sent,
+        note: note.trim(),
+        createdById: userId,
+        createdByName: userName,
+        sentById: userId,
+        sentByName: userName,
+        createdAt: now,
+        sentAt: now,
+        items: normalizedItems,
+      );
+
+      final packetChecksum = TransferPacketService.computePayloadChecksum(
+        TransferOutPacketData.fromTransfer(draftTransfer).toPayloadWithoutChecksum(),
+      );
+
+      final transferMap = draftTransfer.toMap()..['packet_checksum'] = packetChecksum;
+      final transferId = await txn.insert('stock_transfers', transferMap);
+
+      final insertedItems = <StockTransferItemModel>[];
+      for (final item in normalizedItems) {
+        final itemRow = item.copyWith(transferId: transferId);
+        final itemId = await txn.insert('stock_transfer_items', itemRow.toMap());
+        insertedItems.add(itemRow.copyWith(id: itemId));
+
+        await _recordStockMovement(
+          txn,
+          productId: item.productId!,
+          movementType: MovementTypes.transferOut,
+          bucket: 'sellable',
+          qtyDelta: -item.baseQtySent,
+          referenceType: 'stock_transfer',
+          referenceId: transferId,
+          referenceNumber: finalDocNo,
+          userId: userId,
+          userName: userName,
+          note: 'Kirim ke $cleanTarget (${item.qtySent} ${item.unitName})',
+          enforceNonNegative: true,
+        );
+      }
+
+      await txn.insert('audit_logs', {
+        'timestamp': now.toIso8601String(),
+        'user_id': userId,
+        'user_name': userName,
+        'user_role': userRole,
+        'action_type': 'transfer_kirim',
+        'module': 'Inventori',
+        'object_id': finalDocNo,
+        'before_value': '',
+        'after_value': jsonEncode({
+          'transfer_uuid': uuid,
+          'target_branch': cleanTarget,
+          'items_count': insertedItems.length,
+          'checksum': packetChecksum,
+        }),
+        'details':
+            'Kirim stok ke cabang "$cleanTarget" ($finalDocNo, ${insertedItems.length} item)',
+      });
+
+      return StockTransferModel.fromMap({
+        ...transferMap,
+        'id': transferId,
+      })..items = insertedItems;
+    });
+
+    onMultiDeviceEvent?.call('stock_updated', {
+      'source': 'transfer_out',
+      'doc_number': created.docNumber,
+    });
+    return created;
+  }
+
+  Future<TransferReceivePreview> previewBranchTransferReceipt(
+    TransferOutPacketData packet,
+  ) async {
+    final db = await database;
+
+    final existingIn = await db.query(
+      'stock_transfers',
+      columns: ['doc_number'],
+      where: "transfer_uuid = ? AND transfer_type = ? AND status != 'dibatalkan'",
+      whereArgs: [packet.transferUuid, TransferTypes.transferIn],
+      limit: 1,
+    );
+
+    final ownOut = await db.query(
+      'stock_transfers',
+      columns: ['doc_number'],
+      where: "transfer_uuid = ? AND transfer_type = ? AND status != 'dibatalkan'",
+      whereArgs: [packet.transferUuid, TransferTypes.transferOut],
+      limit: 1,
+    );
+
+    final previewItems = <TransferReceiveItemPreview>[];
+    for (final packetItem in packet.items) {
+      final match = await _findProductMatchForTransferItem(db, packetItem);
+      final localProd = match.product;
+      final willCreate = localProd == null;
+      final currentCost = localProd?.costPrice ?? 0.0;
+      final newCost = packetItem.costPrice;
+      final willUpdateCost =
+          localProd != null && newCost > 0 && (currentCost - newCost).abs() > 0.01;
+
+      previewItems.add(
+        TransferReceiveItemPreview(
+          packetItem: packetItem,
+          localProduct: localProd,
+          matchMethod: match.matchMethod,
+          willCreateProduct: willCreate,
+          willUpdateCostPrice: willUpdateCost,
+          currentCostPrice: currentCost,
+          newCostPrice: newCost > 0 ? newCost : currentCost,
+          previousStock: localProd?.stock ?? 0.0,
+        ),
+      );
+    }
+
+    return TransferReceivePreview(
+      packet: packet,
+      alreadyReceived: existingIn.isNotEmpty,
+      existingReceiveDocNumber: existingIn.isNotEmpty
+          ? (existingIn.first['doc_number'] ?? '').toString()
+          : '',
+      isOwnOutgoingTransfer: ownOut.isNotEmpty,
+      items: previewItems,
+    );
+  }
+
+  Future<StockTransferModel> receiveBranchTransferFromPacket({
+    required TransferOutPacketData packet,
+    required List<StockTransferItemModel> receivedItems,
+    required int userId,
+    required String userName,
+    String userRole = 'Gudang',
+    String discrepancyNote = '',
+    String note = '',
+  }) async {
+    if (receivedItems.isEmpty) {
+      throw ArgumentError('Daftar barang penerimaan tidak boleh kosong.');
+    }
+
+    final db = await database;
+    bool catalogMutated = false;
+
+    final received = await db.transaction((txn) async {
+      final ownOut = await txn.query(
+        'stock_transfers',
+        columns: ['doc_number'],
+        where: "transfer_uuid = ? AND transfer_type = ? AND status != 'dibatalkan'",
+        whereArgs: [packet.transferUuid, TransferTypes.transferOut],
+        limit: 1,
+      );
+      if (ownOut.isNotEmpty) {
+        throw StateError(
+          'Paket ${packet.docNumber} dibuat oleh toko ini sendiri (${ownOut.first['doc_number']}). '
+          'Gunakan "Batalkan (Void)" jika batal kirim, atau scan Bukti Terima (ACK) dari toko tujuan.',
+        );
+      }
+
+      final dupIn = await txn.query(
+        'stock_transfers',
+        columns: ['doc_number'],
+        where: "transfer_uuid = ? AND transfer_type = ? AND status != 'dibatalkan'",
+        whereArgs: [packet.transferUuid, TransferTypes.transferIn],
+        limit: 1,
+      );
+      if (dupIn.isNotEmpty) {
+        throw StateError(
+          'Paket ${packet.docNumber} sudah pernah diterima sebelumnya sebagai ${dupIn.first['doc_number']}.',
+        );
+      }
+
+      final now = DateTime.now();
+      final stamp =
+          '${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}-'
+          '${now.hour.toString().padLeft(2, '0')}${now.minute.toString().padLeft(2, '0')}${now.second.toString().padLeft(2, '0')}';
+      var receiveDocNo = 'TRF-IN-$stamp';
+      final dupDoc = await txn.query(
+        'stock_transfers',
+        columns: ['id'],
+        where: 'doc_number = ?',
+        whereArgs: [receiveDocNo],
+        limit: 1,
+      );
+      if (dupDoc.isNotEmpty) {
+        receiveDocNo = '$receiveDocNo-${now.millisecond.toString().padLeft(3, '0')}';
+      }
+
+      final localStoreName = await _readSettingTxn(txn, 'store_name');
+      final hasDiscrepancy = receivedItems.any(
+        (i) => i.qtyDamaged > 0.0001 || i.qtyMissing > 0.0001,
+      );
+      final finalStatus = hasDiscrepancy
+          ? TransferStatuses.partialReceived
+          : TransferStatuses.received;
+
+      final headerMap = StockTransferModel(
+        transferUuid: packet.transferUuid,
+        docNumber: receiveDocNo,
+        transferType: TransferTypes.transferIn,
+        sourceBranchName: packet.sourceBranchName,
+        sourceBranchPhone: packet.sourceBranchPhone,
+        targetBranchName:
+            localStoreName.isNotEmpty ? localStoreName : packet.targetBranchName,
+        targetBranchPhone: packet.targetBranchPhone,
+        targetBranchAddress: packet.targetBranchAddress,
+        driverName: packet.driverName,
+        vehicleNumber: packet.vehicleNumber,
+        status: finalStatus,
+        packetChecksum: packet.checksum,
+        ackApplied: true,
+        discrepancyNote: discrepancyNote.trim(),
+        note: note.trim().isNotEmpty ? note.trim() : packet.note,
+        createdById: userId,
+        createdByName: userName,
+        sentByName: packet.sentByName,
+        receivedById: userId,
+        receivedByName: userName,
+        createdAt: now,
+        sentAt: packet.sentAt,
+        receivedAt: now,
+      ).toMap();
+
+      final transferId = await txn.insert('stock_transfers', headerMap);
+
+      final beforeHppDiffs = <Map<String, dynamic>>[];
+      final afterHppDiffs = <Map<String, dynamic>>[];
+      final autoCreatedProducts = <String>[];
+      final insertedItems = <StockTransferItemModel>[];
+
+      for (var i = 0; i < receivedItems.length; i++) {
+        final item = receivedItems[i];
+        if (item.qtyReceivedGood < 0 || item.qtyDamaged < 0 || item.qtyMissing < 0) {
+          throw ArgumentError('Jumlah diterima/rusak/hilang tidak boleh negatif.');
+        }
+        if (item.conversionFactor <= 0) {
+          throw ArgumentError('Faktor konversi satuan "${item.productName}" harus > 0.');
+        }
+        if (item.qtyReceivedGood + item.qtyDamaged + item.qtyMissing <= 0.0001) {
+          throw ArgumentError(
+            'Item "${item.productName}" harus memiliki jumlah diterima, rusak, atau hilang > 0.',
+          );
+        }
+
+        final match = await _findProductMatchForTransferItem(txn, item);
+        var localProd = match.product;
+        int localProductId;
+
+        if (localProd == null) {
+          catalogMutated = true;
+          final finalCode = await _generateUniqueProductCodeTxn(
+            txn,
+            preferredSku: item.productSku,
+            saltIndex: i,
+          );
+          final baseUnit = item.baseUnit.trim().isNotEmpty
+              ? item.baseUnit.trim()
+              : item.unitName.trim();
+          final initCost = item.costPrice > 0 ? item.costPrice : 0.0;
+          final initSell = item.sellingPrice > 0
+              ? item.sellingPrice
+              : (initCost > 0 ? initCost : 0.0);
+
+          final cleanBarcode = item.productBarcode.trim();
+          var barcodeToSave = cleanBarcode;
+          if (barcodeToSave.isNotEmpty) {
+            final bcTaken = await txn.query(
+              'products',
+              columns: ['id'],
+              where: 'TRIM(barcode) = ?',
+              whereArgs: [barcodeToSave],
+              limit: 1,
+            );
+            if (bcTaken.isNotEmpty) barcodeToSave = '';
+          }
+
+          localProductId = await txn.insert('products', {
+            'code': finalCode,
+            'name': item.productName.trim(),
+            'category': item.category.trim().isNotEmpty ? item.category.trim() : 'Umum',
+            'barcode': barcodeToSave,
+            'is_service': 0,
+            'track_stock': 1,
+            'base_unit': baseUnit,
+            'cost_price': initCost,
+            'selling_price': initSell,
+            'stock': 0.0,
+            'quarantine_stock': 0.0,
+            'damaged_stock': 0.0,
+            'min_stock_alert': 5.0,
+            'is_active': 1,
+            'updated_at': now.toIso8601String(),
+            'sync_version': 1,
+          });
+
+          if (item.conversionFactor > 1.0001 ||
+              item.unitName.trim().toLowerCase() != baseUnit.toLowerCase()) {
+            await txn.insert('product_units', {
+              'product_id': localProductId,
+              'unit_name': item.unitName.trim(),
+              'conversion_factor': item.conversionFactor,
+              'selling_price': initSell * item.conversionFactor,
+              'barcode': '',
+            });
+          }
+
+          final createdRows = await txn.query(
+            'products',
+            where: 'id = ?',
+            whereArgs: [localProductId],
+            limit: 1,
+          );
+          localProd = ProductModel.fromMap(createdRows.first);
+          autoCreatedProducts.add('${localProd.name} (${localProd.code})');
+          await bumpSyncVersionTxn(txn, productId: localProductId);
+        } else {
+          localProductId = localProd.id!;
+          final productUpdates = <String, dynamic>{};
+
+          if (!localProd.isActive) {
+            productUpdates['is_active'] = 1;
+          }
+          if (item.costPrice > 0 && (localProd.costPrice - item.costPrice).abs() > 0.01) {
+            beforeHppDiffs.add({
+              'sku': localProd.code,
+              'name': localProd.name,
+              'cost_price': localProd.costPrice,
+            });
+            afterHppDiffs.add({
+              'sku': localProd.code,
+              'name': localProd.name,
+              'cost_price': item.costPrice,
+            });
+            productUpdates['cost_price'] = item.costPrice;
+            catalogMutated = true;
+          }
+
+          if (item.conversionFactor > 1.0001) {
+            final unitRows = await txn.query(
+              'product_units',
+              columns: ['id'],
+              where: 'product_id = ? AND LOWER(TRIM(unit_name)) = LOWER(TRIM(?))',
+              whereArgs: [localProductId, item.unitName],
+              limit: 1,
+            );
+            if (unitRows.isEmpty) {
+              await txn.insert('product_units', {
+                'product_id': localProductId,
+                'unit_name': item.unitName.trim(),
+                'conversion_factor': item.conversionFactor,
+                'selling_price': (item.sellingPrice > 0
+                        ? item.sellingPrice
+                        : localProd.sellingPrice) *
+                    item.conversionFactor,
+                'barcode': '',
+              });
+              catalogMutated = true;
+            }
+          }
+
+          if (productUpdates.isNotEmpty) {
+            await txn.update(
+              'products',
+              productUpdates,
+              where: 'id = ?',
+              whereArgs: [localProductId],
+            );
+            await bumpSyncVersionTxn(txn, productId: localProductId);
+          }
+        }
+
+        final storedItem = item.copyWith(
+          transferId: transferId,
+          productId: localProductId,
+          productSku: localProd.code,
+          productBarcode:
+              localProd.barcode.isNotEmpty ? localProd.barcode : item.productBarcode,
+          baseUnit: localProd.baseUnit,
+        );
+        final itemId = await txn.insert('stock_transfer_items', storedItem.toMap());
+        insertedItems.add(storedItem.copyWith(id: itemId));
+
+        if (storedItem.baseQtyReceivedGood > 0.0001) {
+          await _recordStockMovement(
+            txn,
+            productId: localProductId,
+            movementType: MovementTypes.transferIn,
+            bucket: 'sellable',
+            qtyDelta: storedItem.baseQtyReceivedGood,
+            referenceType: 'stock_transfer',
+            referenceId: transferId,
+            referenceNumber: receiveDocNo,
+            userId: userId,
+            userName: userName,
+            note:
+                'Terima bagus dari ${packet.sourceBranchName} (${packet.docNumber}: ${storedItem.qtyReceivedGood} ${storedItem.unitName})',
+            enforceNonNegative: false,
+          );
+        }
+
+        if (storedItem.baseQtyDamaged > 0.0001) {
+          await _recordStockMovement(
+            txn,
+            productId: localProductId,
+            movementType: MovementTypes.damagedIn,
+            bucket: 'damaged',
+            qtyDelta: storedItem.baseQtyDamaged,
+            referenceType: 'stock_transfer',
+            referenceId: transferId,
+            referenceNumber: receiveDocNo,
+            userId: userId,
+            userName: userName,
+            note:
+                'Terima rusak dari ${packet.sourceBranchName} (${packet.docNumber}: ${storedItem.qtyDamaged} ${storedItem.unitName})',
+            enforceNonNegative: false,
+          );
+        }
+      }
+
+      await txn.insert('audit_logs', {
+        'timestamp': now.toIso8601String(),
+        'user_id': userId,
+        'user_name': userName,
+        'user_role': userRole,
+        'action_type': 'transfer_terima',
+        'module': 'Inventori',
+        'object_id': receiveDocNo,
+        'before_value': jsonEncode({
+          'source_doc': packet.docNumber,
+          'hpp_before': beforeHppDiffs,
+        }),
+        'after_value': jsonEncode({
+          'status': finalStatus,
+          'hpp_after': afterHppDiffs,
+          'auto_created_products': autoCreatedProducts,
+        }),
+        'details':
+            'Terima transfer dari "${packet.sourceBranchName}" (${packet.docNumber} -> $receiveDocNo)'
+            '${afterHppDiffs.isNotEmpty ? ' | Auto-update HPP ${afterHppDiffs.length} produk' : ''}'
+            '${autoCreatedProducts.isNotEmpty ? ' | Produk baru ${autoCreatedProducts.length}' : ''}',
+      });
+
+      return StockTransferModel.fromMap({
+        ...headerMap,
+        'id': transferId,
+      })..items = insertedItems;
+    });
+
+    if (catalogMutated) {
+      onMultiDeviceEvent?.call('catalog_changed', {
+        'source': 'transfer_in',
+        'doc_number': received.docNumber,
+      });
+    }
+    onMultiDeviceEvent?.call('stock_updated', {
+      'source': 'transfer_in',
+      'doc_number': received.docNumber,
+    });
+    return received;
+  }
+
+  Future<StockTransferModel> applyTransferAckPacket(
+    TransferAckPacketData ack, {
+    int userId = 1,
+    String userName = 'Admin',
+    String userRole = 'Admin',
+  }) async {
+    final db = await database;
+    return await db.transaction((txn) async {
+      final rows = await txn.query(
+        'stock_transfers',
+        where: 'transfer_uuid = ? AND transfer_type = ?',
+        whereArgs: [ack.transferUuid, TransferTypes.transferOut],
+        limit: 1,
+      );
+      if (rows.isEmpty) {
+        throw StateError(
+          'Dokumen Kirim Cabang dengan UUID ${ack.transferUuid} tidak ditemukan di toko ini.',
+        );
+      }
+      final existing = await _hydrateStockTransferTxn(txn, rows.first);
+      if (existing.isVoided) {
+        throw StateError(
+          'Dokumen ${existing.docNumber} sudah dibatalkan (void), tidak bisa dikonfirmasi.',
+        );
+      }
+      if (existing.ackApplied) {
+        throw StateError(
+          'Bukti terima untuk dokumen ${existing.docNumber} sudah pernah diterapkan.',
+        );
+      }
+
+      for (var i = 0; i < existing.items.length; i++) {
+        final localItem = existing.items[i];
+        TransferAckItemData? matchedAck;
+        for (final cand in ack.items) {
+          final skuMatch = localItem.productSku.isNotEmpty &&
+              cand.productSku.trim().toLowerCase() ==
+                  localItem.productSku.trim().toLowerCase();
+          final bcMatch = localItem.productBarcode.isNotEmpty &&
+              cand.productBarcode.trim() == localItem.productBarcode.trim();
+          final nameMatch = cand.productName.trim().toLowerCase() ==
+                  localItem.productName.trim().toLowerCase() &&
+              cand.unitName.trim().toLowerCase() ==
+                  localItem.unitName.trim().toLowerCase();
+          if (skuMatch || bcMatch || nameMatch) {
+            matchedAck = cand;
+            break;
+          }
+        }
+        matchedAck ??= i < ack.items.length ? ack.items[i] : null;
+        if (matchedAck != null && localItem.id != null) {
+          await txn.update(
+            'stock_transfer_items',
+            {
+              'qty_received_good': matchedAck.qtyReceivedGood,
+              'qty_damaged': matchedAck.qtyDamaged,
+              'qty_missing': matchedAck.qtyMissing,
+              'item_note': matchedAck.itemNote,
+            },
+            where: 'id = ?',
+            whereArgs: [localItem.id],
+          );
+        }
+      }
+
+      final hasIssue = ack.items.any(
+        (e) => e.qtyDamaged > 0.0001 || e.qtyMissing > 0.0001,
+      );
+      final newStatus =
+          hasIssue ? TransferStatuses.partialReceived : TransferStatuses.received;
+      final nowIso = DateTime.now().toIso8601String();
+
+      await txn.update(
+        'stock_transfers',
+        {
+          'status': newStatus,
+          'ack_applied': 1,
+          'received_by_name': ack.receivedByName,
+          'received_at': ack.receivedAt.toIso8601String(),
+          'discrepancy_note': ack.discrepancyNote,
+        },
+        where: 'id = ?',
+        whereArgs: [existing.id],
+      );
+
+      await txn.insert('audit_logs', {
+        'timestamp': nowIso,
+        'user_id': userId,
+        'user_name': userName,
+        'user_role': userRole,
+        'action_type': 'transfer_terima',
+        'module': 'Inventori',
+        'object_id': existing.docNumber,
+        'before_value': existing.status,
+        'after_value': newStatus,
+        'details':
+            'Terapkan Bukti Terima (ACK ${ack.receiveDocNumber}) untuk ${existing.docNumber}: '
+            'diterima oleh ${ack.receivedByName} (${ack.receivingBranchName})',
+      });
+
+      final updatedRow = (await txn.query(
+        'stock_transfers',
+        where: 'id = ?',
+        whereArgs: [existing.id],
+        limit: 1,
+      ))
+          .first;
+      return _hydrateStockTransferTxn(txn, updatedRow);
+    });
+  }
+
+  Future<StockTransferModel> recordInternalStockUsage({
+    required String usedByName,
+    String note = '',
+    required List<StockTransferItemModel> items,
+    required int userId,
+    required String userName,
+    String userRole = 'Gudang',
+    String? docNumber,
+  }) async {
+    final cleanUsedBy = usedByName.trim().isNotEmpty ? usedByName.trim() : userName;
+    if (items.isEmpty) {
+      throw ArgumentError('Minimal 1 barang wajib dipilih untuk pemakaian internal.');
+    }
+
+    final db = await database;
+    final created = await db.transaction((txn) async {
+      final now = DateTime.now();
+      final stamp =
+          '${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}-'
+          '${now.hour.toString().padLeft(2, '0')}${now.minute.toString().padLeft(2, '0')}${now.second.toString().padLeft(2, '0')}';
+      var finalDocNo = (docNumber ?? '').trim().isNotEmpty
+          ? docNumber!.trim()
+          : 'INT-OUT-$stamp';
+
+      final dupDoc = await txn.query(
+        'stock_transfers',
+        columns: ['id'],
+        where: 'doc_number = ?',
+        whereArgs: [finalDocNo],
+        limit: 1,
+      );
+      if (dupDoc.isNotEmpty) {
+        finalDocNo = '$finalDocNo-${now.millisecond.toString().padLeft(3, '0')}';
+      }
+
+      final storeName = await _readSettingTxn(txn, 'store_name');
+      final normalizedItems = <StockTransferItemModel>[];
+
+      for (final rawItem in items) {
+        if (rawItem.productId == null) {
+          throw ArgumentError('Produk "${rawItem.productName}" harus berasal dari katalog.');
+        }
+        if (rawItem.qtySent <= 0 || rawItem.conversionFactor <= 0) {
+          throw ArgumentError('Jumlah "${rawItem.productName}" harus > 0.');
+        }
+        final pRows = await txn.query(
+          'products',
+          where: 'id = ?',
+          whereArgs: [rawItem.productId],
+          limit: 1,
+        );
+        if (pRows.isEmpty) {
+          throw StateError('Produk "${rawItem.productName}" tidak ditemukan.');
+        }
+        final prod = ProductModel.fromMap(pRows.first);
+        if (!prod.managesStock) {
+          throw StateError('Item jasa/non-stok "${prod.name}" tidak memakai pengurangan stok.');
+        }
+        final baseQty = rawItem.qtySent * rawItem.conversionFactor;
+        if (prod.stock + 1e-6 < baseQty) {
+          throw StateError(
+            'Stok "${prod.name}" tidak mencukupi (tersedia: ${prod.stock} ${prod.baseUnit}).',
+          );
+        }
+
+        normalizedItems.add(
+          rawItem.copyWith(
+            productId: prod.id,
+            productSku: prod.code,
+            productBarcode: prod.barcode,
+            productName: prod.name,
+            category: prod.category,
+            baseUnit: prod.baseUnit,
+            costPrice: prod.costPrice,
+            sellingPrice: prod.sellingPrice,
+          ),
+        );
+      }
+
+      final headerMap = StockTransferModel(
+        transferUuid: const Uuid().v4(),
+        docNumber: finalDocNo,
+        transferType: TransferTypes.internalOut,
+        sourceBranchName: storeName.isNotEmpty ? storeName : 'Toko',
+        targetBranchName: 'Pemakaian Internal',
+        driverName: cleanUsedBy,
+        status: TransferStatuses.completed,
+        note: note.trim(),
+        createdById: userId,
+        createdByName: userName,
+        sentById: userId,
+        sentByName: userName,
+        createdAt: now,
+        sentAt: now,
+        receivedAt: now,
+      ).toMap();
+
+      final transferId = await txn.insert('stock_transfers', headerMap);
+      final insertedItems = <StockTransferItemModel>[];
+
+      for (final item in normalizedItems) {
+        final stored = item.copyWith(transferId: transferId);
+        final itemId = await txn.insert('stock_transfer_items', stored.toMap());
+        insertedItems.add(stored.copyWith(id: itemId));
+
+        await _recordStockMovement(
+          txn,
+          productId: item.productId!,
+          movementType: MovementTypes.internalOut,
+          bucket: 'sellable',
+          qtyDelta: -item.baseQtySent,
+          referenceType: 'internal_usage',
+          referenceId: transferId,
+          referenceNumber: finalDocNo,
+          userId: userId,
+          userName: userName,
+          note: note.trim().isNotEmpty
+              ? note.trim()
+              : 'Pemakaian internal oleh $cleanUsedBy (${item.qtySent} ${item.unitName})',
+          enforceNonNegative: true,
+        );
+      }
+
+      await txn.insert('audit_logs', {
+        'timestamp': now.toIso8601String(),
+        'user_id': userId,
+        'user_name': userName,
+        'user_role': userRole,
+        'action_type': 'pemakaian_internal',
+        'module': 'Inventori',
+        'object_id': finalDocNo,
+        'before_value': '',
+        'after_value': jsonEncode({
+          'used_by': cleanUsedBy,
+          'items_count': insertedItems.length,
+        }),
+        'details':
+            'Catat pemakaian internal $finalDocNo ($cleanUsedBy, ${insertedItems.length} item)',
+      });
+
+      return StockTransferModel.fromMap({
+        ...headerMap,
+        'id': transferId,
+      })..items = insertedItems;
+    });
+
+    onMultiDeviceEvent?.call('stock_updated', {
+      'source': 'internal_out',
+      'doc_number': created.docNumber,
+    });
+    return created;
+  }
+
+  Future<void> voidStockTransfer(
+    int transferId, {
+    required int userId,
+    required String userName,
+    String userRole = 'Admin',
+    required String reason,
+  }) async {
+    final cleanReason = reason.trim();
+    if (cleanReason.isEmpty) {
+      throw ArgumentError('Alasan pembatalan (void) wajib diisi.');
+    }
+
+    final db = await database;
+    await db.transaction((txn) async {
+      final rows = await txn.query(
+        'stock_transfers',
+        where: 'id = ?',
+        whereArgs: [transferId],
+        limit: 1,
+      );
+      if (rows.isEmpty) {
+        throw StateError('Dokumen transfer tidak ditemukan.');
+      }
+      final existing = await _hydrateStockTransferTxn(txn, rows.first);
+      if (existing.isVoided) {
+        throw StateError('Dokumen ${existing.docNumber} sudah dibatalkan sebelumnya.');
+      }
+      if (existing.transferType == TransferTypes.transferOut && existing.ackApplied) {
+        throw StateError(
+          'Transfer ${existing.docNumber} sudah dikonfirmasi diterima oleh cabang tujuan (ACK) dan tidak dapat di-void.',
+        );
+      }
+
+      for (final item in existing.items) {
+        if (item.productId == null) continue;
+        if (existing.transferType == TransferTypes.transferOut ||
+            existing.transferType == TransferTypes.internalOut) {
+          await _recordStockMovement(
+            txn,
+            productId: item.productId!,
+            movementType: MovementTypes.transferVoidReverse,
+            bucket: 'sellable',
+            qtyDelta: item.baseQtySent,
+            referenceType: 'stock_transfer_void',
+            referenceId: transferId,
+            referenceNumber: existing.docNumber,
+            userId: userId,
+            userName: userName,
+            note: 'Void ${existing.docNumber}: $cleanReason',
+            enforceNonNegative: false,
+          );
+        } else if (existing.transferType == TransferTypes.transferIn) {
+          if (item.baseQtyReceivedGood > 0.0001) {
+            await _recordStockMovement(
+              txn,
+              productId: item.productId!,
+              movementType: MovementTypes.transferVoidReverse,
+              bucket: 'sellable',
+              qtyDelta: -item.baseQtyReceivedGood,
+              referenceType: 'stock_transfer_void',
+              referenceId: transferId,
+              referenceNumber: existing.docNumber,
+              userId: userId,
+              userName: userName,
+              note: 'Void terima bagus ${existing.docNumber}: $cleanReason',
+              enforceNonNegative: true,
+            );
+          }
+          if (item.baseQtyDamaged > 0.0001) {
+            await _recordStockMovement(
+              txn,
+              productId: item.productId!,
+              movementType: MovementTypes.transferVoidReverse,
+              bucket: 'damaged',
+              qtyDelta: -item.baseQtyDamaged,
+              referenceType: 'stock_transfer_void',
+              referenceId: transferId,
+              referenceNumber: existing.docNumber,
+              userId: userId,
+              userName: userName,
+              note: 'Void terima rusak ${existing.docNumber}: $cleanReason',
+              enforceNonNegative: true,
+            );
+          }
+        }
+      }
+
+      final nowIso = DateTime.now().toIso8601String();
+      await txn.update(
+        'stock_transfers',
+        {
+          'status': TransferStatuses.cancelled,
+          'voided_by_id': userId,
+          'voided_by_name': userName,
+          'void_reason': cleanReason,
+          'voided_at': nowIso,
+        },
+        where: 'id = ?',
+        whereArgs: [transferId],
+      );
+
+      await txn.insert('audit_logs', {
+        'timestamp': nowIso,
+        'user_id': userId,
+        'user_name': userName,
+        'user_role': userRole,
+        'action_type': 'transfer_void',
+        'module': 'Inventori',
+        'object_id': existing.docNumber,
+        'before_value': existing.status,
+        'after_value': TransferStatuses.cancelled,
+        'details':
+            'Void ${TransferTypes.label(existing.transferType)} ${existing.docNumber} '
+            'oleh $userName: $cleanReason',
+      });
+    });
+
+    onMultiDeviceEvent?.call('stock_updated', {
+      'source': 'transfer_void',
+      'transfer_id': transferId,
+    });
   }
 
   Future<int> insertStockOpname(StockOpnameModel opname) async {
@@ -7299,10 +10284,17 @@ class DatabaseHelper {
   Future<int> insertServiceOrder(
     ServiceOrderModel order, {
     int? shiftId,
+    int? cashierId,
+    int? accountabilitySessionId,
     String cashierName = 'Kasir',
   }) async {
     final db = await database;
     return await db.transaction((txn) async {
+      final resolvedAcctId = await _resolveOpenAccountabilityIdTxn(
+        txn,
+        requestedId: accountabilitySessionId,
+        cashierId: cashierId,
+      );
       final id = await txn.insert('service_orders', order.toMap());
       for (final part in order.parts) {
         await txn.insert('service_parts', {
@@ -7325,13 +10317,24 @@ class DatabaseHelper {
       }
 
       if (order.downPayment > 0) {
+        final nowIso = DateTime.now().toIso8601String();
         await txn.insert('cash_flows', {
           'shift_id': shiftId,
+          if (cashierId != null) 'cashier_id': cashierId,
+          if (resolvedAcctId != null) 'accountability_session_id': resolvedAcctId,
           'type': 'in',
           'category': 'DP Servis',
           'amount': order.downPayment,
+          'payment_method': 'tunai',
+          'account_name': 'Laci Kasir',
+          'source_type': 'servis',
+          'source_id': order.ticketNumber,
+          'approval_status': CashFlowApprovalStatus.approved,
+          if (cashierId != null) 'approved_by': cashierId,
+          'approved_by_name': cashierName,
+          'approved_at': nowIso,
           'note': 'DP Servis #${order.ticketNumber} (${order.customerName})',
-          'date': DateTime.now().toIso8601String(),
+          'date': nowIso,
           'cashier_name': cashierName,
         });
         if (shiftId != null) {
@@ -7339,6 +10342,9 @@ class DatabaseHelper {
             'UPDATE shifts SET total_cash_in = total_cash_in + ? WHERE id = ?',
             [order.downPayment, shiftId],
           );
+        }
+        if (resolvedAcctId != null) {
+          await CashierAccountabilityDao.recalculateSessionTotalsTxn(txn, resolvedAcctId);
         }
       }
       return id;
@@ -7458,6 +10464,8 @@ class DatabaseHelper {
     required double amount,
     required String paymentMethod, // 'tunai' | 'qris' | 'transfer'
     int? shiftId,
+    int? cashierId,
+    int? accountabilitySessionId,
     String cashierName = 'Kasir',
   }) async {
     final db = await database;
@@ -7466,12 +10474,18 @@ class DatabaseHelper {
       if (rows.isEmpty) return;
       final order = ServiceOrderModel.fromMap(rows.first);
       final newPaid = order.paidAmount + amount;
+      final resolvedAcctId = await _resolveOpenAccountabilityIdTxn(
+        txn,
+        requestedId: accountabilitySessionId,
+        cashierId: cashierId,
+      );
+      final nowIso = DateTime.now().toIso8601String();
 
       await txn.update(
         'service_orders',
         {
           'paid_amount': newPaid,
-          'updated_at': DateTime.now().toIso8601String(),
+          'updated_at': nowIso,
         },
         where: 'id = ?',
         whereArgs: [orderId],
@@ -7479,11 +10493,24 @@ class DatabaseHelper {
 
       await txn.insert('cash_flows', {
         'shift_id': paymentMethod == 'tunai' ? shiftId : null,
+        if (cashierId != null) 'cashier_id': cashierId,
+        if (paymentMethod == 'tunai' && resolvedAcctId != null)
+          'accountability_session_id': resolvedAcctId,
         'type': 'in',
         'category': 'Pembayaran Servis (${paymentMethod.toUpperCase()})',
         'amount': amount,
+        'payment_method': paymentMethod,
+        'account_name': paymentMethod == 'tunai'
+            ? 'Laci Kasir'
+            : (paymentMethod == 'qris' ? 'QRIS' : 'Rekening Bank'),
+        'source_type': 'servis',
+        'source_id': order.ticketNumber,
+        'approval_status': CashFlowApprovalStatus.approved,
+        if (cashierId != null) 'approved_by': cashierId,
+        'approved_by_name': cashierName,
+        'approved_at': nowIso,
         'note': 'Servis #${order.ticketNumber} (${order.customerName})',
-        'date': DateTime.now().toIso8601String(),
+        'date': nowIso,
         'cashier_name': cashierName,
       });
 
@@ -7504,6 +10531,9 @@ class DatabaseHelper {
             [amount, shiftId],
           );
         }
+      }
+      if (paymentMethod == 'tunai' && resolvedAcctId != null) {
+        await CashierAccountabilityDao.recalculateSessionTotalsTxn(txn, resolvedAcctId);
       }
     });
   }
@@ -7531,7 +10561,12 @@ class DatabaseHelper {
     for (final row in todayTxRows) {
       final trx = TransactionModel.fromMap(row);
       todayRevenue += trx.grandTotal;
-      if (trx.paymentMethod == 'tunai') {
+      if (trx.paymentMethod == 'campuran') {
+        todayCashSales += trx.netCashCollected;
+        todayQrisSales += trx.effectiveQrisAmount;
+        todayOtherSales +=
+            trx.effectiveTransferAmount + trx.effectiveKasbonAmount + trx.creditUsed;
+      } else if (trx.paymentMethod == 'tunai') {
         todayCashSales += trx.grandTotal;
       } else if (trx.paymentMethod == 'qris') {
         todayQrisSales += trx.grandTotal;
@@ -7553,7 +10588,10 @@ class DatabaseHelper {
 
     final expenseRows = await db.rawQuery('''
       SELECT SUM(amount) as total_out FROM cash_flows
-      WHERE type = 'out' AND date >= ? AND date <= ?
+      WHERE type = 'out'
+        AND is_internal_transfer = 0
+        AND COALESCE(approval_status, 'legacy_pre_v9') IN ('approved', 'legacy_pre_v9')
+        AND date >= ? AND date <= ?
     ''', [startOfDay, endOfDay]);
     final todayExpense = (expenseRows.first['total_out'] as num?)?.toDouble() ?? 0.0;
 
@@ -7606,6 +10644,8 @@ class DatabaseHelper {
     );
 
     final validTx = <TransactionModel>[];
+    int voidCount = 0;
+    double voidTotal = 0.0;
     double grossSales = 0.0;
     double totalDiscount = 0.0;
     double cashSales = 0.0;
@@ -7634,7 +10674,11 @@ class DatabaseHelper {
       final itemRows = await db.query('transaction_items', where: 'transaction_id = ?', whereArgs: [t.id]);
       t.items = itemRows.map((e) => TransactionItemModel.fromMap(e)).toList();
 
-      if (t.status == 'voided' || t.status == 'void') continue;
+      if (t.status == 'voided' || t.status == 'void') {
+        voidCount++;
+        voidTotal += t.grandTotal;
+        continue;
+      }
       validTx.add(t);
 
       grossSales += t.grandTotal;
@@ -7644,20 +10688,27 @@ class DatabaseHelper {
       final dayKey = '${t.date.year}-${t.date.month.toString().padLeft(2, '0')}-${t.date.day.toString().padLeft(2, '0')}';
       dailyTrend[dayKey] = (dailyTrend[dayKey] ?? 0.0) + t.grandTotal;
 
-      final netCollectedMethod = (t.grandTotal - t.creditUsed).clamp(0.0, t.grandTotal);
-      switch (t.paymentMethod) {
-        case 'tunai':
-          cashSales += netCollectedMethod;
-          break;
-        case 'transfer':
-          transferSales += netCollectedMethod;
-          break;
-        case 'qris':
-          qrisSales += netCollectedMethod;
-          break;
-        case 'kasbon':
-          kasbonSales += netCollectedMethod;
-          break;
+      if (t.paymentMethod == 'campuran') {
+        cashSales += t.netCashCollected;
+        transferSales += t.effectiveTransferAmount;
+        qrisSales += t.effectiveQrisAmount;
+        kasbonSales += t.effectiveKasbonAmount;
+      } else {
+        final netCollectedMethod = (t.grandTotal - t.creditUsed).clamp(0.0, t.grandTotal);
+        switch (t.paymentMethod) {
+          case 'tunai':
+            cashSales += netCollectedMethod;
+            break;
+          case 'transfer':
+            transferSales += netCollectedMethod;
+            break;
+          case 'qris':
+            qrisSales += netCollectedMethod;
+            break;
+          case 'kasbon':
+            kasbonSales += netCollectedMethod;
+            break;
+        }
       }
 
       // Customer breakdown
@@ -7891,11 +10942,19 @@ class DatabaseHelper {
 
     final sortedDailyKeys = dailyTrend.keys.toList()..sort();
 
+    final subReports = await Future.wait<dynamic>([
+      getPromoUsageReport(start, end),
+      getPromoStockOutReport(start, end),
+      getStockTransferPeriodSummary(start, end, executor: db),
+    ]);
+
     return {
       'sales': {
         'totalRevenue': grossSales,
         'netSales': netSales,
         'trxCount': validTx.length,
+        'voidCount': voidCount,
+        'voidTotal': voidTotal,
         'totalItemsSold': totalItemsSold,
         'avgTrxValue': avgTrxValue,
         'cashSales': cashSales,
@@ -7965,9 +11024,122 @@ class DatabaseHelper {
         'debts': supDebts,
         'payments': supplierPayRows.map((e) => SupplierDebtPaymentModel.fromMap(e)).toList(),
       },
-      'promos': await getPromoUsageReport(start, end),
-      'promoStockOut': await getPromoStockOutReport(start, end),
+      'promos': subReports[0],
+      'promoStockOut': subReports[1],
+      'transfers': subReports[2],
       'transactions': validTx,
+    };
+  }
+
+  Future<Map<String, dynamic>> getStockTransferPeriodSummary(
+    DateTime start,
+    DateTime end, {
+    DatabaseExecutor? executor,
+  }) async {
+    final db = executor ?? await database;
+    if (db is Database && !db.isOpen) {
+      return {
+        'outCount': 0,
+        'outQtyBase': 0.0,
+        'outValueHpp': 0.0,
+        'inCount': 0,
+        'inQtyGoodBase': 0.0,
+        'inQtyDamagedBase': 0.0,
+        'inQtyMissingBase': 0.0,
+        'inValueHpp': 0.0,
+        'internalCount': 0,
+        'internalQtyBase': 0.0,
+        'internalValueHpp': 0.0,
+        'suratJalanCount': 0,
+      };
+    }
+    final startIso = DateTime(start.year, start.month, start.day).toIso8601String();
+    final endIso = DateTime(end.year, end.month, end.day, 23, 59, 59, 999).toIso8601String();
+
+    final aggRows = await db.rawQuery('''
+      SELECT
+        st.transfer_type AS transfer_type,
+        COUNT(DISTINCT st.id) AS doc_count,
+        COALESCE(SUM(sti.qty_sent * sti.conversion_factor), 0.0) AS sum_sent_base,
+        COALESCE(SUM(sti.qty_sent * sti.conversion_factor * sti.cost_price), 0.0) AS sum_sent_hpp,
+        COALESCE(SUM(sti.qty_received_good * sti.conversion_factor), 0.0) AS sum_good_base,
+        COALESCE(SUM(sti.qty_damaged * sti.conversion_factor), 0.0) AS sum_damaged_base,
+        COALESCE(SUM(sti.qty_missing * sti.conversion_factor), 0.0) AS sum_missing_base,
+        COALESCE(SUM(sti.qty_received_good * sti.conversion_factor * sti.cost_price), 0.0) AS sum_good_hpp
+      FROM stock_transfers st
+      LEFT JOIN stock_transfer_items sti ON sti.transfer_id = st.id
+      WHERE st.status != 'dibatalkan' AND st.created_at >= ? AND st.created_at <= ?
+      GROUP BY st.transfer_type
+    ''', [startIso, endIso]);
+
+    int outCount = 0;
+    double outQtyBase = 0.0;
+    double outValueHpp = 0.0;
+    int inCount = 0;
+    double inQtyGoodBase = 0.0;
+    double inQtyDamagedBase = 0.0;
+    double inQtyMissingBase = 0.0;
+    double inValueHpp = 0.0;
+    int internalCount = 0;
+    double internalQtyBase = 0.0;
+    double internalValueHpp = 0.0;
+
+    for (final row in aggRows) {
+      final type = (row['transfer_type'] ?? '').toString();
+      final cnt = (row['doc_count'] as num?)?.toInt() ?? 0;
+      if (type == TransferTypes.transferOut) {
+        outCount = cnt;
+        outQtyBase = (row['sum_sent_base'] as num?)?.toDouble() ?? 0.0;
+        outValueHpp = (row['sum_sent_hpp'] as num?)?.toDouble() ?? 0.0;
+      } else if (type == TransferTypes.transferIn) {
+        inCount = cnt;
+        inQtyGoodBase = (row['sum_good_base'] as num?)?.toDouble() ?? 0.0;
+        inQtyDamagedBase = (row['sum_damaged_base'] as num?)?.toDouble() ?? 0.0;
+        inQtyMissingBase = (row['sum_missing_base'] as num?)?.toDouble() ?? 0.0;
+        inValueHpp = (row['sum_good_hpp'] as num?)?.toDouble() ?? 0.0;
+      } else if (type == TransferTypes.internalOut) {
+        internalCount = cnt;
+        internalQtyBase = (row['sum_sent_base'] as num?)?.toDouble() ?? 0.0;
+        internalValueHpp = (row['sum_sent_hpp'] as num?)?.toDouble() ?? 0.0;
+      }
+    }
+
+    if (db is Database && !db.isOpen) {
+      return {
+        'outCount': outCount,
+        'outQtyBase': outQtyBase,
+        'outValueHpp': outValueHpp,
+        'inCount': inCount,
+        'inQtyGoodBase': inQtyGoodBase,
+        'inQtyDamagedBase': inQtyDamagedBase,
+        'inQtyMissingBase': inQtyMissingBase,
+        'inValueHpp': inValueHpp,
+        'internalCount': internalCount,
+        'internalQtyBase': internalQtyBase,
+        'internalValueHpp': internalValueHpp,
+        'suratJalanCount': 0,
+      };
+    }
+
+    final sjRows = await db.rawQuery(
+      "SELECT COUNT(*) AS cnt FROM warehouse_docs WHERE status != 'dibatalkan' AND date >= ? AND date <= ?",
+      [startIso, endIso],
+    );
+    final suratJalanCount = (sjRows.first['cnt'] as num?)?.toInt() ?? 0;
+
+    return {
+      'outCount': outCount,
+      'outQtyBase': outQtyBase,
+      'outValueHpp': outValueHpp,
+      'inCount': inCount,
+      'inQtyGoodBase': inQtyGoodBase,
+      'inQtyDamagedBase': inQtyDamagedBase,
+      'inQtyMissingBase': inQtyMissingBase,
+      'inValueHpp': inValueHpp,
+      'internalCount': internalCount,
+      'internalQtyBase': internalQtyBase,
+      'internalValueHpp': internalValueHpp,
+      'suratJalanCount': suratJalanCount,
     };
   }
 
@@ -8252,5 +11424,102 @@ class DatabaseHelper {
       limit: limit,
     );
     return rows.map((r) => BackupArtifactModel.fromMap(r)).toList();
+  }
+
+  /// Pembungkus transaksi stok publik untuk modul eksternal tepercaya
+  /// (mis. sinkronisasi muatan & retur Sales Lapangan) agar tetap memakai jalur
+  /// tunggal `_recordStockMovement`.
+  Future<void> recordExternalStockMovementTxn(
+    Transaction txn, {
+    required int productId,
+    required String movementType,
+    String bucket = 'sellable',
+    required double qtyDelta,
+    String referenceType = '',
+    int? referenceId,
+    String referenceNumber = '',
+    int userId = 1,
+    String userName = 'Sistem',
+    String note = '',
+    bool enforceNonNegative = true,
+  }) {
+    return _recordStockMovement(
+      txn,
+      productId: productId,
+      movementType: movementType,
+      bucket: bucket,
+      qtyDelta: qtyDelta,
+      referenceType: referenceType,
+      referenceId: referenceId,
+      referenceNumber: referenceNumber,
+      userId: userId,
+      userName: userName,
+      note: note,
+      enforceNonNegative: enforceNonNegative,
+    );
+  }
+
+  /// Pembungkus transaksi arus kas publik agar pencatatan kas masuk/keluar
+  /// dari modul eksternal mengikuti skema & status persetujuan `cash_flows`.
+  Future<int> insertExternalCashFlowTxn(
+    Transaction txn, {
+    int? shiftId,
+    int? cashierId,
+    int? accountabilitySessionId,
+    required String type,
+    required String category,
+    required double amount,
+    required String paymentMethod,
+    required String accountName,
+    required String sourceType,
+    required String sourceId,
+    required String note,
+    required String cashierName,
+  }) {
+    return _insertCashFlowInTxn(
+      txn,
+      shiftId: shiftId,
+      cashierId: cashierId,
+      accountabilitySessionId: accountabilitySessionId,
+      type: type,
+      category: category,
+      amount: amount,
+      paymentMethod: paymentMethod,
+      accountName: accountName,
+      sourceType: sourceType,
+      sourceId: sourceId,
+      note: note,
+      cashierName: cashierName,
+      approvalStatus: CashFlowApprovalStatus.approved,
+    );
+  }
+
+  /// Pembungkus transaksi buku saldo kredit pelanggan untuk modul eksternal tepercaya.
+  Future<double> appendExternalCustomerCreditLedgerTxn(
+    Transaction txn, {
+    required int customerId,
+    required String customerName,
+    required String entryType,
+    required double amount,
+    String referenceType = '',
+    int? referenceId,
+    String referenceNumber = '',
+    int userId = 1,
+    String userName = 'Sistem',
+    String note = '',
+  }) {
+    return _appendCustomerCreditLedgerTxn(
+      txn,
+      customerId: customerId,
+      customerName: customerName,
+      entryType: entryType,
+      amount: amount,
+      referenceType: referenceType,
+      referenceId: referenceId,
+      referenceNumber: referenceNumber,
+      userId: userId,
+      userName: userName,
+      note: note,
+    );
   }
 }

@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
+import '../../models/cash_register.dart';
 import '../../models/operational_models.dart';
 import '../../models/paired_terminal.dart';
 import '../../models/print_job.dart';
@@ -24,6 +25,7 @@ class MultiDeviceServerScreen extends StatefulWidget {
 
 class _MultiDeviceServerScreenState extends State<MultiDeviceServerScreen> {
   final TextEditingController _portCtrl = TextEditingController(text: '8443');
+  String _printQueueFilter = 'action'; // 'action' | 'failed' | 'done' | 'all'
 
   @override
   void initState() {
@@ -247,13 +249,13 @@ class _MultiDeviceServerScreenState extends State<MultiDeviceServerScreen> {
                   children: [
                     Text(
                       running
-                          ? 'Server HTTPS/WSS Aktif (Port ${srvProv.port})'
-                          : 'Server LAN Nonaktif',
+                          ? 'Server Multi-HP Aktif (Port ${srvProv.port})'
+                          : 'Server Multi-HP Nonaktif',
                       style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      'Mode Laci: ${setProv.drawerMode} • Socket Terhubung: ${srvProv.connectedSockets.length}',
+                      '${setProv.drawerMode == DrawerMode.individualDrawer ? "Laci Terpisah" : "1 Laci Bersama"} • ${srvProv.connectedSockets.length} HP tersambung',
                       style: const TextStyle(fontSize: 12, color: AppTheme.textMuted),
                     ),
                   ],
@@ -320,65 +322,29 @@ class _MultiDeviceServerScreenState extends State<MultiDeviceServerScreen> {
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               _networkStateChip(srvProv.networkState),
-              if (srvProv.serverId.isNotEmpty)
+              if (running)
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                   decoration: BoxDecoration(
-                    color: Colors.grey.shade100,
+                    color: AppTheme.primaryGreen.withValues(alpha: 0.1),
                     borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: Colors.grey.shade300),
                   ),
-                  child: Text(
-                    'Server ID: ${srvProv.serverId}',
-                    style: const TextStyle(fontSize: 11, fontFamily: 'monospace'),
+                  child: const Text(
+                    'Koneksi Latar Android Otomatis Aktif',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      color: AppTheme.primaryGreen,
+                    ),
                   ),
                 ),
             ],
           ),
           const SizedBox(height: 8),
           Text(
-            'Alamat IP Lokal Admin: ${srvProv.localIps.join(", ")}',
+            'Alamat IP Wi-Fi Admin: ${srvProv.localIps.join(", ")}',
             style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 12.5),
           ),
-          if (identity != null) ...[
-            const SizedBox(height: 6),
-            Container(
-              padding: const EdgeInsets.all(10),
-              decoration: BoxDecoration(
-                color: Colors.blueGrey.shade50,
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      const Icon(Icons.verified_user_outlined, size: 16, color: AppTheme.primaryGreen),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: Text(
-                          'PIN Checksum TLS Sertifikat: ${identity.shortPin}',
-                          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 3),
-                  SelectableText(
-                    'SHA-256: ${identity.sha256Hex}',
-                    style: const TextStyle(fontSize: 10.5, fontFamily: 'monospace'),
-                  ),
-                  if (identity.nextSha256Hex != null) ...[
-                    const SizedBox(height: 4),
-                    Text(
-                      'Rotasi Sertifikat Disiapkan -> Next: ${identity.nextSha256Hex!.substring(0, 12).toUpperCase()}',
-                      style: const TextStyle(fontSize: 11, color: Colors.deepOrange),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          ],
           const SizedBox(height: 10),
           Wrap(
             spacing: 8,
@@ -399,20 +365,6 @@ class _MultiDeviceServerScreenState extends State<MultiDeviceServerScreen> {
                   icon: const Icon(Icons.battery_saver_rounded, size: 18, color: Colors.orange),
                   label: const Text('Nonaktifkan Batasi Baterai'),
                 ),
-              if (running)
-                OutlinedButton.icon(
-                  onPressed: () async {
-                    await srvProv.stageCertificateRotation();
-                    if (!mounted) return;
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content: Text('Sertifikat TLS berikutnya disiapkan untuk rotasi bertahap.'),
-                      ),
-                    );
-                  },
-                  icon: const Icon(Icons.autorenew_rounded, size: 18),
-                  label: const Text('Siapkan Rotasi TLS'),
-                ),
               OutlinedButton.icon(
                 onPressed: () {
                   Navigator.push(
@@ -425,11 +377,77 @@ class _MultiDeviceServerScreenState extends State<MultiDeviceServerScreen> {
               ),
             ],
           ),
-          const SizedBox(height: 8),
-          const Text(
-            'Catatan: Foreground service Android (`specialUse`) menjaga server tetap prioritas tinggi, namun OS/OEM masih dapat menghentikan proses pada kondisi ekstrem. Transaksi Staff selalu dilindungi idempotency.',
-            style: TextStyle(fontSize: 11, color: AppTheme.textMuted),
-          ),
+          if (identity != null || srvProv.serverId.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Theme(
+              data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+              child: Material(
+                color: Colors.blueGrey.shade50,
+                borderRadius: BorderRadius.circular(10),
+                clipBehavior: Clip.antiAlias,
+                child: ExpansionTile(
+                  tilePadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 0),
+                  childrenPadding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                  leading: const Icon(Icons.verified_user_outlined, size: 18, color: AppTheme.primaryGreen),
+                  title: const Text(
+                    'Info Teknis & Keamanan TLS',
+                    style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                  ),
+                  children: [
+                    if (srvProv.serverId.isNotEmpty)
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          'Server ID: ${srvProv.serverId}',
+                          style: const TextStyle(fontSize: 11, fontFamily: 'monospace'),
+                        ),
+                      ),
+                    if (identity != null) ...[
+                      const SizedBox(height: 4),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          'PIN Checksum TLS Sertifikat: ${identity.shortPin}',
+                          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      SelectableText(
+                        'SHA-256: ${identity.sha256Hex}',
+                        style: const TextStyle(fontSize: 10.5, fontFamily: 'monospace'),
+                      ),
+                      if (identity.nextSha256Hex != null) ...[
+                        const SizedBox(height: 4),
+                        Text(
+                          'Rotasi Sertifikat Disiapkan -> Next: ${identity.nextSha256Hex!.substring(0, 12).toUpperCase()}',
+                          style: const TextStyle(fontSize: 11, color: Colors.deepOrange),
+                        ),
+                      ],
+                      if (running) ...[
+                        const SizedBox(height: 8),
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: OutlinedButton.icon(
+                            onPressed: () async {
+                              await srvProv.stageCertificateRotation();
+                              if (!mounted) return;
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                  content: Text('Sertifikat TLS berikutnya disiapkan untuk rotasi bertahap.'),
+                                ),
+                              );
+                            },
+                            icon: const Icon(Icons.autorenew_rounded, size: 16),
+                            label: const Text('Siapkan Rotasi TLS'),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -1157,26 +1175,33 @@ class _MultiDeviceServerScreenState extends State<MultiDeviceServerScreen> {
                 ),
               ),
             ),
-            SwitchListTile(
-              dense: true,
-              contentPadding: EdgeInsets.zero,
-              title: const Text('Buka Laci Otomatis (Transaksi Tunai)', style: TextStyle(fontSize: 12)),
-              value: t.allowAutoOpenDrawer,
-              onChanged: (v) => srvProv.updateTerminalPolicy(
-                terminalId: t.terminalId,
-                allowAutoOpenDrawer: v,
-                actorName: actor,
-              ),
-            ),
-            SwitchListTile(
-              dense: true,
-              contentPadding: EdgeInsets.zero,
-              title: const Text('Buka Laci Manual (Perlu Izin Kasir)', style: TextStyle(fontSize: 12)),
-              value: t.allowManualOpenDrawer,
-              onChanged: (v) => srvProv.updateTerminalPolicy(
-                terminalId: t.terminalId,
-                allowManualOpenDrawer: v,
-                actorName: actor,
+            Material(
+              type: MaterialType.transparency,
+              child: Column(
+                children: [
+                  SwitchListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Buka Laci Otomatis (Transaksi Tunai)', style: TextStyle(fontSize: 12)),
+                    value: t.allowAutoOpenDrawer,
+                    onChanged: (v) => srvProv.updateTerminalPolicy(
+                      terminalId: t.terminalId,
+                      allowAutoOpenDrawer: v,
+                      actorName: actor,
+                    ),
+                  ),
+                  SwitchListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Buka Laci Manual (Perlu Izin Kasir)', style: TextStyle(fontSize: 12)),
+                    value: t.allowManualOpenDrawer,
+                    onChanged: (v) => srvProv.updateTerminalPolicy(
+                      terminalId: t.terminalId,
+                      allowManualOpenDrawer: v,
+                      actorName: actor,
+                    ),
+                  ),
+                ],
               ),
             ),
             Align(
@@ -1200,51 +1225,241 @@ class _MultiDeviceServerScreenState extends State<MultiDeviceServerScreen> {
     );
   }
 
+  String _printJobStatusLabel(String status) {
+    switch (status) {
+      case PrintJobStatus.queued:
+        return 'Mengantre';
+      case PrintJobStatus.processing:
+        return 'Mencetak';
+      case PrintJobStatus.retrying:
+        return 'Mencoba Ulang';
+      case PrintJobStatus.failed:
+        return 'Gagal';
+      case PrintJobStatus.submitted:
+        return 'Selesai';
+      case PrintJobStatus.cancelled:
+        return 'Dibatalkan';
+      default:
+        return status;
+    }
+  }
+
+  Color _printJobStatusColor(String status) {
+    switch (status) {
+      case PrintJobStatus.failed:
+        return AppTheme.accentRed;
+      case PrintJobStatus.submitted:
+        return AppTheme.success;
+      case PrintJobStatus.cancelled:
+        return Colors.grey.shade600;
+      default:
+        return AppTheme.accentOrange;
+    }
+  }
+
   Widget _buildPrintJobsSection(PosServerProvider srvProv) {
     final jobs = srvProv.printJobs;
+    final activeCount = jobs
+        .where((j) =>
+            j.status == PrintJobStatus.queued ||
+            j.status == PrintJobStatus.processing ||
+            j.status == PrintJobStatus.retrying)
+        .length;
+    final failedCount = jobs.where((j) => j.status == PrintJobStatus.failed).length;
+    final doneCount = jobs
+        .where((j) => j.status == PrintJobStatus.submitted || j.status == PrintJobStatus.cancelled)
+        .length;
+
+    final filtered = jobs.where((j) {
+      switch (_printQueueFilter) {
+        case 'action':
+          return j.status != PrintJobStatus.submitted && j.status != PrintJobStatus.cancelled;
+        case 'failed':
+          return j.status == PrintJobStatus.failed;
+        case 'done':
+          return j.status == PrintJobStatus.submitted || j.status == PrintJobStatus.cancelled;
+        case 'all':
+        default:
+          return true;
+      }
+    }).toList();
+
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: AppTheme.cardDecoration(),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            'Antrean Printer Terpusat (${jobs.length})',
-            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              const Text(
+                'Antrean Printer Terpusat',
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+              ),
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                children: [
+                  if (activeCount > 0)
+                    _endpointStatusPill(label: 'Antre', status: '$activeCount', color: AppTheme.accentOrange),
+                  if (failedCount > 0)
+                    _endpointStatusPill(label: 'Gagal', status: '$failedCount', color: AppTheme.accentRed),
+                  _endpointStatusPill(label: 'Selesai', status: '$doneCount', color: AppTheme.success),
+                ],
+              ),
+            ],
           ),
+          const SizedBox(height: 8),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                for (final item in [
+                  ('action', 'Perlu Tindakan (${activeCount + failedCount})'),
+                  ('failed', 'Gagal ($failedCount)'),
+                  ('done', 'Selesai ($doneCount)'),
+                  ('all', 'Semua (${jobs.length})'),
+                ])
+                  Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: ChoiceChip(
+                      label: Text(item.$2, style: const TextStyle(fontSize: 11.5)),
+                      visualDensity: VisualDensity.compact,
+                      selected: _printQueueFilter == item.$1,
+                      onSelected: (_) => setState(() => _printQueueFilter = item.$1),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          if (failedCount > 0 || doneCount > 0) ...[
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                if (failedCount > 0)
+                  ElevatedButton.icon(
+                    onPressed: () async {
+                      final count = await srvProv.retryAllFailedPrintJobs();
+                      if (!mounted) return;
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(content: Text('$count struk gagal dimasukkan kembali ke antrean.')),
+                      );
+                    },
+                    icon: const Icon(Icons.replay_rounded, size: 16),
+                    label: Text('Cetak Ulang Semua Gagal ($failedCount)', style: const TextStyle(fontSize: 12)),
+                  ),
+                if (doneCount > 0)
+                  OutlinedButton.icon(
+                    onPressed: () async {
+                      final deleted = await srvProv.clearCompletedPrintJobs();
+                      if (!mounted) return;
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(content: Text('$deleted riwayat cetak selesai dibersihkan.')),
+                      );
+                    },
+                    icon: const Icon(Icons.cleaning_services_outlined, size: 16),
+                    label: Text('Bersihkan Selesai ($doneCount)', style: const TextStyle(fontSize: 12)),
+                  ),
+              ],
+            ),
+          ],
           const SizedBox(height: 8),
           if (jobs.isEmpty)
             const Padding(
-              padding: EdgeInsets.symmetric(vertical: 12),
-              child: Text('Belum ada riwayat antrean cetak.', style: TextStyle(color: AppTheme.textMuted)),
+              padding: EdgeInsets.symmetric(vertical: 10),
+              child: Text('Belum ada antrean cetak dari HP Staff.', style: TextStyle(color: AppTheme.textMuted, fontSize: 12.5)),
+            )
+          else if (filtered.isEmpty && _printQueueFilter == 'action')
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: Colors.green.shade50,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: Colors.green.shade200),
+              ),
+              child: Row(
+                children: [
+                  Icon(Icons.check_circle_outline_rounded, size: 18, color: Colors.green.shade700),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Tidak ada antrean macet atau gagal ($doneCount riwayat selesai tidak ditampilkan agar tetap ringkas).',
+                      style: TextStyle(fontSize: 12, color: Colors.green.shade900),
+                    ),
+                  ),
+                ],
+              ),
+            )
+          else if (filtered.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 10),
+              child: Text('Tidak ada data pada filter ini.', style: TextStyle(color: AppTheme.textMuted, fontSize: 12.5)),
             )
           else
-            ...jobs.take(15).map((job) {
-              final canRetry = job.status == PrintJobStatus.failed;
-              return Material(
-                color: Colors.white,
-                child: ListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  title: Text(
-                    '${job.invoiceNumber.isNotEmpty ? job.invoiceNumber : job.jobType} • ${job.terminalId}',
-                    style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 12.5),
-                  ),
-                  subtitle: Text(
-                    'Status: ${job.status} • Percobaan: ${job.attempts}'
-                    '${job.drawerPulseSent ? ' • Pulse Laci 1x' : ''}'
-                    '${job.errorMessage.isNotEmpty ? '\n${job.errorMessage}' : ''}',
-                    style: const TextStyle(fontSize: 11),
-                  ),
-                  trailing: canRetry
-                      ? TextButton(
-                          onPressed: () => srvProv.retryPrintJob(job.jobUuid),
-                          child: const Text('Cetak Ulang'),
-                        )
-                      : null,
-                ),
-              );
-            }),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 260),
+              child: Material(
+                type: MaterialType.transparency,
+                child: ListView.separated(
+                  shrinkWrap: true,
+                  physics: filtered.length <= 3 ? const NeverScrollableScrollPhysics() : null,
+                  itemCount: filtered.length,
+                  separatorBuilder: (_, _) => const Divider(height: 1),
+                  itemBuilder: (_, idx) {
+                  final job = filtered[idx];
+                  final stColor = _printJobStatusColor(job.status);
+                  final canRetry = job.status == PrintJobStatus.failed;
+                  final canCancel =
+                      job.status == PrintJobStatus.queued || job.status == PrintJobStatus.retrying;
+                  return ListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(
+                      '${job.invoiceNumber.isNotEmpty ? job.invoiceNumber : job.jobType} • ${job.terminalId}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 12.5),
+                    ),
+                    subtitle: Text(
+                      '${_printJobStatusLabel(job.status)} • Percobaan: ${job.attempts}'
+                      '${job.drawerPulseSent ? ' • Buka Laci 1x' : ''}'
+                      '${job.errorMessage.isNotEmpty ? '\n${job.errorMessage}' : ''}',
+                      maxLines: 3,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 11, color: stColor == AppTheme.accentRed ? stColor : AppTheme.textMuted),
+                    ),
+                    trailing: canRetry
+                        ? TextButton(
+                            onPressed: () => srvProv.retryPrintJob(job.jobUuid),
+                            child: const Text('Cetak Ulang', style: TextStyle(fontSize: 12)),
+                          )
+                        : (canCancel
+                            ? TextButton(
+                                onPressed: () => srvProv.cancelPrintJob(job.jobUuid),
+                                child: const Text('Batalkan', style: TextStyle(fontSize: 12, color: AppTheme.accentRed)),
+                              )
+                            : Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                                decoration: BoxDecoration(
+                                  color: stColor.withValues(alpha: 0.12),
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: Text(
+                                  _printJobStatusLabel(job.status),
+                                  style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: stColor),
+                                ),
+                              )),
+                  );
+                },
+              ),
+              ),
+            ),
         ],
       ),
     );

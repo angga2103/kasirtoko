@@ -1,7 +1,10 @@
 import 'package:flutter/foundation.dart';
 import '../database/db_helper.dart';
+import '../database/product_excel_dao.dart';
 import '../models/product.dart';
 import '../models/store_profile.dart';
+import '../models/user.dart';
+import '../services/excel_service.dart';
 
 class ProductProvider extends ChangeNotifier {
   List<ProductModel> _allProducts = [];
@@ -73,12 +76,43 @@ class ProductProvider extends ChangeNotifier {
     );
   }
 
-  Future<void> saveProduct(ProductModel product) async {
+  Future<void> saveProduct(
+    ProductModel product, {
+    int userId = 1,
+    String userName = 'Admin',
+  }) async {
     if (product.id == null) {
       await DatabaseHelper.instance.insertProduct(product);
     } else {
-      await DatabaseHelper.instance.updateProduct(product);
+      await DatabaseHelper.instance.updateProduct(
+        product,
+        userId: userId,
+        userName: userName,
+      );
     }
+    await loadProducts();
+  }
+
+  Future<void> recordStockOut({
+    required int productId,
+    required String reasonCategory,
+    required double qty,
+    required String note,
+    bool moveToDamagedBucket = false,
+    int userId = 1,
+    String userName = 'Admin',
+    String userRole = '',
+  }) async {
+    await DatabaseHelper.instance.recordProductStockOut(
+      productId: productId,
+      reasonCategory: reasonCategory,
+      qty: qty,
+      note: note,
+      moveToDamagedBucket: moveToDamagedBucket,
+      userId: userId,
+      userName: userName,
+      userRole: userRole,
+    );
     await loadProducts();
   }
 
@@ -87,19 +121,77 @@ class ProductProvider extends ChangeNotifier {
     await loadProducts();
   }
 
-  Future<int> importProducts(List<ProductModel> list) async {
-    int count = 0;
-    for (final p in list) {
-      try {
-        if (p.barcode.isNotEmpty) {
-          final conflict = await checkBarcodeConflict(p.barcode);
-          if (conflict != null) continue;
-        }
-        await DatabaseHelper.instance.insertProduct(p);
-        count++;
-      } catch (_) {}
-    }
+  Future<ExcelImportPreview> previewExcelImport(
+    ProductExcelParseResult parsed, {
+    ExcelImportConflictMode mode = ExcelImportConflictMode.skipDuplicates,
+  }) {
+    return ProductExcelDao().previewImport(parsed, mode: mode);
+  }
+
+  Future<ProductExcelImportSummary> executeExcelImport(
+    ProductExcelParseResult parsed, {
+    ExcelImportConflictMode mode = ExcelImportConflictMode.skipDuplicates,
+    bool preserveExistingCostOnUpdate = false,
+    int userId = 1,
+    String userName = 'Admin',
+    String userRole = AppRoles.admin,
+  }) async {
+    final summary = await ProductExcelDao().executeImport(
+      parsed,
+      mode: mode,
+      preserveExistingCostOnUpdate: preserveExistingCostOnUpdate,
+      userId: userId,
+      userName: userName,
+      userRole: userRole,
+    );
     await loadProducts();
-    return count;
+    return summary;
+  }
+
+  Future<int> importProducts(List<ProductModel> list) async {
+    if (list.isEmpty) return 0;
+    final rows = <ParsedProductExcelRow>[];
+    for (int i = 0; i < list.length; i++) {
+      final p = list[i];
+      rows.add(
+        ParsedProductExcelRow(
+          rowNumber: i + 2,
+          code: p.code.trim(),
+          name: ExcelService.normalizeDisplayText(p.name),
+          barcode: p.barcode.trim(),
+          category: p.category.trim().isEmpty ? 'Umum' : p.category.trim(),
+          baseUnit: p.baseUnit.trim().isEmpty ? 'Pcs' : p.baseUnit.trim(),
+          costPrice: p.costPrice,
+          sellingPrice: p.sellingPrice,
+          stock: p.isService ? 0.0 : p.stock,
+          minStockAlert: p.isService ? 0.0 : p.minStockAlert,
+          isService: p.isService,
+          brand: p.brand,
+          model: p.model,
+          description: p.description,
+        ),
+      );
+    }
+    final summary = await executeExcelImport(
+      ProductExcelParseResult(
+        fileName: 'import_list.xlsx',
+        sheetName: 'Master Produk',
+        rows: rows,
+        recognizedColumns: const [
+          'sku',
+          'name',
+          'barcode',
+          'category',
+          'baseUnit',
+          'costPrice',
+          'sellingPrice',
+          'stock',
+          'minStockAlert',
+          'type',
+        ],
+      ),
+      mode: ExcelImportConflictMode.skipDuplicates,
+    );
+    return summary.insertedCount;
   }
 }

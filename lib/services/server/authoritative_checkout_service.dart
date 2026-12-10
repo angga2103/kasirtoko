@@ -2,8 +2,10 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
+import '../../database/cashier_accountability_dao.dart';
 import '../../database/db_helper.dart';
 import '../../database/multi_device_dao.dart';
+import '../../models/cashier_accountability.dart';
 import '../../models/cash_register.dart';
 import '../../models/paired_terminal.dart';
 import '../../models/print_job.dart';
@@ -117,11 +119,43 @@ class AuthoritativeCheckoutService {
       );
     }
 
-    // 2. Shift & Cash Register validation
+    // 2. Shift, Cash Register & Personal Accountability validation
     final requestedShiftId = (payload['shift_id'] as num?)?.toInt();
     final requestedRegId = (payload['cash_register_id'] as num?)?.toInt();
+    final requestedAcctId = (payload['accountability_session_id'] as num?)?.toInt();
+    final acctDao = CashierAccountabilityDao(dbHelper: _dbHelper);
+    CashierAccountabilitySessionModel? openAcct;
+    if (cashier.id != null) {
+      openAcct = await acctDao.getOpenSessionForCashier(cashier.id!);
+      if (requestedAcctId != null &&
+          (openAcct == null || openAcct.id != requestedAcctId)) {
+        final localDb = await _dbHelper.database;
+        final r = await localDb.query(
+          'cashier_accountability_sessions',
+          where: 'id = ?',
+          whereArgs: [requestedAcctId],
+          limit: 1,
+        );
+        if (r.isEmpty) {
+          throw CheckoutDomainException(
+            httpStatus: 409,
+            errorCode: 'ACCOUNTABILITY_SESSION_INVALID',
+            message: 'Sesi kasir #$requestedAcctId tidak ditemukan.',
+          );
+        }
+        final cand = CashierAccountabilitySessionModel.fromMap(r.first);
+        if (cand.cashierId != cashier.id || !cand.isOpen) {
+          throw CheckoutDomainException(
+            httpStatus: 409,
+            errorCode: 'ACCOUNTABILITY_SESSION_INVALID',
+            message: 'Sesi kasir #${cand.sessionCode} bukan milik Anda atau sudah ditutup.',
+          );
+        }
+        openAcct = cand;
+      }
+    }
 
-    late final CashRegisterModel authorizedReg;
+    CashRegisterModel? authorizedReg;
     try {
       authorizedReg = await _dbHelper.resolveAuthorizedCashRegister(
         cashierId: cashier.id!,
@@ -129,38 +163,56 @@ class AuthoritativeCheckoutService {
         requestedRegisterId: requestedRegId,
       );
     } catch (e) {
-      throw CheckoutDomainException(
-        httpStatus: 409,
-        errorCode: 'REGISTER_UNAUTHORIZED',
-        message: e.toString().replaceFirst('Bad state: ', ''),
-      );
+      if (openAcct == null) {
+        throw CheckoutDomainException(
+          httpStatus: 409,
+          errorCode: 'REGISTER_UNAUTHORIZED',
+          message: e.toString().replaceFirst('Bad state: ', ''),
+        );
+      }
     }
 
-    final activeShift = await _dbHelper.getCurrentOpenShift(
-      cashierId: cashier.id,
-      terminalId: terminal.terminalId,
-      cashRegisterId: authorizedReg.id,
-    );
-    if (activeShift == null || !activeShift.isOpen) {
+    final activeShift = authorizedReg != null
+        ? await _dbHelper.getCurrentOpenShift(
+            cashierId: cashier.id,
+            terminalId: terminal.terminalId,
+            cashRegisterId: authorizedReg.id,
+          )
+        : null;
+
+    int? effectiveShiftId;
+    if (activeShift != null && activeShift.isOpen) {
+      final isIndividualBlocked =
+          activeShift.drawerMode == DrawerMode.individualDrawer &&
+          activeShift.cashierId != cashier.id;
+      if (requestedShiftId != null && requestedShiftId != activeShift.id) {
+        throw CheckoutDomainException(
+          httpStatus: 409,
+          errorCode: 'SHIFT_CONFLICT',
+          message: 'Shift aktif saat ini adalah #${activeShift.id}, bukan #$requestedShiftId.',
+        );
+      }
+      if (isIndividualBlocked) {
+        if (openAcct != null && openAcct.shiftId == null && requestedShiftId == null) {
+          // Independent accountability session without physical drawer conflict
+          effectiveShiftId = null;
+        } else {
+          throw const CheckoutDomainException(
+            httpStatus: 409,
+            errorCode: 'SHIFT_CONFLICT',
+            message: 'Mode INDIVIDUAL_DRAWER: kasir wajib bertransaksi pada shift pribadinya sendiri.',
+          );
+        }
+      } else {
+        effectiveShiftId = activeShift.id;
+      }
+    } else if (openAcct != null && openAcct.isOpen) {
+      effectiveShiftId = null;
+    } else {
       throw const CheckoutDomainException(
         httpStatus: 409,
         errorCode: 'SHIFT_CLOSED',
         message: 'Shift pada laci kas yang ditugaskan belum dibuka.',
-      );
-    }
-    if (requestedShiftId != null && requestedShiftId != activeShift.id) {
-      throw CheckoutDomainException(
-        httpStatus: 409,
-        errorCode: 'SHIFT_CONFLICT',
-        message: 'Shift aktif saat ini adalah #${activeShift.id}, bukan #$requestedShiftId.',
-      );
-    }
-    if (activeShift.drawerMode == DrawerMode.individualDrawer &&
-        activeShift.cashierId != cashier.id) {
-      throw const CheckoutDomainException(
-        httpStatus: 409,
-        errorCode: 'SHIFT_CONFLICT',
-        message: 'Mode INDIVIDUAL_DRAWER: kasir wajib bertransaksi pada shift pribadinya sendiri.',
       );
     }
 
@@ -387,7 +439,7 @@ class AuthoritativeCheckoutService {
     if (customerName.isEmpty) customerName = 'Pelanggan Umum';
 
     final requestedMethod = (payload['payment_method'] ?? 'tunai').toString().trim().toLowerCase();
-    const allowedMethods = {'tunai', 'qris', 'transfer', 'kasbon', 'saldo_kredit'};
+    const allowedMethods = {'tunai', 'qris', 'transfer', 'kasbon', 'saldo_kredit', 'campuran'};
     if (!allowedMethods.contains(requestedMethod)) {
       throw const CheckoutDomainException(
         httpStatus: 400,
@@ -401,15 +453,98 @@ class AuthoritativeCheckoutService {
     final effectiveMethod = netDue <= 0.01 && creditUsed > 0 ? 'saldo_kredit' : requestedMethod;
     final rawAmountPaid = (payload['amount_paid'] as num?)?.toDouble() ?? 0.0;
 
-    if (effectiveMethod == 'tunai' && rawAmountPaid + 0.01 < netDue) {
-      throw CheckoutDomainException(
-        httpStatus: 400,
-        errorCode: 'VALIDATION_ERROR',
-        message:
-            'Nominal uang tunai kurang (Tagihan Rp ${netDue.toStringAsFixed(0)}, Dibayar Rp ${rawAmountPaid.toStringAsFixed(0)}).',
-      );
+    double cashAmount = 0.0;
+    double qrisAmount = 0.0;
+    double transferAmount = 0.0;
+    double kasbonAmount = 0.0;
+    final breakdownRefs = <String, String>{};
+
+    if (effectiveMethod == 'campuran') {
+      cashAmount = (payload['cash_amount'] as num?)?.toDouble() ?? 0.0;
+      qrisAmount = (payload['qris_amount'] as num?)?.toDouble() ?? 0.0;
+      transferAmount = (payload['transfer_amount'] as num?)?.toDouble() ?? 0.0;
+      kasbonAmount = (payload['kasbon_amount'] as num?)?.toDouble() ?? 0.0;
+
+      final rawList = payload['payment_breakdown'];
+      if (rawList is List && rawList.isNotEmpty) {
+        double listCash = 0, listQris = 0, listTransfer = 0, listKasbon = 0;
+        for (final entry in rawList) {
+          if (entry is! Map) continue;
+          final m = (entry['method'] ?? '').toString().trim().toLowerCase();
+          final amt = (entry['amount'] as num?)?.toDouble() ?? 0.0;
+          final ref = (entry['reference_no'] ?? '').toString().trim();
+          if (amt < 0) {
+            throw const CheckoutDomainException(
+              httpStatus: 400,
+              errorCode: 'VALIDATION_ERROR',
+              message: 'Nominal komponen pembayaran campuran tidak boleh negatif.',
+            );
+          }
+          if (ref.isNotEmpty && m.isNotEmpty) breakdownRefs[m] = ref;
+          switch (m) {
+            case 'tunai':
+              listCash += amt;
+              break;
+            case 'qris':
+              listQris += amt;
+              break;
+            case 'transfer':
+              listTransfer += amt;
+              break;
+            case 'kasbon':
+              listKasbon += amt;
+              break;
+          }
+        }
+        if (cashAmount == 0 && qrisAmount == 0 && transferAmount == 0 && kasbonAmount == 0) {
+          cashAmount = listCash;
+          qrisAmount = listQris;
+          transferAmount = listTransfer;
+          kasbonAmount = listKasbon;
+        }
+      }
+
+      if (cashAmount < 0 || qrisAmount < 0 || transferAmount < 0 || kasbonAmount < 0) {
+        throw const CheckoutDomainException(
+          httpStatus: 400,
+          errorCode: 'VALIDATION_ERROR',
+          message: 'Komponen pembayaran campuran tidak boleh negatif.',
+        );
+      }
+      final splitSum = cashAmount + qrisAmount + transferAmount + kasbonAmount;
+      if ((splitSum - netDue).abs() > 1.0) {
+        throw CheckoutDomainException(
+          httpStatus: 400,
+          errorCode: 'VALIDATION_ERROR',
+          message:
+              'Total rincian pembayaran campuran (Rp ${splitSum.toStringAsFixed(0)}) harus sama dengan sisa tagihan (Rp ${netDue.toStringAsFixed(0)}).',
+        );
+      }
+      if (cashAmount > 0.001 && rawAmountPaid + 0.01 < cashAmount) {
+        throw CheckoutDomainException(
+          httpStatus: 400,
+          errorCode: 'VALIDATION_ERROR',
+          message:
+              'Uang tunai diterima (Rp ${rawAmountPaid.toStringAsFixed(0)}) kurang dari porsi tunai (Rp ${cashAmount.toStringAsFixed(0)}).',
+        );
+      }
+    } else {
+      if (effectiveMethod == 'tunai' && rawAmountPaid + 0.01 < netDue) {
+        throw CheckoutDomainException(
+          httpStatus: 400,
+          errorCode: 'VALIDATION_ERROR',
+          message:
+              'Nominal uang tunai kurang (Tagihan Rp ${netDue.toStringAsFixed(0)}, Dibayar Rp ${rawAmountPaid.toStringAsFixed(0)}).',
+        );
+      }
+      if (effectiveMethod == 'tunai') cashAmount = netDue;
+      if (effectiveMethod == 'qris') qrisAmount = netDue;
+      if (effectiveMethod == 'transfer') transferAmount = netDue;
+      if (effectiveMethod == 'kasbon') kasbonAmount = netDue;
     }
-    if ((effectiveMethod == 'kasbon' || effectiveMethod == 'saldo_kredit' || creditUsed > 0) &&
+
+    final bool hasKasbonPart = effectiveMethod == 'kasbon' || kasbonAmount > 0.001;
+    if ((hasKasbonPart || effectiveMethod == 'saldo_kredit' || creditUsed > 0) &&
         (customerId == null || customerName.toLowerCase() == 'pelanggan umum')) {
       throw const CheckoutDomainException(
         httpStatus: 409,
@@ -429,12 +564,42 @@ class AuthoritativeCheckoutService {
       }
     }
 
-    final double finalPaid = (effectiveMethod == 'tunai' || effectiveMethod == 'kasbon')
-        ? rawAmountPaid
-        : netDue;
-    final double finalChange = effectiveMethod == 'tunai'
-        ? (finalPaid - netDue).clamp(0.0, double.infinity)
-        : 0.0;
+    final double finalPaid = effectiveMethod == 'campuran'
+        ? (rawAmountPaid >= cashAmount ? rawAmountPaid : cashAmount)
+        : ((effectiveMethod == 'tunai' || effectiveMethod == 'kasbon') ? rawAmountPaid : netDue);
+    final double finalChange = effectiveMethod == 'campuran'
+        ? (cashAmount > 0.001 ? (finalPaid - cashAmount).clamp(0.0, double.infinity) : 0.0)
+        : (effectiveMethod == 'tunai' ? (finalPaid - netDue).clamp(0.0, double.infinity) : 0.0);
+
+    final breakdownList = <Map<String, dynamic>>[];
+    if (creditUsed > 0.001) {
+      breakdownList.add({'method': 'saldo_kredit', 'amount': creditUsed});
+    }
+    if (cashAmount > 0.001) {
+      breakdownList.add({
+        'method': 'tunai',
+        'amount': cashAmount,
+        'tendered': effectiveMethod == 'campuran' ? finalPaid : finalPaid,
+        'change': finalChange,
+      });
+    }
+    if (qrisAmount > 0.001) {
+      breakdownList.add({
+        'method': 'qris',
+        'amount': qrisAmount,
+        if (breakdownRefs['qris'] != null) 'reference_no': breakdownRefs['qris'],
+      });
+    }
+    if (transferAmount > 0.001) {
+      breakdownList.add({
+        'method': 'transfer',
+        'amount': transferAmount,
+        if (breakdownRefs['transfer'] != null) 'reference_no': breakdownRefs['transfer'],
+      });
+    }
+    if (kasbonAmount > 0.001) {
+      breakdownList.add({'method': 'kasbon', 'amount': kasbonAmount});
+    }
 
     // 8. Official Server Invoice & Atomic DB Insert
     final now = DateTime.now();
@@ -458,16 +623,18 @@ class AuthoritativeCheckoutService {
       'printed_at': now.toIso8601String(),
     };
 
+    final effectiveRegId = authorizedReg?.id ?? openAcct?.cashRegisterId ?? 1;
     final trx = TransactionModel(
       invoiceNumber: invoiceNumber,
       date: now,
       cashierId: cashier.id!,
       cashierName: cashier.name,
       terminalId: terminal.terminalId,
-      cashRegisterId: authorizedReg.id ?? 1,
+      cashRegisterId: effectiveRegId,
       idempotencyKey: cleanIdem,
       customerId: customerId,
-      shiftId: activeShift.id,
+      shiftId: effectiveShiftId,
+      accountabilitySessionId: openAcct?.id,
       customerName: customerName,
       customerPhone: customerPhone,
       subtotal: subtotal,
@@ -479,6 +646,11 @@ class AuthoritativeCheckoutService {
       grandTotal: grandTotal,
       paymentMethod: effectiveMethod,
       creditUsed: creditUsed,
+      cashAmount: cashAmount,
+      qrisAmount: qrisAmount,
+      transferAmount: transferAmount,
+      kasbonAmount: kasbonAmount,
+      paymentBreakdownJson: jsonEncode(breakdownList),
       amountPaid: finalPaid,
       changeAmount: finalChange,
       status: 'completed',
@@ -492,9 +664,10 @@ class AuthoritativeCheckoutService {
     try {
       insertedId = await _dbHelper.insertTransactionWithBroadcast(
         trx,
-        shiftId: activeShift.id,
+        shiftId: effectiveShiftId,
         terminalId: terminal.terminalId,
-        cashRegisterId: authorizedReg.id,
+        cashRegisterId: effectiveRegId,
+        accountabilitySessionId: openAcct?.id,
       );
     } catch (e) {
       throw CheckoutDomainException(
@@ -514,7 +687,7 @@ class AuthoritativeCheckoutService {
       'object_id': invoiceNumber,
       'before_value': '',
       'after_value':
-          'terminal=${terminal.terminalId}, shift=${activeShift.id}, reg=${authorizedReg.id}, total=${grandTotal.toStringAsFixed(0)}, method=$effectiveMethod',
+          'terminal=${terminal.terminalId}, shift=${effectiveShiftId ?? "-"}, acct=${openAcct?.id ?? "-"}, reg=$effectiveRegId, total=${grandTotal.toStringAsFixed(0)}, method=$effectiveMethod',
       'details': 'Transaksi $invoiceNumber disahkan oleh server untuk ${terminal.terminalName} (${cashier.name}).',
     });
 
@@ -528,9 +701,9 @@ class AuthoritativeCheckoutService {
 
     PrintJobModel? printJob;
     if (requestPrint) {
-      final printerId = terminal.defaultPrinterId ?? authorizedReg.printerId;
+      final printerId = terminal.defaultPrinterId ?? authorizedReg?.printerId;
       final canAutoOpenDrawer =
-          effectiveMethod == 'tunai' && terminal.allowAutoOpenDrawer;
+          savedTrx.netCashCollected > 0.001 && terminal.allowAutoOpenDrawer;
       printJob = await _dao.enqueuePrintJob(
         terminalId: terminal.terminalId,
         cashierId: cashier.id,

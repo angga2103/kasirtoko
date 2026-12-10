@@ -2,9 +2,12 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import '../../database/cashier_accountability_dao.dart';
 import '../../database/db_helper.dart';
 import '../../database/multi_device_dao.dart';
+import '../../models/cash_flow.dart';
 import '../../models/cash_register.dart';
+import '../../models/cashier_accountability.dart';
 import '../../models/customer.dart';
 import '../../models/paired_terminal.dart';
 import '../../models/print_job.dart';
@@ -13,6 +16,7 @@ import '../../models/receipt_config.dart';
 import '../../models/shift.dart';
 import '../../models/user.dart';
 import '../../utils/security_helper.dart';
+import '../evidence_photo_service.dart';
 import 'authoritative_checkout_service.dart';
 import 'lan_discovery_service.dart';
 import 'print_queue_worker.dart';
@@ -74,16 +78,19 @@ class _AuthenticatedDeviceContext {
 class LanPosServer {
   static const String protocolVersion = '1.1';
   static const int maxRequestBodyBytes = 512 * 1024;
+  static const int maxPhotoRequestBodyBytes = 2 * 1024 * 1024;
   static const int heartbeatIntervalSeconds = 4;
 
   final DatabaseHelper _dbHelper;
   final MultiDeviceDao _dao;
+  late final CashierAccountabilityDao _acctDao = CashierAccountabilityDao(dbHelper: _dbHelper);
   final TlsCertificateManager _certManager;
   final RequestSecurityValidator _securityValidator;
   final AuthoritativeCheckoutService _checkoutService;
   final PrintQueueWorker _printWorker;
   final LanDiscoveryResponder _discoveryResponder = LanDiscoveryResponder();
   final String? _configuredServerId;
+  final String? evidenceStorageDirPath;
   String _resolvedServerId = 'KASIRTOKO-ADMIN-1';
   List<String> _advertisedIps = const [];
   String Function()? activeNetworkModeResolver;
@@ -104,6 +111,7 @@ class LanPosServer {
     AuthoritativeCheckoutService? checkoutService,
     PrintQueueWorker? printWorker,
     String? serverId,
+    this.evidenceStorageDirPath,
     this.appVersion = '1.2.0',
     this.onConnectionsChanged,
     this.activeNetworkModeResolver,
@@ -315,6 +323,11 @@ class LanPosServer {
     if (matching.isNotEmpty) onConnectionsChanged?.call();
   }
 
+  /// Broadcasts real-time accountability / supervision state changes to connected Staff terminals.
+  void notifyAccountabilityUpdated(Map<String, dynamic> payload) {
+    unawaited(_broadcastWs('accountability_updated', payload));
+  }
+
   Future<void> _broadcastWs(String type, Map<String, dynamic> data) async {
     if (_wsClients.isEmpty) return;
     final syncVer = await _dao.getCatalogSyncVersion();
@@ -365,15 +378,19 @@ class LanPosServer {
         return;
       }
 
-      final rawBodyBytes = await _readBodyWithLimit(req);
+      final path = req.uri.path;
+      final method = req.method.toUpperCase();
+      final bodyLimit = path == '/api/v1/accountability/evidence-photos'
+          ? maxPhotoRequestBodyBytes
+          : maxRequestBodyBytes;
+      final rawBodyBytes = await _readBodyWithLimit(req, maxBytes: bodyLimit);
       if (rawBodyBytes == null) {
-        await _sendError(req, 413, 'PAYLOAD_TOO_LARGE', 'Ukuran payload melebihi batas 512 KB.');
+        final limitLabel = bodyLimit == maxPhotoRequestBodyBytes ? '2 MB' : '512 KB';
+        await _sendError(req, 413, 'PAYLOAD_TOO_LARGE', 'Ukuran payload melebihi batas $limitLabel.');
         return;
       }
       final bodyText = utf8.decode(rawBodyBytes);
       final bodySha256 = RequestSecurityValidator.sha256HexBytes(rawBodyBytes);
-      final path = req.uri.path;
-      final method = req.method.toUpperCase();
 
       // 1. Public LAN Discovery & Pairing Exchange
       if (method == 'GET' && path == '/api/v1/health') {
@@ -509,6 +526,47 @@ class LanPosServer {
         return;
       }
 
+      // 6. Per-Cashier Digital Cash Accountability, Staged Deposits, Expenses & Evidence Photos (v9)
+      if (method == 'GET' && path == '/api/v1/accountability/current') {
+        await _handleAccountabilityCurrent(req, sessionCtx.cashier);
+        return;
+      }
+      if (method == 'GET' && path == '/api/v1/accountability/history') {
+        await _handleAccountabilityHistory(req, sessionCtx.cashier);
+        return;
+      }
+      if (method == 'POST' && path == '/api/v1/accountability/open') {
+        await _handleAccountabilityOpen(req, deviceCtx.terminal, sessionCtx.cashier, bodyText);
+        return;
+      }
+      if (method == 'POST' && path == '/api/v1/accountability/expenses') {
+        await _handleAccountabilityExpense(req, deviceCtx.terminal, sessionCtx.cashier, bodyText);
+        return;
+      }
+      if (method == 'POST' && path == '/api/v1/accountability/deposits') {
+        await _handleAccountabilityDeposit(req, deviceCtx.terminal, sessionCtx.cashier, bodyText);
+        return;
+      }
+      if (method == 'POST' && path == '/api/v1/accountability/close') {
+        await _handleAccountabilityClose(req, deviceCtx.terminal, sessionCtx.cashier, bodyText);
+        return;
+      }
+      if (method == 'POST' && path == '/api/v1/accountability/shortage-payments') {
+        await _handleAccountabilityShortagePayment(req, sessionCtx.cashier, bodyText);
+        return;
+      }
+      if (method == 'POST' && path == '/api/v1/accountability/evidence-photos') {
+        await _handleAccountabilityUploadPhoto(req, deviceCtx.terminal, sessionCtx.cashier, bodyText);
+        return;
+      }
+      if (method == 'GET' && path.startsWith('/api/v1/accountability/reconcile-idempotency/')) {
+        final key = Uri.decodeComponent(
+          path.substring('/api/v1/accountability/reconcile-idempotency/'.length),
+        );
+        await _handleReconcileAccountabilityIdempotency(req, sessionCtx.cashier, key);
+        return;
+      }
+
       await _sendError(req, 404, 'NOT_FOUND', 'Endpoint $method $path tidak ditemukan.');
     } catch (e) {
       try {
@@ -517,11 +575,11 @@ class LanPosServer {
     }
   }
 
-  Future<List<int>?> _readBodyWithLimit(HttpRequest req) async {
+  Future<List<int>?> _readBodyWithLimit(HttpRequest req, {int maxBytes = maxRequestBodyBytes}) async {
     final chunks = <int>[];
     await for (final chunk in req) {
       chunks.addAll(chunk);
-      if (chunks.length > maxRequestBodyBytes) {
+      if (chunks.length > maxBytes) {
         return null;
       }
     }
@@ -826,7 +884,12 @@ class LanPosServer {
   Future<void> _handleAuthCashiers(HttpRequest req) async {
     final users = await _dbHelper.getUsers();
     final cashiers = users
-        .where((u) => u.isActive && u.hasPermission(AppPermissions.accessPos))
+        .where(
+          (u) =>
+              u.isActive &&
+              !u.isSales &&
+              u.hasPermission(AppPermissions.accessPos),
+        )
         .map((u) => {
               'id': u.id,
               'name': u.name,
@@ -880,12 +943,14 @@ class LanPosServer {
     }
 
     final cashier = attempt.user!;
-    if (!cashier.hasPermission(AppPermissions.accessPos)) {
+    if (cashier.isSales || !cashier.hasPermission(AppPermissions.accessPos)) {
       await _sendError(
         req,
         403,
         'PERMISSION_DENIED',
-        'Akun "${cashier.name}" tidak memiliki hak akses Kasir (POS).',
+        cashier.isSales
+            ? 'Akun Sales Lapangan ("${cashier.name}") tidak diizinkan login ke terminal kasir LAN StafKasirtoko.'
+            : 'Akun "${cashier.name}" tidak memiliki hak akses Kasir (POS).',
       );
       return;
     }
@@ -1051,9 +1116,13 @@ class LanPosServer {
       terminalId: terminal.terminalId,
       cashRegisterId: authorized?.id,
     );
+    final openAcct = cashier.id != null
+        ? await _acctDao.getOpenSessionForCashier(cashier.id!)
+        : null;
     await _sendOk(req, {
       'drawer_mode': mode,
       'is_open': shift?.isOpen ?? false,
+      'has_active_accountability_session': openAcct?.isOpen ?? false,
       'cash_register': authorized == null
           ? null
           : {
@@ -1063,6 +1132,7 @@ class LanPosServer {
               'is_shared': authorized.isShared,
             },
       'shift': shift != null ? _shiftToJson(shift) : null,
+      'open_accountability_session': openAcct?.toApiJson(),
     });
   }
 
@@ -1109,14 +1179,17 @@ class LanPosServer {
         terminalId: terminal.terminalId,
         cashRegisterId: reg.id,
       );
+      final openAcct = await _acctDao.getOpenSessionForCashier(cashier.id!);
       unawaited(_broadcastWs('shift_changed', {
         'shift_id': shiftId,
         'status': 'open',
         'cash_register_id': reg.id,
         'cashier_id': cashier.id,
+        'accountability_session_id': openAcct?.id,
       }));
       await _sendOk(req, {
         'shift': opened != null ? _shiftToJson(opened) : {'id': shiftId},
+        'accountability_session': openAcct?.toApiJson(),
         'cash_register': {
           'id': reg.id,
           'register_code': reg.registerCode,
@@ -1194,6 +1267,551 @@ class LanPosServer {
     } on StateError catch (e) {
       await _sendError(req, 409, 'SHIFT_CLOSE_ERROR', e.message);
     }
+  }
+
+  // ==================== ACCOUNTABILITY & EVIDENCE PHOTO HANDLERS (V9) ====================
+
+  String _extractIdemKey(HttpRequest req, Map<String, dynamic>? json) {
+    final hdr = (req.headers.value('X-Idempotency-Key') ?? '').trim();
+    if (hdr.isNotEmpty) return hdr;
+    return (json?['idempotency_key'] ?? '').toString().trim();
+  }
+
+  Future<void> _handleAccountabilityCurrent(HttpRequest req, UserModel cashier) async {
+    final summary = await _acctDao.getPersonalSummaryForCashier(cashier.id!);
+    await _sendOk(req, {
+      'cashier_id': cashier.id,
+      'cashier_name': cashier.name,
+      ...summary,
+    });
+  }
+
+  Future<void> _handleAccountabilityHistory(HttpRequest req, UserModel cashier) async {
+    final summary = await _acctDao.getPersonalSummaryForCashier(cashier.id!);
+    await _sendOk(req, {
+      'cashier_id': cashier.id,
+      'cashier_name': cashier.name,
+      'sessions': summary['sessions'],
+      'deposits': summary['deposits'],
+      'expenses': summary['expenses'],
+      'discrepancies': summary['discrepancies'],
+      'shortage_payments': summary['shortage_payments'],
+      'total_confirmed_obligation': summary['total_confirmed_obligation'],
+      'total_under_investigation': summary['total_under_investigation'],
+    });
+  }
+
+  Future<void> _handleAccountabilityOpen(
+    HttpRequest req,
+    PairedTerminalModel terminal,
+    UserModel cashier,
+    String bodyText,
+  ) async {
+    final json = _tryDecodeMap(bodyText);
+    if (json == null) {
+      await _sendError(req, 400, 'VALIDATION_ERROR', 'Body JSON buka sesi kasir tidak valid.');
+      return;
+    }
+    final openingCash = (json['opening_cash'] as num?)?.toDouble() ?? 0.0;
+    if (openingCash < 0) {
+      await _sendError(req, 400, 'VALIDATION_ERROR', 'Modal awal tidak boleh negatif.');
+      return;
+    }
+    final storageType = (json['storage_type'] ?? StorageContainerType.cashBox).toString();
+    final storageLabel = json['storage_label']?.toString();
+    final shiftId = (json['shift_id'] as num?)?.toInt();
+    final regId = (json['cash_register_id'] as num?)?.toInt();
+    final notes = (json['note'] ?? '').toString();
+    final idem = _extractIdemKey(req, json);
+
+    try {
+      final res = await _acctDao.openSession(
+        cashierId: cashier.id!,
+        cashierName: cashier.name,
+        terminalId: terminal.terminalId,
+        shiftId: shiftId,
+        cashRegisterId: regId,
+        storageType: storageType,
+        storageLabel: storageLabel,
+        openingCash: openingCash,
+        notes: notes,
+        openIdempotencyKey: idem,
+      );
+      if (!res.idempotentReplay) {
+        notifyAccountabilityUpdated({
+          'action': 'session_opened',
+          'cashier_id': cashier.id,
+          'session_id': res.session.id,
+        });
+      }
+      await _sendOk(req, {
+        'idempotent_replay': res.idempotentReplay,
+        'session': res.session.toApiJson(),
+      }, statusCode: res.idempotentReplay ? 200 : 201);
+    } on StateError catch (e) {
+      await _sendError(req, 409, 'ACCOUNTABILITY_CONFLICT', e.message);
+    }
+  }
+
+  Future<void> _handleAccountabilityExpense(
+    HttpRequest req,
+    PairedTerminalModel terminal,
+    UserModel cashier,
+    String bodyText,
+  ) async {
+    final json = _tryDecodeMap(bodyText);
+    if (json == null) {
+      await _sendError(req, 400, 'VALIDATION_ERROR', 'Body JSON pengajuan pengeluaran tidak valid.');
+      return;
+    }
+    final amount = (json['amount'] as num?)?.toDouble() ?? 0.0;
+    final category = (json['category'] ?? 'Operasional Lainnya').toString().trim();
+    final note = (json['note'] ?? '').toString().trim();
+    final reqSessId = (json['accountability_session_id'] as num?)?.toInt();
+    final evUuid = (json['evidence_photo_uuid'] ?? '').toString().trim();
+    final idem = _extractIdemKey(req, json);
+
+    if (amount <= 0) {
+      await _sendError(req, 400, 'VALIDATION_ERROR', 'Nominal pengeluaran harus lebih dari Rp 0.');
+      return;
+    }
+
+    try {
+      final res = await _acctDao.submitCashExpense(
+        cashierId: cashier.id!,
+        cashierName: cashier.name,
+        category: category.isEmpty ? 'Operasional Lainnya' : category,
+        amount: amount,
+        note: note,
+        terminalId: terminal.terminalId,
+        accountabilitySessionId: reqSessId,
+        submittedByAdmin: false, // STRICT: Staff expenses NEVER self-approve
+        evidencePhotoUuid: evUuid,
+        idempotencyKey: idem,
+      );
+      if (!res.idempotentReplay) {
+        notifyAccountabilityUpdated({
+          'action': 'expense_submitted',
+          'cashier_id': cashier.id,
+          'cash_flow_id': res.flow.id,
+          'approval_status': res.flow.approvalStatus,
+        });
+      }
+      final personal = await _acctDao.getPersonalSummaryForCashier(cashier.id!);
+      await _sendOk(req, {
+        'idempotent_replay': res.idempotentReplay,
+        'expense': {
+          'id': res.flow.id,
+          'accountability_session_id': res.flow.accountabilitySessionId,
+          'category': res.flow.category,
+          'amount': res.flow.amount,
+          'approval_status': res.flow.approvalStatus,
+          'evidence_photo_uuid': res.flow.evidencePhotoUuid,
+          'evidence_hash': res.flow.evidenceHash,
+          'note': res.flow.note,
+          'date': res.flow.date.toIso8601String(),
+        },
+        'open_session': personal['open_session'],
+      }, statusCode: res.idempotentReplay ? 200 : 201);
+    } on StateError catch (e) {
+      await _sendError(req, 409, 'ACCOUNTABILITY_CONFLICT', e.message);
+    }
+  }
+
+  Future<void> _handleAccountabilityDeposit(
+    HttpRequest req,
+    PairedTerminalModel terminal,
+    UserModel cashier,
+    String bodyText,
+  ) async {
+    final json = _tryDecodeMap(bodyText);
+    if (json == null) {
+      await _sendError(req, 400, 'VALIDATION_ERROR', 'Body JSON laporan setoran tidak valid.');
+      return;
+    }
+    var reqSessId = (json['accountability_session_id'] as num?)?.toInt();
+    if (reqSessId == null) {
+      final open = await _acctDao.getOpenSessionForCashier(cashier.id!);
+      reqSessId = open?.id;
+    }
+    final reportedAmount = (json['reported_amount'] as num?)?.toDouble() ?? 0.0;
+    if (reqSessId == null) {
+      await _sendError(req, 409, 'NO_ACTIVE_SESSION', 'Tidak ada sesi kasir target untuk dilaporkan setoran.');
+      return;
+    }
+    if (reportedAmount <= 0) {
+      await _sendError(req, 400, 'VALIDATION_ERROR', 'Nominal setoran harus lebih dari Rp 0.');
+      return;
+    }
+
+    try {
+      final res = await _acctDao.reportDeposit(
+        accountabilitySessionId: reqSessId,
+        cashierId: cashier.id!,
+        cashierName: cashier.name,
+        reportedAmount: reportedAmount,
+        terminalId: terminal.terminalId,
+        depositStage: (json['deposit_stage'] ?? 'partial_mid_shift').toString(),
+        storageLocation: (json['storage_location'] ?? '').toString(),
+        custodyHolderName: (json['custody_holder_name'] ?? '').toString(),
+        cashierNote: (json['cashier_note'] ?? '').toString(),
+        evidencePhotoUuid: (json['evidence_photo_uuid'] ?? '').toString(),
+        idempotencyKey: _extractIdemKey(req, json),
+      );
+      if (!res.idempotentReplay) {
+        notifyAccountabilityUpdated({
+          'action': 'deposit_reported',
+          'cashier_id': cashier.id,
+          'session_id': res.session.id,
+          'deposit_id': res.deposit.id,
+        });
+      }
+      await _sendOk(req, {
+        'idempotent_replay': res.idempotentReplay,
+        'deposit': res.deposit.toApiJson(),
+        'session': res.session.toApiJson(),
+      }, statusCode: res.idempotentReplay ? 200 : 201);
+    } on StateError catch (e) {
+      await _sendError(req, 409, 'ACCOUNTABILITY_CONFLICT', e.message);
+    }
+  }
+
+  Future<void> _handleAccountabilityClose(
+    HttpRequest req,
+    PairedTerminalModel terminal,
+    UserModel cashier,
+    String bodyText,
+  ) async {
+    final json = _tryDecodeMap(bodyText);
+    if (json == null) {
+      await _sendError(req, 400, 'VALIDATION_ERROR', 'Body JSON tutup sesi tidak valid.');
+      return;
+    }
+    var reqSessId = (json['accountability_session_id'] as num?)?.toInt();
+    if (reqSessId == null) {
+      final open = await _acctDao.getOpenSessionForCashier(cashier.id!);
+      reqSessId = open?.id;
+    }
+    final countedCash = (json['counted_cash'] as num?)?.toDouble();
+    if (reqSessId == null) {
+      await _sendError(req, 409, 'NO_ACTIVE_SESSION', 'Sesi pertanggungjawaban aktif tidak ditemukan.');
+      return;
+    }
+    if (countedCash == null || countedCash < 0) {
+      await _sendError(req, 400, 'VALIDATION_ERROR', 'counted_cash (>= 0) wajib diisi.');
+      return;
+    }
+
+    try {
+      final res = await _acctDao.closeSession(
+        accountabilitySessionId: reqSessId,
+        actorUserId: cashier.id!,
+        actorName: cashier.name,
+        countedCash: countedCash,
+        reportedDepositAmount: (json['reported_deposit_amount'] as num?)?.toDouble(),
+        terminalId: terminal.terminalId,
+        storageLocation: (json['storage_location'] ?? '').toString(),
+        note: (json['note'] ?? '').toString(),
+        evidencePhotoUuid: (json['evidence_photo_uuid'] ?? '').toString(),
+        idempotencyKey: _extractIdemKey(req, json),
+      );
+      if (!res.idempotentReplay) {
+        notifyAccountabilityUpdated({
+          'action': 'session_closed',
+          'cashier_id': cashier.id,
+          'session_id': res.session.id,
+        });
+      }
+      await _sendOk(req, {
+        'idempotent_replay': res.idempotentReplay,
+        'session': res.session.toApiJson(),
+        'closing_deposit': res.closingDeposit?.toApiJson(),
+        'shared_shift_kept_open': res.sharedShiftKeptOpen,
+      });
+    } on StateError catch (e) {
+      await _sendError(req, 409, 'ACCOUNTABILITY_CONFLICT', e.message);
+    }
+  }
+
+  Future<void> _handleAccountabilityShortagePayment(
+    HttpRequest req,
+    UserModel cashier,
+    String bodyText,
+  ) async {
+    final json = _tryDecodeMap(bodyText);
+    if (json == null) {
+      await _sendError(req, 400, 'VALIDATION_ERROR', 'Body JSON pembayaran kekurangan tidak valid.');
+      return;
+    }
+    final caseId = (json['discrepancy_case_id'] as num?)?.toInt();
+    final amount = (json['amount'] as num?)?.toDouble() ?? 0.0;
+    if (caseId == null || amount <= 0) {
+      await _sendError(req, 400, 'VALIDATION_ERROR', 'discrepancy_case_id dan amount > 0 wajib diisi.');
+      return;
+    }
+    // Verify case belongs to logged-in cashier
+    final summary = await _acctDao.getPersonalSummaryForCashier(cashier.id!);
+    final ownCases = (summary['discrepancies'] as List)
+        .whereType<Map>()
+        .where((c) => (c['id'] as num?)?.toInt() == caseId)
+        .toList();
+    if (ownCases.isEmpty) {
+      await _sendError(req, 403, 'PERMISSION_DENIED', 'Kasus selisih ini bukan milik akun kasir Anda.');
+      return;
+    }
+
+    try {
+      final res = await _acctDao.recordShortagePayment(
+        discrepancyCaseId: caseId,
+        amount: amount,
+        actorUserId: cashier.id!,
+        actorName: cashier.name,
+        paymentMethod: (json['payment_method'] ?? 'tunai').toString(),
+        autoConfirmByAdmin: false, // STRICT: Staff repayments wait Admin confirmation
+        note: (json['note'] ?? '').toString(),
+        evidencePhotoUuid: (json['evidence_photo_uuid'] ?? '').toString(),
+        idempotencyKey: _extractIdemKey(req, json),
+      );
+      if (!res.idempotentReplay) {
+        notifyAccountabilityUpdated({
+          'action': 'shortage_payment_submitted',
+          'cashier_id': cashier.id,
+          'case_id': caseId,
+          'payment_id': res.payment.id,
+        });
+      }
+      await _sendOk(req, {
+        'idempotent_replay': res.idempotentReplay,
+        'payment': res.payment.toApiJson(),
+        'discrepancy_case': res.discrepancyCase.toApiJson(),
+      }, statusCode: res.idempotentReplay ? 200 : 201);
+    } on StateError catch (e) {
+      await _sendError(req, 409, 'ACCOUNTABILITY_CONFLICT', e.message);
+    }
+  }
+
+  Future<void> _handleAccountabilityUploadPhoto(
+    HttpRequest req,
+    PairedTerminalModel terminal,
+    UserModel cashier,
+    String bodyText,
+  ) async {
+    final json = _tryDecodeMap(bodyText);
+    if (json == null) {
+      await _sendError(req, 400, 'VALIDATION_ERROR', 'Body JSON unggah foto bukti tidak valid.');
+      return;
+    }
+    final b64 = (json['image_base64'] ?? '').toString();
+    final expectedSha = (json['sha256_hex'] ?? '').toString().trim();
+    final preferredUuid = (json['photo_uuid'] ?? '').toString().trim();
+    final linkedType = (json['linked_type'] ?? EvidenceLinkType.expense).toString();
+    final linkedId = (json['linked_id'] ?? '').toString();
+    final caption = (json['caption'] ?? '').toString();
+    final idem = _extractIdemKey(req, json);
+    var reqSessId = (json['accountability_session_id'] as num?)?.toInt();
+
+    final db = await _dbHelper.database;
+    if (idem.isNotEmpty) {
+      final existingByIdem = await db.query(
+        'evidence_photos',
+        where: 'idempotency_key = ?',
+        whereArgs: [idem],
+        limit: 1,
+      );
+      if (existingByIdem.isNotEmpty) {
+        final existing = EvidencePhotoModel.fromMap(existingByIdem.first);
+        await _sendOk(req, {
+          'idempotent_replay': true,
+          'evidence_photo': {
+            'id': existing.id,
+            'photo_uuid': existing.photoUuid,
+            'sha256_hex': existing.sha256Hex,
+            'size_bytes': existing.sizeBytes,
+            'linked_type': existing.linkedType,
+            'linked_id': existing.linkedId,
+          },
+        });
+        return;
+      }
+    }
+    if (preferredUuid.isNotEmpty) {
+      final existingByUuid = await db.query(
+        'evidence_photos',
+        where: 'photo_uuid = ?',
+        whereArgs: [preferredUuid],
+        limit: 1,
+      );
+      if (existingByUuid.isNotEmpty) {
+        final existing = EvidencePhotoModel.fromMap(existingByUuid.first);
+        await _sendOk(req, {
+          'idempotent_replay': true,
+          'evidence_photo': {
+            'id': existing.id,
+            'photo_uuid': existing.photoUuid,
+            'sha256_hex': existing.sha256Hex,
+            'size_bytes': existing.sizeBytes,
+            'linked_type': existing.linkedType,
+            'linked_id': existing.linkedId,
+          },
+        });
+        return;
+      }
+    }
+
+    if (reqSessId != null) {
+      final sRows = await db.query(
+        'cashier_accountability_sessions',
+        columns: ['cashier_id'],
+        where: 'id = ?',
+        whereArgs: [reqSessId],
+        limit: 1,
+      );
+      if (sRows.isEmpty || (sRows.first['cashier_id'] as num?)?.toInt() != cashier.id) {
+        await _sendError(req, 403, 'PERMISSION_DENIED', 'Sesi tidak ditemukan atau bukan milik Anda.');
+        return;
+      }
+    } else {
+      reqSessId = (await _acctDao.getOpenSessionForCashier(cashier.id!))?.id;
+    }
+
+    try {
+      final saved = await EvidencePhotoService.saveUploadedEvidence(
+        base64Data: b64,
+        expectedSha256: expectedSha.isEmpty ? null : expectedSha,
+        preferredPhotoUuid: preferredUuid.isEmpty ? null : preferredUuid,
+        prefix: 'staff_${linkedType.replaceAll('_', '-')}',
+        customDirectoryPath: evidenceStorageDirPath,
+      );
+      final registered = await _acctDao.registerEvidencePhoto(
+        photo: EvidencePhotoModel(
+          photoUuid: saved.photoUuid,
+          sha256Hex: saved.sha256Hex,
+          filePath: saved.filePath,
+          sizeBytes: saved.sizeBytes,
+          sourceOrigin: 'staff_terminal',
+          uploadedById: cashier.id ?? 0,
+          uploadedByName: cashier.name,
+          terminalId: terminal.terminalId,
+          accountabilitySessionId: reqSessId,
+          linkedType: linkedType,
+          linkedId: linkedId,
+          caption: caption,
+          idempotencyKey: idem.isEmpty ? null : idem,
+        ),
+      );
+      notifyAccountabilityUpdated({
+        'action': 'evidence_uploaded',
+        'cashier_id': cashier.id,
+        'photo_uuid': registered.photoUuid,
+      });
+      await _sendOk(req, {
+        'idempotent_replay': false,
+        'evidence_photo': {
+          'id': registered.id,
+          'photo_uuid': registered.photoUuid,
+          'sha256_hex': registered.sha256Hex,
+          'size_bytes': registered.sizeBytes,
+          'linked_type': registered.linkedType,
+          'linked_id': registered.linkedId,
+        },
+      }, statusCode: 201);
+    } on FormatException catch (e) {
+      await _sendError(req, 400, 'INVALID_EVIDENCE_PHOTO', e.message);
+    }
+  }
+
+  Future<void> _handleReconcileAccountabilityIdempotency(
+    HttpRequest req,
+    UserModel cashier,
+    String key,
+  ) async {
+    final cleanKey = key.trim();
+    if (cleanKey.isEmpty) {
+      await _sendError(req, 400, 'VALIDATION_ERROR', 'idempotency_key wajib diisi.');
+      return;
+    }
+    final db = await _dbHelper.database;
+    final dep = await db.query(
+      'cashier_deposits',
+      where: 'idempotency_key = ? AND cashier_id = ?',
+      whereArgs: [cleanKey, cashier.id],
+      limit: 1,
+    );
+    if (dep.isNotEmpty) {
+      await _sendOk(req, {
+        'found': true,
+        'kind': 'deposit',
+        'record': CashierDepositModel.fromMap(dep.first).toApiJson(),
+      });
+      return;
+    }
+    final exp = await db.query(
+      'cash_flows',
+      where: 'idempotency_key = ? AND cashier_id = ?',
+      whereArgs: [cleanKey, cashier.id],
+      limit: 1,
+    );
+    if (exp.isNotEmpty) {
+      final cf = CashFlowModel.fromMap(exp.first);
+      await _sendOk(req, {
+        'found': true,
+        'kind': 'expense',
+        'record': {
+          'id': cf.id,
+          'amount': cf.amount,
+          'approval_status': cf.approvalStatus,
+        },
+      });
+      return;
+    }
+    final pay = await db.query(
+      'cashier_shortage_payments',
+      where: 'idempotency_key = ? AND cashier_id = ?',
+      whereArgs: [cleanKey, cashier.id],
+      limit: 1,
+    );
+    if (pay.isNotEmpty) {
+      await _sendOk(req, {
+        'found': true,
+        'kind': 'shortage_payment',
+        'record': CashierShortagePaymentModel.fromMap(pay.first).toApiJson(),
+      });
+      return;
+    }
+    final closedSess = await db.query(
+      'cashier_accountability_sessions',
+      where: 'close_idempotency_key = ? AND cashier_id = ?',
+      whereArgs: [cleanKey, cashier.id],
+      limit: 1,
+    );
+    if (closedSess.isNotEmpty) {
+      await _sendOk(req, {
+        'found': true,
+        'kind': 'close_session',
+        'record': CashierAccountabilitySessionModel.fromMap(closedSess.first).toApiJson(),
+      });
+      return;
+    }
+    final photo = await db.query(
+      'evidence_photos',
+      where: 'idempotency_key = ? AND uploaded_by_id = ?',
+      whereArgs: [cleanKey, cashier.id],
+      limit: 1,
+    );
+    if (photo.isNotEmpty) {
+      final ep = EvidencePhotoModel.fromMap(photo.first);
+      await _sendOk(req, {
+        'found': true,
+        'kind': 'evidence_photo',
+        'record': {
+          'id': ep.id,
+          'photo_uuid': ep.photoUuid,
+          'sha256_hex': ep.sha256Hex,
+        },
+      });
+      return;
+    }
+    await _sendOk(req, {'found': false});
   }
 
   Future<void> _handleCatalogProducts(HttpRequest req) async {

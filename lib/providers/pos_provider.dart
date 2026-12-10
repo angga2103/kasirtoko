@@ -56,6 +56,10 @@ class PosProvider extends ChangeNotifier {
   String _selectedPaymentMethod = 'tunai';
   double _creditUsed = 0.0;
   double _amountPaid = 0.0;
+  double _splitCashAmount = 0.0;
+  double _splitQrisAmount = 0.0;
+  double _splitTransferAmount = 0.0;
+  double _splitKasbonAmount = 0.0;
   bool _isCheckingOut = false;
   final List<HeldOrder> _heldOrders = [];
 
@@ -82,6 +86,10 @@ class PosProvider extends ChangeNotifier {
   double get creditUsed => _creditUsed;
   double get netPayable => (grandTotal - _creditUsed).clamp(0.0, grandTotal);
   double get amountPaid => _amountPaid;
+  double get splitCashAmount => _splitCashAmount;
+  double get splitQrisAmount => _splitQrisAmount;
+  double get splitTransferAmount => _splitTransferAmount;
+  double get splitKasbonAmount => _splitKasbonAmount;
   bool get isCheckingOut => _isCheckingOut;
   List<HeldOrder> get heldOrders => _heldOrders;
 
@@ -117,6 +125,12 @@ class PosProvider extends ChangeNotifier {
   double get grandTotal => discountedSubtotal + taxAmount;
 
   double get changeAmount {
+    if (_selectedPaymentMethod == 'campuran') {
+      if (_splitCashAmount > 0 && _amountPaid >= _splitCashAmount) {
+        return _amountPaid - _splitCashAmount;
+      }
+      return 0.0;
+    }
     if (_amountPaid >= netPayable) {
       return _amountPaid - netPayable;
     }
@@ -207,6 +221,21 @@ class PosProvider extends ChangeNotifier {
 
   void setAmountPaid(double amount) {
     _amountPaid = amount;
+    notifyListeners();
+  }
+
+  void setSplitPayment({
+    double? cashAmount,
+    double? qrisAmount,
+    double? transferAmount,
+    double? kasbonAmount,
+  }) {
+    if (cashAmount != null) _splitCashAmount = cashAmount < 0 ? 0.0 : cashAmount;
+    if (qrisAmount != null) _splitQrisAmount = qrisAmount < 0 ? 0.0 : qrisAmount;
+    if (transferAmount != null) {
+      _splitTransferAmount = transferAmount < 0 ? 0.0 : transferAmount;
+    }
+    if (kasbonAmount != null) _splitKasbonAmount = kasbonAmount < 0 ? 0.0 : kasbonAmount;
     notifyListeners();
   }
 
@@ -468,6 +497,10 @@ class PosProvider extends ChangeNotifier {
     _promoEvaluation = const PromoEvaluationResult();
     _creditUsed = 0.0;
     _amountPaid = 0.0;
+    _splitCashAmount = 0.0;
+    _splitQrisAmount = 0.0;
+    _splitTransferAmount = 0.0;
+    _splitKasbonAmount = 0.0;
     _customerId = null;
     _customerName = 'Pelanggan Umum';
     _customerPhone = '';
@@ -525,6 +558,7 @@ class PosProvider extends ChangeNotifier {
     required String cashierName,
     String? customInvoiceNumber,
     int? activeShiftId,
+    int? activeAccountabilitySessionId,
     String terminalId = 'ADMIN',
     int? cashRegisterId,
     String? idempotencyKey,
@@ -555,11 +589,47 @@ class PosProvider extends ChangeNotifier {
       final netDue = (total - usedCredit).clamp(0.0, total);
       final effectiveMethod =
           netDue <= 0.01 && usedCredit > 0 ? 'saldo_kredit' : _selectedPaymentMethod;
-      final paid = (effectiveMethod == 'tunai' || effectiveMethod == 'kasbon')
-          ? _amountPaid
-          : netDue;
-      final change = effectiveMethod == 'tunai' ? changeAmount : 0.0;
+      final cashAmt = effectiveMethod == 'campuran'
+          ? _splitCashAmount.clamp(0.0, netDue)
+          : (effectiveMethod == 'tunai' ? netDue : 0.0);
+      final qrisAmt = effectiveMethod == 'campuran'
+          ? _splitQrisAmount.clamp(0.0, netDue)
+          : (effectiveMethod == 'qris' ? netDue : 0.0);
+      final transferAmt = effectiveMethod == 'campuran'
+          ? _splitTransferAmount.clamp(0.0, netDue)
+          : (effectiveMethod == 'transfer' ? netDue : 0.0);
+      final kasbonAmt = effectiveMethod == 'campuran'
+          ? _splitKasbonAmount.clamp(0.0, netDue)
+          : (effectiveMethod == 'kasbon' ? netDue : 0.0);
+      final paid = effectiveMethod == 'campuran'
+          ? (cashAmt > 0 ? (_amountPaid >= cashAmt ? _amountPaid : cashAmt) : netDue)
+          : ((effectiveMethod == 'tunai' || effectiveMethod == 'kasbon') ? _amountPaid : netDue);
+      final change = effectiveMethod == 'campuran'
+          ? (cashAmt > 0 && paid > cashAmt ? paid - cashAmt : 0.0)
+          : (effectiveMethod == 'tunai' ? changeAmount : 0.0);
       final qrPayload = 'TRX|$invoice|${total.toInt()}';
+
+      final breakdownList = <Map<String, dynamic>>[];
+      if (usedCredit > 0.001) {
+        breakdownList.add({'method': 'saldo_kredit', 'amount': usedCredit});
+      }
+      if (cashAmt > 0.001) {
+        breakdownList.add({
+          'method': 'tunai',
+          'amount': cashAmt,
+          'tendered': paid,
+          'change': change,
+        });
+      }
+      if (qrisAmt > 0.001) {
+        breakdownList.add({'method': 'qris', 'amount': qrisAmt});
+      }
+      if (transferAmt > 0.001) {
+        breakdownList.add({'method': 'transfer', 'amount': transferAmt});
+      }
+      if (kasbonAmt > 0.001) {
+        breakdownList.add({'method': 'kasbon', 'amount': kasbonAmt});
+      }
 
       final snapshot = {
         'store_name': storeName,
@@ -579,6 +649,7 @@ class PosProvider extends ChangeNotifier {
         idempotencyKey: idempotencyKey,
         customerId: _customerId,
         shiftId: activeShiftId,
+        accountabilitySessionId: activeAccountabilitySessionId,
         customerName: _customerName,
         customerPhone: _customerPhone,
         subtotal: subtotal,
@@ -590,6 +661,11 @@ class PosProvider extends ChangeNotifier {
         grandTotal: total,
         paymentMethod: effectiveMethod,
         creditUsed: usedCredit,
+        cashAmount: cashAmt,
+        qrisAmount: qrisAmt,
+        transferAmount: transferAmt,
+        kasbonAmount: kasbonAmt,
+        paymentBreakdownJson: jsonEncode(breakdownList),
         amountPaid: paid,
         changeAmount: change,
         status: 'completed',
@@ -604,38 +680,47 @@ class PosProvider extends ChangeNotifier {
         shiftId: activeShiftId,
         terminalId: terminalId,
         cashRegisterId: cashRegisterId,
+        accountabilitySessionId: activeAccountabilitySessionId,
       );
 
-      final savedTrx = TransactionModel(
-        id: insertedId,
-        invoiceNumber: transaction.invoiceNumber,
-        date: transaction.date,
-        cashierId: transaction.cashierId,
-        cashierName: transaction.cashierName,
-        terminalId: transaction.terminalId,
-        cashRegisterId: transaction.cashRegisterId,
-        idempotencyKey: transaction.idempotencyKey,
-        customerId: transaction.customerId,
-        shiftId: transaction.shiftId,
-        customerName: transaction.customerName,
-        customerPhone: transaction.customerPhone,
-        subtotal: transaction.subtotal,
-        discountTotal: transaction.discountTotal,
-        promoFreeValue: transaction.promoFreeValue,
-        taxAmount: transaction.taxAmount,
-        promoName: transaction.promoName,
-        promoSnapshotJson: transaction.promoSnapshotJson,
-        grandTotal: transaction.grandTotal,
-        paymentMethod: transaction.paymentMethod,
-        creditUsed: transaction.creditUsed,
-        amountPaid: transaction.amountPaid,
-        changeAmount: transaction.changeAmount,
-        status: transaction.status,
-        qrCodePayload: transaction.qrCodePayload,
-        note: transaction.note,
-        printerSnapshotJson: transaction.printerSnapshotJson,
-        items: transaction.items,
-      );
+      final persisted = await DatabaseHelper.instance.getTransactionByInvoice(invoice);
+      final savedTrx = persisted ??
+          TransactionModel(
+            id: insertedId,
+            invoiceNumber: transaction.invoiceNumber,
+            date: transaction.date,
+            cashierId: transaction.cashierId,
+            cashierName: transaction.cashierName,
+            terminalId: transaction.terminalId,
+            cashRegisterId: transaction.cashRegisterId,
+            idempotencyKey: transaction.idempotencyKey,
+            customerId: transaction.customerId,
+            shiftId: transaction.shiftId,
+            accountabilitySessionId: transaction.accountabilitySessionId,
+            customerName: transaction.customerName,
+            customerPhone: transaction.customerPhone,
+            subtotal: transaction.subtotal,
+            discountTotal: transaction.discountTotal,
+            promoFreeValue: transaction.promoFreeValue,
+            taxAmount: transaction.taxAmount,
+            promoName: transaction.promoName,
+            promoSnapshotJson: transaction.promoSnapshotJson,
+            grandTotal: transaction.grandTotal,
+            paymentMethod: transaction.paymentMethod,
+            creditUsed: transaction.creditUsed,
+            cashAmount: transaction.cashAmount,
+            qrisAmount: transaction.qrisAmount,
+            transferAmount: transaction.transferAmount,
+            kasbonAmount: transaction.kasbonAmount,
+            paymentBreakdownJson: transaction.paymentBreakdownJson,
+            amountPaid: transaction.amountPaid,
+            changeAmount: transaction.changeAmount,
+            status: transaction.status,
+            qrCodePayload: transaction.qrCodePayload,
+            note: transaction.note,
+            printerSnapshotJson: transaction.printerSnapshotJson,
+            items: transaction.items,
+          );
 
       clearCart();
       return savedTrx;

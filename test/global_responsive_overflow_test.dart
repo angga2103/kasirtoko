@@ -771,7 +771,7 @@ void main() {
       tester.view.physicalSize = const Size(320, 640);
       addTearDown(tester.view.reset);
       await tester.pump();
-      final manageRegistersFinder = find.textContaining('Kelola Laci & Assignment');
+      final manageRegistersFinder = find.textContaining('Kelola Laci Kas');
       await _scrollToFirst(tester, manageRegistersFinder, step: const Offset(0, -250), maxDrags: 25);
       await tester.tap(manageRegistersFinder.first);
       for (var i = 0; i < 8 && find.text('Tutup').evaluate().isEmpty; i++) {

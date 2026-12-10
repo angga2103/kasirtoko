@@ -1,21 +1,30 @@
 import 'package:flutter/foundation.dart';
+import '../database/cashier_accountability_dao.dart';
 import '../database/db_helper.dart';
 import '../models/cash_flow.dart';
+import '../models/cashier_accountability.dart';
 import '../models/shift.dart';
 
 class CashFlowProvider extends ChangeNotifier {
+  final CashierAccountabilityDao _acctDao = CashierAccountabilityDao();
   ShiftModel? _currentShift;
+  CashierAccountabilitySessionModel? _activeAccountabilitySession;
   List<ShiftModel> _openShifts = [];
   List<ShiftModel> _shiftHistory = [];
   List<CashFlowModel> _cashFlows = [];
   bool _isLoading = false;
 
   ShiftModel? get currentShift => _currentShift;
+  CashierAccountabilitySessionModel? get activeAccountabilitySession =>
+      _activeAccountabilitySession;
   List<ShiftModel> get openShifts => _openShifts;
   List<ShiftModel> get shiftHistory => _shiftHistory;
   List<CashFlowModel> get cashFlows => _cashFlows;
   bool get isLoading => _isLoading;
   bool get isShiftOpen => _currentShift != null && _currentShift!.isOpen;
+  bool get isAccountabilityOpen =>
+      _activeAccountabilitySession != null && _activeAccountabilitySession!.isOpen;
+  bool get hasActiveCashSession => isShiftOpen || isAccountabilityOpen;
 
   Future<void> checkOpenShift({
     int? cashierId,
@@ -38,6 +47,11 @@ class CashFlowProvider extends ChangeNotifier {
       _openShifts = results[0] as List<ShiftModel>;
       _currentShift = results[1] as ShiftModel?;
       _shiftHistory = results[2] as List<ShiftModel>;
+      final targetCashierId = cashierId ?? _currentShift?.cashierId;
+      if (targetCashierId != null) {
+        _activeAccountabilitySession =
+            await _acctDao.getOpenSessionForCashier(targetCashierId);
+      }
       if (_currentShift != null) {
         _cashFlows = await DatabaseHelper.instance.getCashFlowsForShift(_currentShift!.id!);
       } else {
@@ -102,14 +116,22 @@ class CashFlowProvider extends ChangeNotifier {
     required double amount,
     required String note,
     required String cashierName,
+    int? cashierId,
+    int? accountabilitySessionId,
     String paymentMethod = 'tunai',
     String accountName = 'Laci Kasir',
     String sourceType = 'manual',
     String sourceId = '',
     bool isInternalTransfer = false,
+    String approvalStatus = CashFlowApprovalStatus.approved,
+    String evidencePhotoUuid = '',
+    String evidencePhotoPath = '',
+    String evidenceHash = '',
   }) async {
     final flow = CashFlowModel(
       shiftId: (paymentMethod == 'tunai' && accountName == 'Laci Kasir') ? _currentShift?.id : null,
+      cashierId: cashierId ?? _activeAccountabilitySession?.cashierId ?? _currentShift?.cashierId,
+      accountabilitySessionId: accountabilitySessionId ?? _activeAccountabilitySession?.id,
       terminalId: _currentShift?.terminalId ?? 'ADMIN',
       cashRegisterId: _currentShift?.cashRegisterId ?? 1,
       type: type,
@@ -120,6 +142,10 @@ class CashFlowProvider extends ChangeNotifier {
       sourceType: sourceType,
       sourceId: sourceId,
       isInternalTransfer: isInternalTransfer,
+      approvalStatus: approvalStatus,
+      evidencePhotoUuid: evidencePhotoUuid,
+      evidencePhotoPath: evidencePhotoPath,
+      evidenceHash: evidenceHash,
       note: note,
       date: DateTime.now(),
       cashierName: cashierName,
@@ -127,10 +153,33 @@ class CashFlowProvider extends ChangeNotifier {
 
     await DatabaseHelper.instance.insertCashFlow(flow);
     await checkOpenShift(
-      cashierId: _currentShift?.cashierId,
+      cashierId: cashierId ?? _currentShift?.cashierId,
       terminalId: _currentShift?.terminalId,
       cashRegisterId: _currentShift?.cashRegisterId,
     );
+  }
+
+  Future<CashierAccountabilitySessionModel> startPersonalAccountabilitySession({
+    required int cashierId,
+    required String cashierName,
+    required String storageType,
+    String? storageLabel,
+    double openingCash = 0.0,
+    String notes = '',
+  }) async {
+    final res = await _acctDao.openSession(
+      cashierId: cashierId,
+      cashierName: cashierName,
+      terminalId: _currentShift?.terminalId ?? 'ADMIN',
+      shiftId: _currentShift?.id,
+      cashRegisterId: _currentShift?.cashRegisterId,
+      storageType: storageType,
+      storageLabel: storageLabel,
+      openingCash: openingCash,
+      notes: notes,
+    );
+    await checkOpenShift(cashierId: cashierId);
+    return res.session;
   }
 
   Future<Map<String, dynamic>> getActiveShiftStats() async {

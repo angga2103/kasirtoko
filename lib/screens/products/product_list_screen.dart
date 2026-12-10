@@ -8,9 +8,11 @@ import '../../providers/settings_provider.dart';
 import '../../services/excel_service.dart';
 import '../../utils/app_theme.dart';
 import '../../utils/currency_format.dart';
+import '../../widgets/product_excel_dialogs.dart';
 import '../scanner/barcode_scanner_screen.dart';
 import 'barcode_generator_screen.dart';
 import 'product_form_screen.dart';
+import 'stock_card_audit_screen.dart';
 
 class ProductListScreen extends StatefulWidget {
   const ProductListScreen({super.key});
@@ -44,6 +46,117 @@ class _ProductListScreenState extends State<ProductListScreen> {
     }
   }
 
+  Future<void> _handleExcelImport(
+    ProductProvider productProv,
+    AuthProvider auth,
+  ) async {
+    final parseResult = await ExcelService.pickAndParseProductsExcelDetailed();
+    if (!mounted || parseResult.cancelled) return;
+
+    if (parseResult.hasFatalError) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(parseResult.fatalError!),
+          backgroundColor: AppTheme.accentRed,
+        ),
+      );
+      return;
+    }
+
+    if (parseResult.rows.isEmpty && parseResult.issues.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('File Excel tidak berisi baris data produk.'),
+          backgroundColor: AppTheme.accentOrange,
+        ),
+      );
+      return;
+    }
+
+    final summary = await showProductExcelImportPreviewDialog(
+      context,
+      parseResult: parseResult,
+      productProvider: productProv,
+      authProvider: auth,
+    );
+    if (!mounted || summary == null) return;
+
+    await showProductExcelImportResultDialog(context, summary);
+  }
+
+  Future<void> _handleDownloadTemplate() async {
+    try {
+      final path = await ExcelService.exportProductTemplateExcel();
+      if (!mounted || path.isEmpty) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Template Excel Produk (.xlsx) & panduan kolom siap dibagikan/disimpan.',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Gagal membuat template Excel: $e'),
+          backgroundColor: AppTheme.accentRed,
+        ),
+      );
+    }
+  }
+
+  Future<void> _handleExcelExport(
+    ProductProvider productProv, {
+    required bool includeCostPrice,
+  }) async {
+    final toExport = productProv.allProducts.isNotEmpty
+        ? productProv.allProducts
+        : productProv.products;
+    if (toExport.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Belum ada produk untuk diekspor. Gunakan Unduh Template Excel untuk mulai.',
+          ),
+        ),
+      );
+      return;
+    }
+    try {
+      final path = await ExcelService.exportProductsToExcel(
+        toExport,
+        includeCostPrice: includeCostPrice,
+      );
+      if (!mounted || path.isEmpty) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Berhasil mengekspor ${toExport.length} produk ke Excel (.xlsx).',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Gagal mengekspor Excel: $e'),
+          backgroundColor: AppTheme.accentRed,
+        ),
+      );
+    }
+  }
+
+  Widget _buildMenuRow(IconData icon, Color color, String label) {
+    return Row(
+      children: [
+        Icon(icon, color: color, size: 20),
+        const SizedBox(width: 8),
+        Expanded(child: Text(label)),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final productProv = Provider.of<ProductProvider>(context);
@@ -58,24 +171,31 @@ class _ProductListScreenState extends State<ProductListScreen> {
       appBar: AppBar(
         title: const Text('Master Produk & Stok'),
         actions: [
+          IconButton(
+            icon: const Icon(Icons.fact_check_outlined),
+            tooltip: 'Kartu Stok & Audit Mutasi',
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const StockCardAuditScreen()),
+            ),
+          ),
           PopupMenuButton<String>(
             icon: const Icon(Icons.more_vert_rounded),
             onSelected: (val) async {
-              if (val == 'import_excel') {
-                final list = await ExcelService.pickAndParseProductsExcel();
-                if (list.isNotEmpty && context.mounted) {
-                  final count = await productProv.importProducts(list);
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(content: Text('Berhasil mengimpor $count produk dari Excel!')),
-                  );
-                }
+              if (val == 'kartu_stok') {
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const StockCardAuditScreen()),
+                );
+              } else if (val == 'download_template_excel') {
+                await _handleDownloadTemplate();
+              } else if (val == 'import_excel') {
+                await _handleExcelImport(productProv, auth);
               } else if (val == 'export_excel') {
-                final path = await ExcelService.exportProductsToExcel(productProv.products);
-                if (path.isNotEmpty && context.mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('File Excel berhasil diekspor & dibagikan.')),
-                  );
-                }
+                await _handleExcelExport(
+                  productProv,
+                  includeCostPrice: canSeeCost,
+                );
               } else if (val == 'cetak_barcode') {
                 Navigator.push(
                   context,
@@ -84,35 +204,46 @@ class _ProductListScreenState extends State<ProductListScreen> {
               }
             },
             itemBuilder: (ctx) => [
-              if (canManage)
-                const PopupMenuItem(
-                  value: 'import_excel',
-                  child: Row(
-                    children: [
-                      Icon(Icons.file_upload_rounded, color: Colors.green, size: 20),
-                      SizedBox(width: 8),
-                      Text('Impor Massal Excel (.xlsx)'),
-                    ],
-                  ),
-                ),
-              const PopupMenuItem(
-                value: 'export_excel',
-                child: Row(
-                  children: [
-                    Icon(Icons.file_download_rounded, color: Colors.blue, size: 20),
-                    SizedBox(width: 8),
-                    Text('Ekspor Katalog ke Excel'),
-                  ],
+              PopupMenuItem(
+                value: 'kartu_stok',
+                child: _buildMenuRow(
+                  Icons.fact_check_outlined,
+                  AppTheme.primaryGreen,
+                  'Kartu Stok & Audit Mutasi',
                 ),
               ),
-              const PopupMenuItem(
+              if (canManage) ...[
+                PopupMenuItem(
+                  value: 'download_template_excel',
+                  child: _buildMenuRow(
+                    Icons.table_view_rounded,
+                    Colors.teal,
+                    'Unduh Template Excel (.xlsx)',
+                  ),
+                ),
+                PopupMenuItem(
+                  value: 'import_excel',
+                  child: _buildMenuRow(
+                    Icons.file_upload_rounded,
+                    Colors.green,
+                    'Impor Massal Excel (.xlsx)',
+                  ),
+                ),
+              ],
+              PopupMenuItem(
+                value: 'export_excel',
+                child: _buildMenuRow(
+                  Icons.file_download_rounded,
+                  Colors.blue,
+                  'Ekspor Katalog ke Excel (.xlsx)',
+                ),
+              ),
+              PopupMenuItem(
                 value: 'cetak_barcode',
-                child: Row(
-                  children: [
-                    Icon(Icons.qr_code_2_rounded, color: Colors.cyan, size: 20),
-                    SizedBox(width: 8),
-                    Text('Cetak Label Barcode'),
-                  ],
+                child: _buildMenuRow(
+                  Icons.qr_code_2_rounded,
+                  Colors.cyan,
+                  'Cetak Label Barcode',
                 ),
               ),
             ],
@@ -164,7 +295,7 @@ class _ProductListScreenState extends State<ProductListScreen> {
               scrollDirection: Axis.horizontal,
               padding: const EdgeInsets.symmetric(horizontal: 12),
               itemCount: categories.length,
-              separatorBuilder: (_, __) => const SizedBox(width: 6),
+              separatorBuilder: (_, _) => const SizedBox(width: 6),
               itemBuilder: (context, index) {
                 final cat = categories[index];
                 final isSelected = cat == productProv.selectedCategory;
@@ -184,11 +315,57 @@ class _ProductListScreenState extends State<ProductListScreen> {
             child: productProv.isLoading
                 ? const Center(child: CircularProgressIndicator())
                 : productProv.products.isEmpty
-                    ? const Center(child: Text('Belum ada produk ditemukan.'))
+                    ? Center(
+                        child: SingleChildScrollView(
+                          padding: const EdgeInsets.all(24),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(
+                                Icons.inventory_2_outlined,
+                                size: 42,
+                                color: AppTheme.textMuted,
+                              ),
+                              const SizedBox(height: 10),
+                              const Text(
+                                'Belum ada produk ditemukan.',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(fontWeight: FontWeight.w600),
+                              ),
+                              if (canManage && productProv.allProducts.isEmpty) ...[
+                                const SizedBox(height: 6),
+                                const Text(
+                                  'Tambahkan satu per satu atau impor ratusan produk sekaligus lewat Excel (.xlsx).',
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(fontSize: 12, color: AppTheme.textMuted),
+                                ),
+                                const SizedBox(height: 14),
+                                Wrap(
+                                  spacing: 8,
+                                  runSpacing: 8,
+                                  alignment: WrapAlignment.center,
+                                  children: [
+                                    OutlinedButton.icon(
+                                      onPressed: _handleDownloadTemplate,
+                                      icon: const Icon(Icons.table_view_rounded, size: 18),
+                                      label: const Text('Unduh Template Excel'),
+                                    ),
+                                    ElevatedButton.icon(
+                                      onPressed: () => _handleExcelImport(productProv, auth),
+                                      icon: const Icon(Icons.file_upload_rounded, size: 18),
+                                      label: const Text('Impor dari Excel'),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      )
                     : ListView.separated(
                         padding: const EdgeInsets.all(12),
                         itemCount: productProv.products.length,
-                        separatorBuilder: (_, __) => const SizedBox(height: 8),
+                        separatorBuilder: (_, _) => const SizedBox(height: 8),
                         itemBuilder: (context, index) {
                           final p = productProv.products[index];
                           final hasImg = p.imagePath != null &&
@@ -255,6 +432,48 @@ class _ProductListScreenState extends State<ProductListScreen> {
                                             'Multi Satuan: ${p.units.map((u) => u.unitName).join(', ')}',
                                             style: const TextStyle(fontSize: 10, color: Colors.teal),
                                           ),
+                                        if (p.managesStock && (p.quarantineStock > 0 || p.damagedStock > 0 || auth.hasPermission(AppPermissions.manageStock) || auth.hasPermission(AppPermissions.viewReports))) ...[
+                                          const SizedBox(height: 4),
+                                          Wrap(
+                                            spacing: 6,
+                                            runSpacing: 4,
+                                            children: [
+                                              if (p.quarantineStock > 0)
+                                                Text(
+                                                  'Karantina: ${p.quarantineStock.toInt()}',
+                                                  style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: AppTheme.accentOrange),
+                                                ),
+                                              if (p.damagedStock > 0)
+                                                Text(
+                                                  'Rusak: ${p.damagedStock.toInt()}',
+                                                  style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: AppTheme.accentRed),
+                                                ),
+                                              InkWell(
+                                                onTap: () => Navigator.push(
+                                                  context,
+                                                  MaterialPageRoute(
+                                                    builder: (_) => StockCardAuditScreen(initialProduct: p),
+                                                  ),
+                                                ),
+                                                child: Container(
+                                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                                  decoration: BoxDecoration(
+                                                    color: AppTheme.primaryGreenSoft,
+                                                    borderRadius: BorderRadius.circular(5),
+                                                  ),
+                                                  child: const Text(
+                                                    'Kartu Stok',
+                                                    style: TextStyle(
+                                                      fontSize: 10,
+                                                      fontWeight: FontWeight.w700,
+                                                      color: AppTheme.primaryGreen,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ],
                                       ],
                                     ),
                                   ),

@@ -34,6 +34,15 @@ class AuditLogModel {
       return 'Autentikasi';
     }
     if (actionType.contains('karyawan')) return 'Karyawan';
+    if (actionType.contains('setoran') ||
+        actionType.contains('sesi_kasir') ||
+        actionType.contains('selisih') ||
+        actionType.contains('kewajiban') ||
+        actionType.contains('kekurangan') ||
+        actionType.contains('pengeluaran') ||
+        actionType.contains('foto_bukti')) {
+      return 'Kasir & Setoran';
+    }
     if (actionType.contains('shift') ||
         actionType.contains('kas') ||
         actionType.contains('laci') ||
@@ -42,7 +51,12 @@ class AuditLogModel {
     }
     if (actionType.contains('pembelian') || actionType.contains('supplier')) return 'Pembelian & Supplier';
     if (actionType.contains('retur')) return 'Retur';
-    if (actionType.contains('stok') || actionType.contains('opname') || actionType.contains('produk')) {
+    if (actionType.contains('stok') ||
+        actionType.contains('opname') ||
+        actionType.contains('produk') ||
+        actionType.contains('transfer') ||
+        actionType.contains('pemakaian_internal') ||
+        actionType.contains('surat_jalan')) {
       return 'Inventori';
     }
     if (actionType.contains('kasbon') || actionType.contains('pelanggan')) return 'Pelanggan & Kasbon';
@@ -107,6 +121,44 @@ class AuditLogModel {
         return 'Pemberian Diskon Manual';
       case 'absensi_selfie':
         return 'Absensi Selfie Liveness';
+      case 'buka_sesi_kasir':
+        return 'Buka Unit Kas Kasir';
+      case 'tutup_sesi_kasir':
+        return 'Tutup Sesi & Hitung Fisik Kasir';
+      case 'setoran_kasir_lapor':
+        return 'Laporan Setoran Kasir';
+      case 'konfirmasi_setoran_admin':
+        return 'Konfirmasi Penerimaan Setoran Admin';
+      case 'pengajuan_pengeluaran_staff':
+        return 'Pengajuan Pengeluaran Kas Staff';
+      case 'setujui_pengeluaran_kas':
+        return 'Persetujuan Pengeluaran Kas Admin';
+      case 'tolak_pengeluaran_kas':
+        return 'Penolakan Pengeluaran Kas Admin';
+      case 'tambah_kas_admin':
+        return 'Tambahan Modal Tunai Admin ke Kasir';
+      case 'periksa_selisih':
+        return 'Pemeriksaan Selisih Kas Admin';
+      case 'tetapkan_kewajiban':
+        return 'Penetapan Kewajiban Selisih Kasir';
+      case 'penyesuaian_selisih_admin':
+        return 'Penyesuaian Selisih Disetujui Admin';
+      case 'lapor_bayar_kekurangan':
+        return 'Laporan Pembayaran Kekurangan Kasir';
+      case 'konfirmasi_bayar_kekurangan':
+        return 'Konfirmasi Pembayaran Kekurangan Admin';
+      case 'unggah_foto_bukti':
+        return 'Unggah Foto Bukti SHA-256';
+      case 'transfer_kirim':
+        return 'Kirim Barang ke Cabang';
+      case 'transfer_terima':
+        return 'Terima Barang dari Cabang';
+      case 'transfer_void':
+        return 'Pembatalan Transfer Stok';
+      case 'pemakaian_internal':
+        return 'Pemakaian Internal Stok';
+      case 'surat_jalan':
+        return 'Surat Jalan Pengiriman';
       default:
         return actionType;
     }

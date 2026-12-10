@@ -800,6 +800,17 @@ class MultiDeviceDao {
         failure: const SessionValidationFailure('CASHIER_INACTIVE', 'Akun kasir telah dinonaktifkan oleh Admin.'),
       );
     }
+    if (cashier.isSales || !cashier.hasPermission(AppPermissions.accessPos)) {
+      return (
+        ok: null,
+        failure: SessionValidationFailure(
+          'PERMISSION_DENIED',
+          cashier.isSales
+              ? 'Akun Sales Lapangan tidak diizinkan mengakses terminal kasir LAN.'
+              : 'Akun kasir tidak lagi memiliki izin Akses Kasir (POS).',
+        ),
+      );
+    }
     return (ok: ValidatedSession(session: session, cashier: cashier), failure: null);
   }
 
@@ -1225,6 +1236,7 @@ class MultiDeviceDao {
       'idempotency_key': trx.idempotencyKey,
       'customer_id': trx.customerId,
       'shift_id': trx.shiftId,
+      'accountability_session_id': trx.accountabilitySessionId,
       'customer_name': trx.customerName,
       'customer_phone': trx.customerPhone,
       'subtotal': trx.subtotal,
@@ -1236,6 +1248,11 @@ class MultiDeviceDao {
       'grand_total': trx.grandTotal,
       'payment_method': trx.paymentMethod,
       'credit_used': trx.creditUsed,
+      'cash_amount': trx.netCashCollected,
+      'qris_amount': trx.effectiveQrisAmount,
+      'transfer_amount': trx.effectiveTransferAmount,
+      'kasbon_amount': trx.effectiveKasbonAmount,
+      'payment_breakdown': trx.paymentBreakdown,
       'amount_paid': trx.amountPaid,
       'change_amount': trx.changeAmount,
       'status': trx.status,
@@ -1499,6 +1516,49 @@ class MultiDeviceDao {
       },
       where: "job_uuid = ? AND status IN ('queued', 'retrying')",
       whereArgs: [jobUuid],
+    );
+  }
+
+  /// Mengantrekan ulang seluruh print job yang gagal secara massal dengan tetap
+  /// mempertahankan `drawer_pulse_sent` (anti buka laci ganda).
+  Future<({int count, List<int?> printerIds})> retryAllFailedPrintJobs() async {
+    final db = await _dbHelper.database;
+    return await db.transaction((txn) async {
+      final rows = await txn.query(
+        'print_jobs',
+        columns: ['id', 'printer_id'],
+        where: 'status = ?',
+        whereArgs: [PrintJobStatus.failed],
+      );
+      if (rows.isEmpty) {
+        return (count: 0, printerIds: <int?>[]);
+      }
+      final printerIds = rows
+          .map((r) => (r['printer_id'] as num?)?.toInt())
+          .toSet()
+          .toList();
+      final updated = await txn.update(
+        'print_jobs',
+        {
+          'status': PrintJobStatus.queued,
+          'error_message': '',
+          'completed_at': null,
+        },
+        where: 'status = ?',
+        whereArgs: [PrintJobStatus.failed],
+      );
+      return (count: updated, printerIds: printerIds);
+    });
+  }
+
+  /// Membersihkan riwayat antrean cetak yang sudah selesai (`submitted`) atau dibatalkan (`cancelled`)
+  /// agar halaman antrean printer tetap ringkas.
+  Future<int> clearCompletedPrintJobs() async {
+    final db = await _dbHelper.database;
+    return await db.delete(
+      'print_jobs',
+      where: 'status IN (?, ?)',
+      whereArgs: [PrintJobStatus.submitted, PrintJobStatus.cancelled],
     );
   }
 }

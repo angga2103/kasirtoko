@@ -3,8 +3,10 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../providers/auth_provider.dart';
 import '../providers/settings_provider.dart';
+import '../utils/app_info.dart';
 import '../utils/app_theme.dart';
 import 'home_screen.dart';
+import 'settings/about_privacy_screen.dart';
 
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
@@ -493,22 +495,51 @@ class _LoginScreenState extends State<LoginScreen> {
               padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 20),
               child: ConstrainedBox(
                 constraints: BoxConstraints(maxWidth: isWideTablet ? 860 : 420),
-                child: isWideTablet
-                    ? Row(
-                        children: [
-                          Expanded(flex: 5, child: Padding(padding: const EdgeInsets.all(16), child: brandPanel)),
-                          const SizedBox(width: 24),
-                          Expanded(flex: 6, child: authCard),
-                        ],
-                      )
-                    : Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          brandPanel,
-                          const SizedBox(height: 22),
-                          authCard,
-                        ],
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    isWideTablet
+                        ? Row(
+                            children: [
+                              Expanded(flex: 5, child: Padding(padding: const EdgeInsets.all(16), child: brandPanel)),
+                              const SizedBox(width: 24),
+                              Expanded(flex: 6, child: authCard),
+                            ],
+                          )
+                        : Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              brandPanel,
+                              const SizedBox(height: 22),
+                              authCard,
+                            ],
+                          ),
+                    const SizedBox(height: 16),
+                    Text(
+                      '${AppInfo.appName} ${AppInfo.versionDisplay} • ${AppInfo.developerName} (WA ${AppInfo.developerWhatsappDisplay})',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(fontSize: 11.5, color: Colors.white70),
+                    ),
+                    const SizedBox(height: 4),
+                    TextButton.icon(
+                      onPressed: () => Navigator.push(
+                        context,
+                        MaterialPageRoute(builder: (_) => const AboutPrivacyScreen()),
                       ),
+                      icon: const Icon(Icons.privacy_tip_outlined, size: 15, color: Colors.white),
+                      label: const Text(
+                        'Tentang Aplikasi, Developer & Kebijakan Privasi',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: Colors.white,
+                          decoration: TextDecoration.underline,
+                          decorationColor: Colors.white54,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
           ),

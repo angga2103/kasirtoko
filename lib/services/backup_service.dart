@@ -252,6 +252,27 @@ class BackupService {
     return fresh;
   }
 
+  static Future<void> _scrubSensitiveRelayTokensFromSnapshot(
+    String snapshotDbPath,
+  ) async {
+    Database? snapDb;
+    try {
+      snapDb = await databaseFactory.openDatabase(
+        snapshotDbPath,
+        options: OpenDatabaseOptions(singleInstance: false),
+      );
+      await snapDb.delete(
+        'store_settings',
+        where:
+            "key IN ('sales_relay_token', 'sales_relay_legacy_token', 'sales_relay_hmac_secret')",
+      );
+    } catch (_) {
+      // Non-fatal if store_settings is absent in minimal synthetic test DBs.
+    } finally {
+      await snapDb?.close();
+    }
+  }
+
   static Future<Uint8List> _encryptSnapshotEnvelope({
     required Uint8List plainBytes,
     required String artifactUuid,
@@ -485,6 +506,10 @@ class BackupService {
         } catch (_) {}
         await File(livePath).copy(tempSnapshotPath);
       }
+
+      // Scrub any legacy plaintext relay credentials from temporary snapshot
+      // so new backups never contain plaintext cloud tokens.
+      await _scrubSensitiveRelayTokensFromSnapshot(tempSnapshotPath);
 
       final plainBytes = await File(tempSnapshotPath).readAsBytes();
       final plainSha = sha256.convert(plainBytes).toString();
@@ -742,17 +767,28 @@ class BackupService {
 
   /// Safely restores live DB from a `.ktbak` encrypted backup or legacy `.db`,
   /// after creating a verified pre-restore safety snapshot of current data.
+  /// SEC-M03: Legacy unencrypted `.db` files are blocked unless
+  /// `allowLegacyUnencryptedDb` is explicitly confirmed by the operator.
   static Future<BackupResult> restoreFromFilePath(
     String filePath, {
     String? recoveryPassphrase,
     String? safetyBackupDir,
     String actorName = 'Admin',
+    bool allowLegacyUnencryptedDb = false,
   }) async {
     final lower = filePath.toLowerCase();
     if (!lower.endsWith('.ktbak') && !lower.endsWith('.db')) {
       return BackupResult(
         success: false,
         message: 'Format file tidak didukung! Pilih file .ktbak atau .db.',
+      );
+    }
+
+    if (lower.endsWith('.db') && !allowLegacyUnencryptedDb) {
+      return BackupResult(
+        success: false,
+        message:
+            'LEGACY_UNENCRYPTED_DB_WARNING: File .db tidak terenkripsi dan tidak memiliki tanda tangan integritas .ktbak. Konfirmasi eksplisit diperlukan sebelum memulihkan file .db lama.',
       );
     }
 
@@ -808,12 +844,25 @@ class BackupService {
       await File(targetLivePath).writeAsBytes(restoredBytes, flush: true);
 
       // 4. Re-open (auto-migrates older schema backups safely)
-      await DatabaseHelper.instance.database;
+      final reopenedDb = await DatabaseHelper.instance.database;
+      if (lower.endsWith('.db')) {
+        // SEC-C03 / SEC-M03: Scrub any legacy plaintext relay credentials from old .db files
+        try {
+          await reopenedDb.delete(
+            'store_settings',
+            where: 'key IN (?, ?)',
+            whereArgs: ['sales_relay_token', 'sales_relay_hmac_secret'],
+          );
+        } catch (_) {}
+      }
       if (preRestoreRes.artifact != null) {
         try {
           await DatabaseHelper.instance.insertBackupArtifact(preRestoreRes.artifact!);
         } catch (_) {}
       }
+      final legacyWarnTag = lower.endsWith('.db')
+          ? ' [PERINGATAN: Dipulihkan dari file .db legacy tanpa enkripsi]'
+          : '';
       await DatabaseHelper.instance.insertAuditLog(
         AuditLogModel(
           timestamp: DateTime.now(),
@@ -824,13 +873,15 @@ class BackupService {
           module: 'Backup & Pemulihan',
           objectId: p.basename(filePath),
           afterValue: check.summary,
-          details: 'Database dipulihkan dari ${p.basename(filePath)} (${check.summary}).',
+          details:
+              'Database dipulihkan dari ${p.basename(filePath)} (${check.summary}).$legacyWarnTag',
         ),
       );
 
       return BackupResult(
         success: true,
-        message: 'Database berhasil dipulihkan & diverifikasi (${check.summary})',
+        message:
+            'Database berhasil dipulihkan & diverifikasi (${check.summary})$legacyWarnTag',
       );
     } catch (e) {
       return BackupResult(success: false, message: 'Gagal memulihkan database: $e');

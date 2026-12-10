@@ -31,6 +31,7 @@ class AuthProvider extends ChangeNotifier {
   bool get isWarehouse => _currentUser?.isWarehouse ?? false;
   bool get isTechnician => _currentUser?.isTechnician ?? false;
   bool get isDelivery => _currentUser?.isDelivery ?? false;
+  bool get isSales => _currentUser?.isSales ?? false;
 
   bool hasPermission(String permissionKey) {
     if (_currentUser == null) return false;
