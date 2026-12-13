@@ -44,6 +44,21 @@ Future<ProductModel?> _getProductById(int id) async {
   return null;
 }
 
+Future<void> _seedCheckIn([int cashierId = 1, String cashierName = 'Owner', DateTime? at]) async {
+  await DatabaseHelper.instance.insertAttendance(
+    AttendanceModel(
+      employeeId: cashierId,
+      employeeName: cashierName,
+      timestamp: at ?? DateTime.now(),
+      type: 'masuk',
+      status: 'tepat_waktu',
+      challengeCode: 'QA-IN-$cashierId',
+      validationHash: '#QA-$cashierId',
+      photoPath: '',
+    ),
+  );
+}
+
 class _TestAuthProvider extends AuthProvider {
   @override
   bool hasPermission(String permissionKey) => true;
@@ -243,6 +258,7 @@ void main() {
     });
 
     test('Scenario 5: Kasbon blocks Pelanggan Umum & unregistered customers, accepts registered member', () async {
+      await _seedCheckIn();
       final shiftId = await DatabaseHelper.instance.openShift(
         ShiftModel(cashierId: 1, cashierName: 'Owner', startingCash: 100000, startTime: DateTime.now()),
       );
@@ -323,6 +339,7 @@ void main() {
     });
 
     test('Scenario 6: Kasbon installment payment history tracked & retained accurately', () async {
+      await _seedCheckIn();
       final shiftId = await DatabaseHelper.instance.openShift(
         ShiftModel(cashierId: 1, cashierName: 'Owner', startingCash: 50000, startTime: DateTime.now()),
       );
@@ -389,6 +406,7 @@ void main() {
     });
 
     test('Scenario 7: Purchase via kas_laci enforces drawer cash sufficiency (no negative cash)', () async {
+      await _seedCheckIn();
       final shiftId = await DatabaseHelper.instance.openShift(
         ShiftModel(cashierId: 1, cashierName: 'Owner', startingCash: 100000, startTime: DateTime.now()),
       );
@@ -450,6 +468,7 @@ void main() {
     });
 
     test('Scenario 8: Supplier debt ledger, mixed payment, installment pay & voidPurchase reversal', () async {
+      await _seedCheckIn();
       final shiftId = await DatabaseHelper.instance.openShift(
         ShiftModel(cashierId: 1, cashierName: 'Owner', startingCash: 200000, startTime: DateTime.now()),
       );
@@ -563,6 +582,7 @@ void main() {
       );
 
       // Open shift 1, opening second concurrent shift fails
+      await _seedCheckIn(1, 'Kasir 1');
       final s1 = await DatabaseHelper.instance.openShift(
         ShiftModel(cashierId: 1, cashierName: 'Kasir 1', startingCash: 100000, startTime: DateTime.now()),
       );
@@ -606,6 +626,7 @@ void main() {
     });
 
     test('Scenario 11 & 12: Returns cumulative qty guard + Void preserves returned qty without over-restore', () async {
+      await _seedCheckIn();
       final shiftId = await DatabaseHelper.instance.openShift(
         ShiftModel(cashierId: 1, cashierName: 'Owner', startingCash: 100000, startTime: DateTime.now()),
       );
@@ -704,6 +725,7 @@ void main() {
 
     test('Scenario 13: Cash Flow report excludes internal transfers from operational revenue/expense', () async {
       final now = DateTime.now();
+      await _seedCheckIn(1, 'Owner', now);
       final shiftId = await DatabaseHelper.instance.openShift(
         ShiftModel(cashierId: 1, cashierName: 'Owner', startingCash: 100000, startTime: now),
       );
@@ -999,6 +1021,7 @@ void main() {
 
     test('Scenario 17: Business analytics report computes real SQLite sales, HPP, profit & unsold products', () async {
       final now = DateTime.now();
+      await _seedCheckIn(1, 'Owner', now);
       final shiftId = await DatabaseHelper.instance.openShift(
         ShiftModel(cashierId: 1, cashierName: 'Owner', startingCash: 100000, startTime: now),
       );

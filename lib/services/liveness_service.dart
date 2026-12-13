@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math';
 import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
 
@@ -135,6 +136,6 @@ class LivenessService {
   }
 
   void dispose() {
-    _faceDetector.close();
+    unawaited(_faceDetector.close().catchError((_) {}));
   }
 }

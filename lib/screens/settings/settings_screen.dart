@@ -2,6 +2,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../database/db_helper.dart';
+import '../../models/attendance.dart';
 import '../../models/cash_register.dart';
 import '../../models/store_profile.dart';
 import '../../models/user.dart';
@@ -13,6 +14,7 @@ import '../../services/image_media_service.dart';
 import '../../services/printer/printer_manager.dart';
 import '../../utils/app_info.dart';
 import '../../utils/app_theme.dart';
+import '../../utils/work_date_helper.dart';
 import '../../widgets/image_picker_cropper.dart';
 import '../employees/employee_management_screen.dart';
 import '../reports/audit_log_screen.dart';
@@ -45,14 +47,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late TextEditingController _invoicePrefixCtrl;
   late TextEditingController _invoiceFormatCtrl;
   late TextEditingController _taxRateCtrl;
+  late TextEditingController _lateGraceCtrl;
+  late TextEditingController _workEndHourCtrl;
 
   late BusinessType _businessType;
   late String _paperSize;
   late String _logoPath;
+  late String _attendanceRequiredBeforeShift;
+  late String _storeUtcOffsetSetting;
   bool _taxEnabled = false;
   bool _enableServiceModule = true;
   bool _enableExpiryModule = true;
   bool _enableTransferModule = true;
+  bool _attendanceRequireSelfieForStaff = true;
+  bool _shiftRequireCloseBeforeCheckout = true;
 
   @override
   void initState() {
@@ -72,13 +80,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _invoicePrefixCtrl = TextEditingController(text: s.invoicePrefix);
     _invoiceFormatCtrl = TextEditingController(text: s.invoiceFormat);
     _taxRateCtrl = TextEditingController(text: s.taxRate.toStringAsFixed(0));
+    _lateGraceCtrl = TextEditingController(text: s.attendanceLateGraceMinutes.toString());
+    _workEndHourCtrl = TextEditingController(text: s.attendanceWorkEndHour);
     _businessType = s.businessType;
     _paperSize = s.printerPaperSize;
     _logoPath = s.logoPath;
+    _attendanceRequiredBeforeShift = s.attendanceRequiredBeforeShift;
+    _storeUtcOffsetSetting = s.storeUtcOffsetSetting;
     _taxEnabled = s.taxEnabled;
     _enableServiceModule = s.enableServiceModule;
     _enableExpiryModule = s.enableExpiryModule;
     _enableTransferModule = s.enableTransferModule;
+    _attendanceRequireSelfieForStaff = s.attendanceRequireSelfieForStaff;
+    _shiftRequireCloseBeforeCheckout = s.shiftRequireCloseBeforeCheckout;
   }
 
   PosServerProvider? _tryReadServer(BuildContext context, {bool listen = false}) {
@@ -428,6 +442,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _invoicePrefixCtrl.dispose();
     _invoiceFormatCtrl.dispose();
     _taxRateCtrl.dispose();
+    _lateGraceCtrl.dispose();
+    _workEndHourCtrl.dispose();
     super.dispose();
   }
 
@@ -477,6 +493,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
       enableServiceModule: _enableServiceModule,
       enableExpiryModule: _enableExpiryModule,
       enableTransferModule: _enableTransferModule,
+    );
+    await s.updateAttendanceShiftPolicies(
+      attendanceRequiredBeforeShift: _attendanceRequiredBeforeShift,
+      attendanceLateGraceMinutes: int.tryParse(_lateGraceCtrl.text.trim()) ?? 0,
+      attendanceWorkEndHour: _workEndHourCtrl.text.trim(),
+      attendanceRequireSelfieForStaff: _attendanceRequireSelfieForStaff,
+      shiftRequireCloseBeforeCheckout: _shiftRequireCloseBeforeCheckout,
+      storeUtcOffsetSetting: _storeUtcOffsetSetting,
     );
 
     await auth.logAction('ubah_pengaturan', 'Memperbarui profil toko & konfigurasi jenis usaha (${_businessType.label})');
@@ -544,6 +568,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 if (canManageStore) ...[
                   const SizedBox(height: 16),
                   _buildMultiDeviceCard(context, auth: auth),
+                  const SizedBox(height: 16),
+                  _buildAttendanceShiftPolicyCard(context),
                   const SizedBox(height: 16),
                   _buildProfileAndModulesCard(context),
                   const SizedBox(height: 16),
@@ -1031,6 +1057,142 @@ class _SettingsScreenState extends State<SettingsScreen> {
               onChanged: (val) async {
                 setState(() => _enableTransferModule = val);
                 await settingsProv.updateOptionalModules(enableTransfer: val);
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildAttendanceShiftPolicyCard(BuildContext context) {
+    final sProv = Provider.of<SettingsProvider>(context);
+    return Container(
+      key: const ValueKey('settings_attendance_shift_policy_card'),
+      padding: const EdgeInsets.all(16),
+      decoration: AppTheme.cardDecoration(),
+      child: Material(
+        type: MaterialType.transparency,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Kebijakan Absensi & Shift Kasir',
+              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              'Atur syarat absen sebelum buka shift, zona waktu toko, toleransi terlambat, dan kontrol check-out kasir.',
+              style: TextStyle(fontSize: 12, color: AppTheme.textMuted),
+            ),
+            const SizedBox(height: 12),
+            DropdownButtonFormField<String>(
+              key: const ValueKey('dropdown_attendance_policy_mode'),
+              initialValue: _attendanceRequiredBeforeShift,
+              isExpanded: true,
+              decoration: const InputDecoration(
+                labelText: 'Syarat Absensi Sebelum Buka Shift',
+                prefixIcon: Icon(Icons.verified_user_rounded),
+              ),
+              items: const [
+                DropdownMenuItem(
+                  value: AttendancePolicyMode.strict,
+                  child: Text('Ketat (Wajib Absen atau Otorisasi PIN Admin)'),
+                ),
+                DropdownMenuItem(
+                  value: AttendancePolicyMode.warnOnly,
+                  child: Text('Peringatan Saja (Boleh Buka Shift)'),
+                ),
+                DropdownMenuItem(
+                  value: AttendancePolicyMode.disabled,
+                  child: Text('Bebas (Tidak Wajib Absen)'),
+                ),
+              ],
+              onChanged: (v) async {
+                if (v == null) return;
+                setState(() => _attendanceRequiredBeforeShift = v);
+                await sProv.updateAttendanceShiftPolicies(
+                  attendanceRequiredBeforeShift: v,
+                );
+              },
+            ),
+            const SizedBox(height: 10),
+            DropdownButtonFormField<String>(
+              key: const ValueKey('dropdown_store_timezone'),
+              initialValue: const {'auto', '420', '480', '540'}
+                      .contains(_storeUtcOffsetSetting)
+                  ? _storeUtcOffsetSetting
+                  : WorkDateHelper.autoOffsetSetting,
+              isExpanded: true,
+              decoration: const InputDecoration(
+                labelText: 'Zona Waktu Operasional (work_date)',
+                prefixIcon: Icon(Icons.public_rounded),
+              ),
+              items: const [
+                DropdownMenuItem(
+                  value: WorkDateHelper.autoOffsetSetting,
+                  child: Text('Otomatis Ikuti Jam Perangkat'),
+                ),
+                DropdownMenuItem(value: '420', child: Text('WIB (UTC+07:00)')),
+                DropdownMenuItem(value: '480', child: Text('WITA (UTC+08:00)')),
+                DropdownMenuItem(value: '540', child: Text('WIT (UTC+09:00)')),
+              ],
+              onChanged: (v) async {
+                if (v == null) return;
+                setState(() => _storeUtcOffsetSetting = v);
+                await sProv.updateAttendanceShiftPolicies(
+                  storeUtcOffsetSetting: v,
+                );
+              },
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _lateGraceCtrl,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(
+                      labelText: 'Toleransi Terlambat (Menit)',
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: TextField(
+                    controller: _workEndHourCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Jam Pulang Kerja (17:00)',
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            SwitchListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Wajibkan Selfie Liveness untuk Absen Mandiri'),
+              subtitle: const Text('Non-selfie tetap tersedia untuk pencatatan kolektif Admin'),
+              value: _attendanceRequireSelfieForStaff,
+              onChanged: (v) async {
+                setState(() => _attendanceRequireSelfieForStaff = v);
+                await sProv.updateAttendanceShiftPolicies(
+                  attendanceRequireSelfieForStaff: v,
+                );
+              },
+            ),
+            SwitchListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Blokir Absen Pulang Selama Shift Masih Aktif'),
+              subtitle: const Text('Kasir harus tutup shift dulu atau mendapat otorisasi PIN Admin'),
+              value: _shiftRequireCloseBeforeCheckout,
+              onChanged: (v) async {
+                setState(() => _shiftRequireCloseBeforeCheckout = v);
+                await sProv.updateAttendanceShiftPolicies(
+                  shiftRequireCloseBeforeCheckout: v,
+                );
               },
             ),
           ],

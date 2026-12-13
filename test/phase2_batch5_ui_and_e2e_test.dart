@@ -7,6 +7,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:kasirtoko/database/db_helper.dart';
 import 'package:kasirtoko/database/sales_relay_dao.dart';
+import 'package:kasirtoko/models/attendance.dart';
 import 'package:kasirtoko/models/product.dart';
 import 'package:kasirtoko/models/shift.dart';
 import 'package:kasirtoko/models/transaction.dart';
@@ -450,6 +451,19 @@ void main() {
               costPrice: 50000,
               sellingPrice: 65000,
               stock: 50,
+            ),
+          );
+          await db.insertAttendance(
+            AttendanceModel(
+              employeeId: 1,
+              employeeName: 'Owner',
+              timestamp: now,
+              type: 'masuk',
+              status: 'tepat_waktu',
+              challengeCode: 'P2B5-1',
+              validationHash: 'H-P2B5-1',
+              photoPath: '',
+              isLivenessPassed: true,
             ),
           );
           final shiftId = await db.openShift(

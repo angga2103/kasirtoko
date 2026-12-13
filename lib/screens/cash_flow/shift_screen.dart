@@ -2,9 +2,11 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../database/cashier_accountability_dao.dart';
 import '../../database/db_helper.dart';
+import '../../models/attendance.dart';
 import '../../models/cash_register.dart';
 import '../../models/cashier_accountability.dart';
 import '../../models/shift.dart';
+import '../../providers/attendance_provider.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/cash_flow_provider.dart';
 import '../../providers/settings_provider.dart';
@@ -13,6 +15,9 @@ import '../../services/whatsapp_service.dart';
 import '../../utils/app_theme.dart';
 import '../../utils/currency_format.dart';
 import '../../utils/date_format.dart';
+import '../attendance/admin_override_dialog.dart';
+import '../attendance/attendance_camera_screen.dart';
+import '../attendance/daily_operations_dashboard_screen.dart';
 
 class ShiftScreen extends StatefulWidget {
   const ShiftScreen({super.key});
@@ -26,16 +31,155 @@ class _ShiftScreenState extends State<ShiftScreen> {
   final TextEditingController _actualCashCtrl = TextEditingController();
   final TextEditingController _closeNoteCtrl = TextEditingController();
 
+  AttendanceProvider? _tryReadAttendance({bool listen = false}) {
+    try {
+      return Provider.of<AttendanceProvider>(context, listen: listen);
+    } catch (_) {
+      return null;
+    }
+  }
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       final auth = Provider.of<AuthProvider>(context, listen: false);
       Provider.of<CashFlowProvider>(context, listen: false).checkOpenShift(
         cashierId: auth.currentUser?.id,
         terminalId: 'ADMIN',
       );
+      if (auth.currentUser?.canViewAllShifts == true ||
+          auth.currentUser?.canViewAllAttendance == true) {
+        _tryReadAttendance()?.loadDailyOperationsDashboard();
+      }
     });
+  }
+
+  Future<void> _handleOpenShiftPressed(
+    CashFlowProvider cashFlow,
+    AuthProvider auth,
+  ) async {
+    final startCash =
+        double.tryParse(_startingCashCtrl.text.replaceAll(RegExp(r'[^0-9]'), '')) ??
+            0.0;
+    final user = auth.currentUser;
+    final cashierId = user?.id ?? 1;
+    final cashierName = user?.name ?? 'Kasir';
+
+    try {
+      await cashFlow.startShift(
+        cashierId: cashierId,
+        cashierName: cashierName,
+        startingCash: startCash,
+        terminalId: 'ADMIN',
+      );
+      await auth.logAction(
+        'buka_shift',
+        'Buka shift kasir $cashierName dengan modal: ${CurrencyHelper.format(startCash)}',
+        module: 'shift',
+      );
+      if (mounted) {
+        await _tryReadAttendance()?.loadDailyOperationsDashboard();
+      }
+    } catch (e) {
+      if (!mounted) return;
+      final msg = e.toString().replaceFirst('Bad state: ', '');
+      if (!msg.contains('ATTENDANCE_REQUIRED')) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(msg), backgroundColor: AppTheme.accentRed),
+        );
+        return;
+      }
+
+      // Attendance policy strictly requires check-in before shift: offer Selfie OR Admin PIN Override
+      final choice = await showDialog<String>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
+          title: const Row(
+            children: [
+              Icon(Icons.how_to_reg_rounded, color: AppTheme.accentOrange),
+              SizedBox(width: 8),
+              Expanded(child: Text('Absensi Masuk Diperlukan')),
+            ],
+          ),
+          content: Text(
+            'Kasir "$cashierName" belum melakukan absensi masuk hari ini.\n\n'
+            'Sesuai kebijakan toko (Ketat), kasir harus absen masuk dulu atau mendapat otorisasi PIN Admin/Owner/Supervisor.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, null),
+              child: const Text('Batal'),
+            ),
+            OutlinedButton.icon(
+              key: const ValueKey('btn_shift_override_pin'),
+              icon: const Icon(Icons.admin_panel_settings_rounded, size: 17),
+              label: const Text('Otorisasi Admin (PIN)'),
+              onPressed: () => Navigator.pop(ctx, 'override'),
+            ),
+            ElevatedButton.icon(
+              key: const ValueKey('btn_shift_go_checkin'),
+              icon: const Icon(Icons.camera_front_rounded, size: 17),
+              label: const Text('Absen Selfie Sekarang'),
+              onPressed: () => Navigator.pop(ctx, 'checkin'),
+            ),
+          ],
+        ),
+      );
+
+      if (!mounted || choice == null) return;
+      if (choice == 'checkin') {
+        await Navigator.push(
+          context,
+          MaterialPageRoute(builder: (_) => const AttendanceCameraScreen()),
+        );
+        if (!mounted) return;
+        await cashFlow.checkOpenShift(cashierId: cashierId, terminalId: 'ADMIN');
+      } else if (choice == 'override') {
+        final overrideRes = await showAdminOverrideDialog(
+          context,
+          title: 'Otorisasi Buka Shift Tanpa Absen Mandiri',
+          subtitle:
+              'Masukkan PIN Owner, Admin, atau Supervisor untuk mengesahkan kehadiran & membuka shift kasir "$cashierName".',
+          permissionCheck: (u) =>
+              u.canRecordCollectiveAttendance || u.canManageOthersShifts,
+          deniedMessage:
+              'Akun tersebut tidak memiliki wewenang mengotorisasi pembukaan shift.',
+          defaultReason: 'Otorisasi buka shift darurat oleh Admin',
+          confirmLabel: 'Sahkan & Buka Shift',
+        );
+        if (overrideRes == null || !mounted) return;
+        try {
+          await cashFlow.startShift(
+            cashierId: cashierId,
+            cashierName: cashierName,
+            startingCash: startCash,
+            terminalId: 'ADMIN',
+            adminAuthorizer: overrideRes.authorizer,
+            adminOverrideReason: overrideRes.reason,
+          );
+          await auth.logAction(
+            'buka_shift_oleh_admin',
+            'Buka shift $cashierName diotorisasi oleh ${overrideRes.authorizer.name} (${overrideRes.reason})',
+            module: 'shift',
+          );
+          if (mounted) {
+            await _tryReadAttendance()?.loadDailyOperationsDashboard();
+          }
+        } catch (err2) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(err2.toString().replaceFirst('Bad state: ', '')),
+                backgroundColor: AppTheme.accentRed,
+              ),
+            );
+          }
+        }
+      }
+    }
   }
 
   @override
@@ -171,10 +315,33 @@ class _ShiftScreenState extends State<ShiftScreen> {
     final shift = cashFlow.currentShift;
     final closedHistory = cashFlow.shiftHistory.where((s) => !s.isOpen).toList();
     final isOwnerOrAdmin = auth.currentUser?.isOwnerOrAdmin == true;
+    final canViewAllShifts = auth.currentUser?.canViewAllShifts == true || isOwnerOrAdmin;
+    final activeCheckIn = cashFlow.activeCheckIn;
+    final checkInPolicy = AttendancePolicyMode.normalize(settings.attendanceRequiredBeforeShift);
 
     return Scaffold(
       appBar: AppBar(
         title: const Text('Manajemen Shift Kasir'),
+        actions: [
+          if (canViewAllShifts || auth.currentUser?.canViewAllAttendance == true)
+            IconButton(
+              icon: const Icon(Icons.groups_rounded),
+              tooltip: 'Dashboard Absensi & Multi-Kasir',
+              onPressed: () async {
+                await Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => const DailyOperationsDashboardScreen(),
+                  ),
+                );
+                if (!mounted) return;
+                await cashFlow.checkOpenShift(
+                  cashierId: auth.currentUser?.id,
+                  terminalId: 'ADMIN',
+                );
+              },
+            ),
+        ],
       ),
       body: Center(
         child: ConstrainedBox(
@@ -184,6 +351,13 @@ class _ShiftScreenState extends State<ShiftScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                _buildAttendancePreCheckBanner(
+                  cashFlow: cashFlow,
+                  auth: auth,
+                  activeCheckIn: activeCheckIn,
+                  policy: checkInPolicy,
+                ),
+                const SizedBox(height: 12),
                 if (cashFlow.isShiftOpen && shift != null) ...[
                   // Active Shift Summary Card
                   Container(
@@ -402,6 +576,22 @@ class _ShiftScreenState extends State<ShiftScreen> {
                                               },
                                               child: const Text('Tutup'),
                                             ),
+                                            OutlinedButton.icon(
+                                              key: const ValueKey('btn_post_shift_checkout'),
+                                              icon: const Icon(Icons.logout_rounded),
+                                              label: const Text('Lanjut Absen Pulang'),
+                                              onPressed: () async {
+                                                Navigator.pop(ctx);
+                                                await Navigator.push(
+                                                  context,
+                                                  MaterialPageRoute(
+                                                    builder: (_) => const AttendanceCameraScreen(
+                                                      initialType: 'pulang',
+                                                    ),
+                                                  ),
+                                                );
+                                              },
+                                            ),
                                             ElevatedButton.icon(
                                               icon: const Icon(Icons.share_rounded),
                                               label: const Text('Kirim ke WA Owner'),
@@ -473,34 +663,8 @@ class _ShiftScreenState extends State<ShiftScreen> {
                         SizedBox(
                           width: double.infinity,
                           child: ElevatedButton(
-                            onPressed: () async {
-                              final startCash = double.tryParse(
-                                      _startingCashCtrl.text.replaceAll(RegExp(r'[^0-9]'), '')) ??
-                                  0.0;
-                              final user = auth.currentUser;
-                              try {
-                                await cashFlow.startShift(
-                                  cashierId: user?.id ?? 1,
-                                  cashierName: user?.name ?? 'Kasir',
-                                  startingCash: startCash,
-                                );
-
-                                await auth.logAction(
-                                  'buka_shift',
-                                  'Buka shift kasir ${user?.name} dengan modal: ${CurrencyHelper.format(startCash)}',
-                                  module: 'shift',
-                                );
-                              } catch (e) {
-                                if (mounted) {
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    SnackBar(
-                                      content: Text(e.toString().replaceFirst('Bad state: ', '')),
-                                      backgroundColor: AppTheme.accentRed,
-                                    ),
-                                  );
-                                }
-                              }
-                            },
+                            key: const ValueKey('btn_open_shift_now'),
+                            onPressed: () => _handleOpenShiftPressed(cashFlow, auth),
                             child: const Text('BUKA SHIFT SEKARANG', style: TextStyle(fontSize: 16)),
                           ),
                         ),
@@ -509,6 +673,10 @@ class _ShiftScreenState extends State<ShiftScreen> {
                   ),
                 ],
 
+                if (canViewAllShifts && cashFlow.openShifts.isNotEmpty) ...[
+                  const SizedBox(height: 16),
+                  _buildMultiCashierOpenShiftsCard(cashFlow, auth),
+                ],
                 const SizedBox(height: 16),
                 if (cashFlow.isAccountabilityOpen)
                   _buildPersonalAccountabilityCard(
@@ -643,6 +811,156 @@ class _ShiftScreenState extends State<ShiftScreen> {
             ),
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildAttendancePreCheckBanner({
+    required CashFlowProvider cashFlow,
+    required AuthProvider auth,
+    required AttendanceModel? activeCheckIn,
+    required String policy,
+  }) {
+    final checkedIn = activeCheckIn != null;
+    final bgColor = checkedIn
+        ? Colors.green.shade50
+        : policy == AttendancePolicyMode.strict
+            ? Colors.orange.shade50
+            : AppTheme.lightGreyBg;
+    final borderColor = checkedIn
+        ? AppTheme.success
+        : policy == AttendancePolicyMode.strict
+            ? AppTheme.accentOrange
+            : AppTheme.borderLight;
+
+    return Container(
+      key: const ValueKey('shift_attendance_status_banner'),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: bgColor,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: borderColor.withValues(alpha: 0.6)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(
+                checkedIn ? Icons.verified_user_rounded : Icons.person_pin_circle_rounded,
+                color: checkedIn ? AppTheme.success : AppTheme.accentOrange,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      checkedIn
+                          ? 'Absen Masuk Aktif: ${DateHelper.formatTime(activeCheckIn.timestamp)}'
+                          : 'Kasir Belum Absen Masuk Hari Ini',
+                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                    ),
+                    Text(
+                      checkedIn
+                          ? '${AttendanceMethod.label(activeCheckIn.attendanceMethod)} • ${activeCheckIn.status == "terlambat" ? "Terlambat ${activeCheckIn.lateMinutes}m" : "Tepat Waktu"}'
+                          : policy == AttendancePolicyMode.strict
+                              ? 'Kebijakan Ketat: Wajib absen masuk atau otorisasi PIN Admin untuk membuka shift.'
+                              : 'Disarankan melakukan absensi masuk terlebih dahulu.',
+                      style: const TextStyle(fontSize: 11.5, color: AppTheme.textSecondary),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          if (!checkedIn) ...[
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerRight,
+              child: OutlinedButton.icon(
+                icon: const Icon(Icons.camera_front_rounded, size: 16),
+                label: const Text('Absen Selfie'),
+                onPressed: () async {
+                  await Navigator.push(
+                    context,
+                    MaterialPageRoute(builder: (_) => const AttendanceCameraScreen()),
+                  );
+                  if (!mounted) return;
+                  await cashFlow.checkOpenShift(
+                    cashierId: auth.currentUser?.id,
+                    terminalId: 'ADMIN',
+                  );
+                },
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMultiCashierOpenShiftsCard(
+    CashFlowProvider cashFlow,
+    AuthProvider auth,
+  ) {
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: AppTheme.cardDecoration(borderColor: AppTheme.primaryGreenLight),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                'Pantau Semua Shift Aktif (${cashFlow.openShifts.length})',
+                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+              ),
+              TextButton.icon(
+                icon: const Icon(Icons.dashboard_rounded, size: 17),
+                label: const Text('Buka Dashboard'),
+                onPressed: () async {
+                  await Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => const DailyOperationsDashboardScreen(),
+                    ),
+                  );
+                  if (!mounted) return;
+                  await cashFlow.checkOpenShift(
+                    cashierId: auth.currentUser?.id,
+                    terminalId: 'ADMIN',
+                  );
+                },
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          ...cashFlow.openShifts.map((s) => Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: Row(
+                  children: [
+                    const Icon(Icons.point_of_sale_rounded, size: 17, color: AppTheme.primaryGreen),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '${s.cashierName} • Terminal ${s.terminalId} (Laci #${s.cashRegisterId}) • ${s.attendanceId != null ? "Absen #${s.attendanceId}" : "Override"}',
+                        style: const TextStyle(fontSize: 12.5),
+                      ),
+                    ),
+                    Text(
+                      CurrencyHelper.format(s.expectedCash),
+                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+                    ),
+                  ],
+                ),
+              )),
+        ],
       ),
     );
   }

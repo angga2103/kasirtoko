@@ -66,7 +66,11 @@ class _WidgetFakeAuthProvider extends AuthProvider {
 
 class _WidgetFakeAttendanceProvider extends AttendanceProvider {
   @override
-  Future<void> loadAttendances() async {}
+  Future<void> loadAttendances({
+    String? workDate,
+    int limit = 300,
+    bool includeDashboardSnapshot = true,
+  }) async {}
 }
 
 class _WidgetFakeSettingsProvider extends SettingsProvider {

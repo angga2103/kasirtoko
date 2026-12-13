@@ -477,4 +477,32 @@ class AuthProvider extends ChangeNotifier {
     );
     await DatabaseHelper.instance.insertAuditLog(log);
   }
+
+  /// Verifies an Admin / Owner / Supervisor PIN without switching [_currentUser],
+  /// enabling inline authorization for shift override or forced check-out workflows.
+  Future<({UserModel? authorizer, String? error})> verifyAuthorizedOverrideByPin(
+    String pin, {
+    required bool Function(UserModel user) permissionCheck,
+    String deniedMessage =
+        'PIN valid, tetapi akun tersebut tidak memiliki wewenang otorisasi yang dibutuhkan.',
+  }) async {
+    final clean = pin.trim();
+    if (clean.isEmpty) {
+      return (authorizer: null, error: 'PIN otorisasi wajib diisi.');
+    }
+    final res = await DatabaseHelper.instance.authenticateWithPin(
+      clean,
+      terminalId: 'override:LOCAL',
+    );
+    if (!res.isSuccess || res.user == null) {
+      return (
+        authorizer: null,
+        error: res.message.isNotEmpty ? res.message : 'PIN otorisasi tidak valid.',
+      );
+    }
+    if (!permissionCheck(res.user!)) {
+      return (authorizer: null, error: deniedMessage);
+    }
+    return (authorizer: res.user!, error: null);
+  }
 }

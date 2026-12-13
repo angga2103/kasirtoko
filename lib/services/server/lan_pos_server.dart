@@ -1,10 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:sqflite/sqflite.dart';
+import 'package:uuid/uuid.dart';
 
+import '../../database/attendance_shift_dao.dart';
 import '../../database/cashier_accountability_dao.dart';
 import '../../database/db_helper.dart';
 import '../../database/multi_device_dao.dart';
+import '../../models/attendance.dart';
+import '../../models/attendance_shift_models.dart';
 import '../../models/cash_flow.dart';
 import '../../models/cash_register.dart';
 import '../../models/cashier_accountability.dart';
@@ -16,6 +21,7 @@ import '../../models/receipt_config.dart';
 import '../../models/shift.dart';
 import '../../models/user.dart';
 import '../../utils/security_helper.dart';
+import '../../utils/work_date_helper.dart';
 import '../evidence_photo_service.dart';
 import 'authoritative_checkout_service.dart';
 import 'lan_discovery_service.dart';
@@ -465,6 +471,26 @@ class LanPosServer {
       }
       if (method == 'POST' && path == '/api/v1/shifts/close') {
         await _handleCloseShift(req, deviceCtx.terminal, sessionCtx.cashier, bodyText);
+        return;
+      }
+      if (method == 'GET' && path == '/api/v1/attendance/status') {
+        await _handleAttendanceStatus(req, deviceCtx.terminal, sessionCtx.cashier);
+        return;
+      }
+      if (method == 'POST' && path == '/api/v1/attendance/check-in') {
+        await _handleAttendanceCheckIn(req, deviceCtx.terminal, sessionCtx.cashier, bodyText);
+        return;
+      }
+      if (method == 'POST' && path == '/api/v1/attendance/check-out') {
+        await _handleAttendanceCheckOut(req, deviceCtx.terminal, sessionCtx.cashier, bodyText);
+        return;
+      }
+      if (method == 'GET' && path == '/api/v1/attendance/daily-summary') {
+        await _handleAttendanceDailySummary(req, sessionCtx.cashier);
+        return;
+      }
+      if (method == 'POST' && path == '/api/v1/attendance/collective') {
+        await _handleAttendanceCollective(req, deviceCtx.terminal, sessionCtx.cashier, bodyText);
         return;
       }
       if (method == 'GET' && path == '/api/v1/catalog/products') {
@@ -1136,6 +1162,33 @@ class LanPosServer {
     });
   }
 
+  Future<({bool ok, UserModel? authorizer})> _resolveOptionalLanOverridePin(
+    HttpRequest req, {
+    required String rawPin,
+    required String overrideReason,
+    required String scopeKey,
+  }) async {
+    if (rawPin.trim().isEmpty) return (ok: true, authorizer: null);
+    final check = await _dbHelper.verifyAdminOverridePinServer(
+      pin: rawPin,
+      overrideReason: overrideReason,
+      scopeKey: scopeKey,
+    );
+    if (check.authorizer == null) {
+      await _sendError(
+        req,
+        check.httpStatus,
+        check.errorCode,
+        check.errorMessage,
+        details: check.retryAfterSeconds != null
+            ? {'retry_after_seconds': check.retryAfterSeconds}
+            : const {},
+      );
+      return (ok: false, authorizer: null);
+    }
+    return (ok: true, authorizer: check.authorizer);
+  }
+
   Future<void> _handleOpenShift(
     HttpRequest req,
     PairedTerminalModel terminal,
@@ -1149,10 +1202,21 @@ class LanPosServer {
     }
     final startingCash = (json['starting_cash'] as num?)?.toDouble() ?? -1;
     final reqRegId = (json['cash_register_id'] as num?)?.toInt();
+    final adminOverridePin = (json['admin_override_pin'] ?? '').toString().trim();
+    final overrideReason = (json['override_reason'] ?? '').toString().trim();
     if (startingCash < 0) {
       await _sendError(req, 400, 'VALIDATION_ERROR', 'Modal awal shift tidak boleh negatif.');
       return;
     }
+
+    final overrideRes = await _resolveOptionalLanOverridePin(
+      req,
+      rawPin: adminOverridePin,
+      overrideReason: overrideReason,
+      scopeKey: terminal.terminalId,
+    );
+    if (!overrideRes.ok) return;
+    final adminAuthorizer = overrideRes.authorizer;
 
     try {
       final reg = await _dbHelper.resolveAuthorizedCashRegister(
@@ -1173,7 +1237,11 @@ class LanPosServer {
         startingCash: startingCash,
         status: 'open',
       );
-      final shiftId = await _dbHelper.openShift(newShift);
+      final shiftId = await _dbHelper.openShift(
+        newShift,
+        adminAuthorizer: adminAuthorizer,
+        adminOverrideReason: overrideReason,
+      );
       final opened = await _dbHelper.getCurrentOpenShift(
         cashierId: cashier.id,
         terminalId: terminal.terminalId,
@@ -1185,6 +1253,7 @@ class LanPosServer {
         'status': 'open',
         'cash_register_id': reg.id,
         'cashier_id': cashier.id,
+        'attendance_id': opened?.attendanceId,
         'accountability_session_id': openAcct?.id,
       }));
       await _sendOk(req, {
@@ -1197,7 +1266,17 @@ class LanPosServer {
         },
       }, statusCode: 201);
     } on StateError catch (e) {
-      await _sendError(req, 409, 'SHIFT_CONFLICT', e.message);
+      final code = e.message.startsWith('ATTENDANCE_REQUIRED:')
+          ? 'ATTENDANCE_REQUIRED'
+          : 'SHIFT_CONFLICT';
+      await _sendError(req, 409, code, e.message);
+    } on DatabaseException catch (e) {
+      await _sendError(
+        req,
+        409,
+        'SHIFT_CONFLICT',
+        'Gagal membuka shift karena konflik transaksi bersamaan: $e',
+      );
     }
   }
 
@@ -1234,6 +1313,7 @@ class LanPosServer {
     }
     if (target.drawerMode == DrawerMode.individualDrawer &&
         target.cashierId != cashier.id &&
+        !cashier.canManageOthersShifts &&
         !cashier.isOwnerOrAdmin) {
       await _sendError(
         req,
@@ -1250,6 +1330,10 @@ class LanPosServer {
         actualCash,
         actualCash - target.expectedCash,
         note,
+        closedBy: cashier,
+        closeReason: target.cashierId != cashier.id
+            ? ShiftCloseReason.adminForceClose
+            : ShiftCloseReason.normal,
       );
       unawaited(_broadcastWs('shift_changed', {
         'shift_id': shiftId,
@@ -1266,6 +1350,373 @@ class LanPosServer {
       });
     } on StateError catch (e) {
       await _sendError(req, 409, 'SHIFT_CLOSE_ERROR', e.message);
+    }
+  }
+
+  // ==================== INTEGRATED ATTENDANCE HANDLERS (V13) ====================
+
+  Future<void> _handleAttendanceStatus(
+    HttpRequest req,
+    PairedTerminalModel terminal,
+    UserModel cashier,
+  ) async {
+    final status = await AttendanceShiftDao(dbHelper: _dbHelper)
+        .getEmployeeCurrentStatus(cashier.id!);
+    final nowWd = WorkDateHelper.resolveWorkDate(
+      DateTime.now(),
+      storeUtcOffsetMinutes: status.policy.storeUtcOffsetMinutes,
+    );
+    await _sendOk(req, {
+      'employee_id': cashier.id,
+      'employee_name': cashier.name,
+      'work_date': status.activeCheckIn?.workDate ?? nowWd,
+      'has_checked_in':
+          status.activeCheckIn != null && !status.activeCheckIn!.isExcusedLeave,
+      'has_checked_out': status.todayCheckOut != null,
+      'active_check_in': status.activeCheckIn?.toApiJson(),
+      'check_out': status.todayCheckOut?.toApiJson(),
+      'has_open_shift': status.activeShift != null && status.activeShift!.isOpen,
+      'active_shift':
+          status.activeShift != null ? _shiftToJson(status.activeShift!) : null,
+      'policy': {
+        'attendance_required_before_shift':
+            status.policy.attendanceRequiredBeforeShift,
+        'shift_start_hour': status.policy.shiftStartHour,
+        'late_grace_minutes': status.policy.lateGraceMinutes,
+        'work_end_hour': status.policy.workEndHour,
+        'require_selfie_for_staff': status.policy.requireSelfieForStaff,
+        'shift_require_close_before_checkout':
+            status.policy.shiftRequireCloseBeforeCheckout,
+      },
+    });
+  }
+
+  Future<void> _handleAttendanceCheckIn(
+    HttpRequest req,
+    PairedTerminalModel terminal,
+    UserModel cashier,
+    String bodyText,
+  ) async {
+    final json = _tryDecodeMap(bodyText) ?? <String, dynamic>{};
+    final db = await _dbHelper.database;
+    final policy = await AttendanceShiftDao.getPolicyTxn(db);
+
+    final photoBase64 = (json['photo_base64'] ?? '').toString().trim();
+    final allowFallback = json['allow_camera_fallback'] == true;
+    final hasPhoto = photoBase64.isNotEmpty;
+    if (policy.requireSelfieForStaff && !hasPhoto && !allowFallback) {
+      await _sendError(
+        req,
+        400,
+        'SELFIE_REQUIRED',
+        'Foto selfie wajib disertakan untuk absensi masuk mandiri dari terminal.',
+      );
+      return;
+    }
+
+    // Never trust client liveness claim when photo is absent
+    final livenessPassed = hasPhoto && json['is_liveness_passed'] == true;
+    final now = DateTime.now();
+    final workDate = WorkDateHelper.resolveWorkDate(
+      now,
+      storeUtcOffsetMinutes: policy.storeUtcOffsetMinutes,
+    );
+    final lateness = WorkDateHelper.evaluateLateness(
+      effectiveTimestamp: now,
+      shiftStartHour: policy.shiftStartHour,
+      graceMinutes: policy.lateGraceMinutes,
+      storeUtcOffsetMinutes: policy.storeUtcOffsetMinutes,
+      workDateOverride: workDate,
+    );
+    final challenge = (json['challenge_code'] ?? '').toString().trim().isNotEmpty
+        ? (json['challenge_code'] ?? '').toString().trim()
+        : 'LAN-${const Uuid().v4().replaceAll('-', '').substring(0, 8).toUpperCase()}';
+    final deviceInfo =
+        (json['device_info'] ?? '${terminal.terminalName} (${terminal.terminalCode})')
+            .toString();
+
+    final att = AttendanceModel(
+      employeeId: cashier.id!,
+      employeeName: cashier.name,
+      timestamp: now,
+      workDate: workDate,
+      type: 'masuk',
+      status: lateness.isLate ? 'terlambat' : 'tepat_waktu',
+      lateMinutes: lateness.lateMinutes,
+      challengeCode: challenge,
+      validationHash: '#LAN-$challenge',
+      photoPath: '',
+      isLivenessPassed: livenessPassed,
+      deviceInfo: deviceInfo,
+      attendanceMethod: AttendanceMethod.lanSelfie,
+      recordedByUserId: cashier.id,
+      recordedByUserName: cashier.name,
+      recordedAt: now,
+      verificationStatus: livenessPassed
+          ? AttendanceVerificationStatus.verifiedLiveness
+          : AttendanceVerificationStatus.verifiedFallback,
+      notes: (json['notes'] ?? '').toString().trim(),
+      terminalId: terminal.terminalId,
+    );
+
+    try {
+      final attId = await _dbHelper.insertAttendance(att);
+      await db.insert('audit_logs', {
+        'timestamp': DateTime.now().toIso8601String(),
+        'user_id': cashier.id ?? 0,
+        'user_name': cashier.name,
+        'user_role': cashier.role,
+        'action_type': 'absensi_lan_selfie',
+        'module': 'Absensi',
+        'object_id': 'ATT-$attId',
+        'before_value': 'status=belum_hadir',
+        'after_value':
+            'type=masuk, status=${att.status}, work_date=$workDate, terminal=${terminal.terminalId}',
+        'details':
+            'Absensi MASUK via terminal ${terminal.terminalName}: ${cashier.name} (${att.status})',
+      });
+      final savedRow = (await db.query('attendances', where: 'id = ?', whereArgs: [attId])).first;
+      await _sendOk(req, {
+        'attendance': AttendanceModel.fromMap(savedRow).toApiJson(),
+      }, statusCode: 201);
+    } on StateError catch (e) {
+      await _sendError(req, 409, 'ATTENDANCE_CONFLICT', e.message);
+    }
+  }
+
+  Future<void> _handleAttendanceCheckOut(
+    HttpRequest req,
+    PairedTerminalModel terminal,
+    UserModel cashier,
+    String bodyText,
+  ) async {
+    final json = _tryDecodeMap(bodyText) ?? <String, dynamic>{};
+    final db = await _dbHelper.database;
+    final policy = await AttendanceShiftDao.getPolicyTxn(db);
+
+    final adminOverridePin = (json['admin_override_pin'] ?? '').toString().trim();
+    final overrideReason = (json['override_reason'] ?? '').toString().trim();
+    final overrideRes = await _resolveOptionalLanOverridePin(
+      req,
+      rawPin: adminOverridePin,
+      overrideReason: overrideReason,
+      scopeKey: terminal.terminalId,
+    );
+    if (!overrideRes.ok) return;
+    final overrideActor = overrideRes.authorizer;
+
+    final photoBase64 = (json['photo_base64'] ?? '').toString().trim();
+    final allowFallback = json['allow_camera_fallback'] == true;
+    final hasPhoto = photoBase64.isNotEmpty;
+    if (policy.requireSelfieForStaff && !hasPhoto && !allowFallback && overrideActor == null) {
+      await _sendError(
+        req,
+        400,
+        'SELFIE_REQUIRED',
+        'Foto selfie wajib disertakan untuk absensi pulang mandiri dari terminal.',
+      );
+      return;
+    }
+
+    final livenessPassed = hasPhoto && json['is_liveness_passed'] == true;
+    final now = DateTime.now();
+    final challenge = (json['challenge_code'] ?? '').toString().trim().isNotEmpty
+        ? (json['challenge_code'] ?? '').toString().trim()
+        : 'LANOUT-${const Uuid().v4().replaceAll('-', '').substring(0, 8).toUpperCase()}';
+    final deviceInfo =
+        (json['device_info'] ?? '${terminal.terminalName} (${terminal.terminalCode})')
+            .toString();
+
+    final att = AttendanceModel(
+      employeeId: cashier.id!,
+      employeeName: cashier.name,
+      timestamp: now,
+      type: 'pulang',
+      status: 'pulang',
+      lateMinutes: 0,
+      challengeCode: challenge,
+      validationHash: '#LANOUT-$challenge',
+      photoPath: '',
+      isLivenessPassed: livenessPassed,
+      deviceInfo: deviceInfo,
+      attendanceMethod: AttendanceMethod.lanSelfie,
+      recordedByUserId: cashier.id,
+      recordedByUserName: cashier.name,
+      recordedAt: now,
+      verificationStatus: livenessPassed
+          ? AttendanceVerificationStatus.verifiedLiveness
+          : AttendanceVerificationStatus.verifiedFallback,
+      notes: (json['notes'] ?? '').toString().trim(),
+      terminalId: terminal.terminalId,
+    );
+
+    try {
+      final attId = await _dbHelper.insertAttendance(
+        att,
+        adminOverrideActor: overrideActor,
+        overrideReason: overrideReason,
+      );
+      await db.insert('audit_logs', {
+        'timestamp': DateTime.now().toIso8601String(),
+        'user_id': cashier.id ?? 0,
+        'user_name': cashier.name,
+        'user_role': cashier.role,
+        'action_type': 'absensi_lan_selfie',
+        'module': 'Absensi',
+        'object_id': 'ATT-$attId',
+        'before_value': 'type=pulang',
+        'after_value':
+            'type=pulang, terminal=${terminal.terminalId}, override=${overrideActor != null}',
+        'details': 'Absensi PULANG via terminal ${terminal.terminalName}: ${cashier.name}',
+      });
+      final savedRow = (await db.query('attendances', where: 'id = ?', whereArgs: [attId])).first;
+      await _sendOk(req, {
+        'attendance': AttendanceModel.fromMap(savedRow).toApiJson(),
+      }, statusCode: 201);
+    } on StateError catch (e) {
+      final code = e.message.startsWith('SHIFT_OPEN_CHECKOUT_BLOCKED:')
+          ? 'SHIFT_OPEN_CHECKOUT_BLOCKED'
+          : 'ATTENDANCE_CONFLICT';
+      await _sendError(req, 409, code, e.message);
+    }
+  }
+
+  Future<void> _handleAttendanceDailySummary(
+    HttpRequest req,
+    UserModel cashier,
+  ) async {
+    if (!cashier.canViewAllAttendance) {
+      await _sendError(
+        req,
+        403,
+        'PERMISSION_DENIED',
+        'Akun Anda tidak memiliki izin melihat ringkasan absensi seluruh karyawan.',
+      );
+      return;
+    }
+    final workDate = req.uri.queryParameters['work_date'];
+    final snap = await AttendanceShiftDao(dbHelper: _dbHelper)
+        .getDailyOperationsDashboardSnapshot(workDate: workDate);
+    await _sendOk(req, {
+      'work_date': snap.workDate,
+      'kpi': {
+        'total_employees': snap.totalEmployees,
+        'present_count': snap.presentCount,
+        'absent_count': snap.absentCount,
+        'excused_count': snap.excusedCount,
+        'late_count': snap.lateCount,
+        'non_shift_working_count': snap.nonShiftWorkingCount,
+        'active_cashier_shifts_count': snap.activeCashierShiftsCount,
+        'closed_cashier_shifts_count': snap.closedCashierShiftsCount,
+        'not_checked_out_count': snap.notCheckedOutCount,
+      },
+      'active_shifts': snap.activeShifts.map(_shiftToJson).toList(),
+      'employees': snap.employees
+          .map((e) => {
+                'employee_id': e.employee.id,
+                'employee_name': e.employee.name,
+                'role': e.employee.role,
+                'operational_category': e.operationalCategory,
+                'is_present': e.isPresent,
+                'is_late': e.isLate,
+                'check_in': e.checkIn?.toApiJson(),
+                'check_out': e.checkOut?.toApiJson(),
+                'active_shift':
+                    e.activeShift != null ? _shiftToJson(e.activeShift!) : null,
+                'today_trx_count': e.todayTrxCount,
+                'today_sales_total': e.todaySalesTotal,
+                'forgot_checkout_alert': e.forgotCheckoutAlert,
+                'forgot_close_shift_alert': e.forgotCloseShiftAlert,
+              })
+          .toList(),
+    });
+  }
+
+  Future<void> _handleAttendanceCollective(
+    HttpRequest req,
+    PairedTerminalModel terminal,
+    UserModel cashier,
+    String bodyText,
+  ) async {
+    if (!cashier.canRecordCollectiveAttendance) {
+      await _sendError(
+        req,
+        403,
+        'PERMISSION_DENIED',
+        'Akun Anda tidak memiliki izin mencatat absensi kolektif karyawan lain.',
+      );
+      return;
+    }
+    final json = _tryDecodeMap(bodyText);
+    if (json == null || json['entries'] is! List) {
+      await _sendError(req, 400, 'VALIDATION_ERROR', 'Field entries wajib berupa array.');
+      return;
+    }
+
+    final atomic = json['atomic'] == true;
+    final overrideOpenShift = json['override_open_shift'] == true;
+    final sharedReason = (json['reason'] ?? '').toString().trim();
+    final entries = <CollectiveAttendanceEntryInput>[];
+    for (final raw in (json['entries'] as List)) {
+      if (raw is! Map) continue;
+      final m = Map<String, dynamic>.from(raw);
+      final empId = (m['employee_id'] as num?)?.toInt();
+      if (empId == null) continue;
+      entries.add(
+        CollectiveAttendanceEntryInput(
+          employeeId: empId,
+          type: (m['type'] ?? 'masuk').toString(),
+          status: m['status']?.toString(),
+          effectiveTimestamp: m['effective_timestamp'] != null
+              ? DateTime.tryParse(m['effective_timestamp'].toString())
+              : null,
+          notes: (m['notes'] ?? '').toString(),
+        ),
+      );
+    }
+    if (entries.isEmpty) {
+      await _sendError(req, 400, 'VALIDATION_ERROR', 'Minimal 1 karyawan valid harus diisi.');
+      return;
+    }
+
+    try {
+      final batch = await AttendanceShiftDao(dbHelper: _dbHelper)
+          .recordCollectiveAttendanceByAdmin(
+        actor: cashier,
+        entries: entries,
+        atomic: atomic,
+        overrideOpenShiftOnCheckout: overrideOpenShift,
+        sharedReason: sharedReason,
+        terminalId: terminal.terminalId,
+      );
+      if (batch.createdCount > 0) {
+        unawaited(_broadcastWs('attendance_changed', {
+          'action': 'collective',
+          'created_count': batch.createdCount,
+          'recorded_by': cashier.id,
+        }));
+      }
+      await _sendOk(req, {
+        'atomic': batch.atomic,
+        'rolled_back': batch.rolledBack,
+        'total_requested': batch.totalRequested,
+        'created_count': batch.createdCount,
+        'skipped_count': batch.skippedCount,
+        'failed_count': batch.failedCount,
+        'items': batch.items
+            .map((i) => {
+                  'employee_id': i.employeeId,
+                  'employee_name': i.employeeName,
+                  'type': i.type,
+                  'outcome': i.outcome.name,
+                  'attendance_id': i.attendanceId,
+                  'work_date': i.workDate,
+                  'message': i.message,
+                })
+            .toList(),
+      }, statusCode: batch.rolledBack ? 409 : 200);
+    } on StateError catch (e) {
+      await _sendError(req, 400, 'VALIDATION_ERROR', e.message);
     }
   }
 
@@ -2221,12 +2672,16 @@ class LanPosServer {
         'id': s.id,
         'cashier_id': s.cashierId,
         'cashier_name': s.cashierName,
+        'attendance_id': s.attendanceId,
+        'work_date': s.workDate,
         'terminal_id': s.terminalId,
         'cash_register_id': s.cashRegisterId,
         'drawer_mode': s.drawerMode,
         'start_time': s.startTime.toIso8601String(),
         'starting_cash': s.startingCash,
         'status': s.status,
+        'opened_by_user_id': s.openedByUserId,
+        'opened_by_user_name': s.openedByUserName,
       };
 
   Map<String, dynamic>? _tryDecodeMap(String body) {

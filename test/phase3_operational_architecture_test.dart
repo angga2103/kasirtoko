@@ -11,6 +11,7 @@ import 'package:uuid/uuid.dart';
 
 import 'package:kasirtoko/database/db_helper.dart';
 import 'package:kasirtoko/database/multi_device_dao.dart';
+import 'package:kasirtoko/models/attendance.dart';
 import 'package:kasirtoko/models/cash_register.dart';
 import 'package:kasirtoko/models/operational_models.dart';
 import 'package:kasirtoko/models/printer_device.dart';
@@ -482,7 +483,36 @@ void main() {
       final wh = await makeUser('Gudang 1', 'gudang1', AppRoles.warehouse, '4444', allowPos: true);
       final sup = await makeUser('Supervisor 1', 'spv1', AppRoles.supervisor, '5555');
 
+      for (final staff in [c1, c2, c3, wh, sup]) {
+        await DatabaseHelper.instance.insertAttendance(
+          AttendanceModel(
+            employeeId: staff.id!,
+            employeeName: staff.name,
+            timestamp: DateTime.now(),
+            type: 'masuk',
+            status: 'tepat_waktu',
+            challengeCode: 'P3-${staff.id}',
+            validationHash: 'H-P3-${staff.id}',
+            photoPath: '',
+            isLivenessPassed: true,
+          ),
+        );
+      }
+
       await DatabaseHelper.instance.setSetting('drawer_mode', 'SHARED_DRAWER');
+      await DatabaseHelper.instance.insertAttendance(
+        AttendanceModel(
+          employeeId: 1,
+          employeeName: 'Owner',
+          timestamp: DateTime.now(),
+          type: 'masuk',
+          status: 'tepat_waktu',
+          challengeCode: 'P3OA-1',
+          validationHash: 'H-P3OA-1',
+          photoPath: '',
+          isLivenessPassed: true,
+        ),
+      );
       await DatabaseHelper.instance.insertPrinter(PrinterDeviceModel(
         name: 'Thermal Printer 1',
         category: PrinterCategory.thermal,

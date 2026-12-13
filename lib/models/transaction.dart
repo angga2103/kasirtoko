@@ -12,6 +12,7 @@ class TransactionModel {
   final String? idempotencyKey;
   final int? customerId;
   final int? shiftId;
+  final int? attendanceId;
   final String customerName;
   final String customerPhone;
   final double subtotal;
@@ -48,6 +49,7 @@ class TransactionModel {
     this.idempotencyKey,
     this.customerId,
     this.shiftId,
+    this.attendanceId,
     this.accountabilitySessionId,
     this.customerName = 'Pelanggan Umum',
     this.customerPhone = '',
@@ -169,6 +171,7 @@ class TransactionModel {
       if (idempotencyKey != null && idempotencyKey!.isNotEmpty) 'idempotency_key': idempotencyKey,
       if (customerId != null) 'customer_id': customerId,
       if (shiftId != null) 'shift_id': shiftId,
+      if (attendanceId != null) 'attendance_id': attendanceId,
       if (accountabilitySessionId != null) 'accountability_session_id': accountabilitySessionId,
       'customer_name': customerName,
       'customer_phone': customerPhone,
@@ -208,6 +211,7 @@ class TransactionModel {
       idempotencyKey: map['idempotency_key'] as String?,
       customerId: (map['customer_id'] as num?)?.toInt(),
       shiftId: (map['shift_id'] as num?)?.toInt(),
+      attendanceId: (map['attendance_id'] as num?)?.toInt(),
       accountabilitySessionId: (map['accountability_session_id'] as num?)?.toInt(),
       customerName: (map['customer_name'] ?? 'Pelanggan Umum').toString(),
       customerPhone: (map['customer_phone'] ?? '').toString(),

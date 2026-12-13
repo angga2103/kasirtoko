@@ -1,11 +1,13 @@
 import 'dart:math';
 import 'package:flutter/foundation.dart';
 import '../database/db_helper.dart';
+import '../models/attendance.dart';
 import '../models/cash_register.dart';
 import '../models/receipt_config.dart';
 import '../models/store_profile.dart';
 import '../models/user.dart';
 import '../utils/currency_format.dart';
+import '../utils/work_date_helper.dart';
 
 class SettingsProvider extends ChangeNotifier {
   bool _disposed = false;
@@ -42,6 +44,12 @@ class SettingsProvider extends ChangeNotifier {
   String _shiftStartHour = '08:00';
   ReceiptConfigModel _receiptConfig = const ReceiptConfigModel();
   String _drawerMode = DrawerMode.sharedDrawer;
+  String _attendanceRequiredBeforeShift = AttendancePolicyMode.strict;
+  int _attendanceLateGraceMinutes = 0;
+  String _attendanceWorkEndHour = '17:00';
+  bool _attendanceRequireSelfieForStaff = true;
+  bool _shiftRequireCloseBeforeCheckout = true;
+  String _storeUtcOffsetSetting = WorkDateHelper.autoOffsetSetting;
   bool _enableServiceModule = true;
   bool _enableExpiryModule = true;
   bool _enableTransferModule = true;
@@ -69,6 +77,14 @@ class SettingsProvider extends ChangeNotifier {
   String get shiftStartHour => _shiftStartHour;
   ReceiptConfigModel get receiptConfig => _receiptConfig;
   String get drawerMode => _drawerMode;
+  String get attendanceRequiredBeforeShift => _attendanceRequiredBeforeShift;
+  int get attendanceLateGraceMinutes => _attendanceLateGraceMinutes;
+  String get attendanceWorkEndHour => _attendanceWorkEndHour;
+  bool get attendanceRequireSelfieForStaff => _attendanceRequireSelfieForStaff;
+  bool get shiftRequireCloseBeforeCheckout => _shiftRequireCloseBeforeCheckout;
+  String get storeUtcOffsetSetting => _storeUtcOffsetSetting;
+  int? get storeUtcOffsetMinutes =>
+      WorkDateHelper.parseUtcOffsetMinutes(_storeUtcOffsetSetting);
   bool get enableServiceModule => _enableServiceModule;
   bool get enableExpiryModule => _enableExpiryModule;
   bool get enableTransferModule => _enableTransferModule;
@@ -97,6 +113,20 @@ class SettingsProvider extends ChangeNotifier {
     _printerPaperSize = settings['printer_paper_size'] ?? _printerPaperSize;
     _shiftStartHour = settings['shift_start_hour'] ?? _shiftStartHour;
     _drawerMode = DrawerMode.normalize(settings['drawer_mode']);
+    _attendanceRequiredBeforeShift = AttendancePolicyMode.normalize(
+      settings['attendance_required_before_shift'],
+    );
+    _attendanceLateGraceMinutes =
+        (int.tryParse(settings['attendance_late_grace_minutes'] ?? '0') ?? 0)
+            .clamp(0, 180);
+    _attendanceWorkEndHour =
+        settings['attendance_work_end_hour'] ?? _attendanceWorkEndHour;
+    _attendanceRequireSelfieForStaff =
+        (settings['attendance_require_selfie_for_staff'] ?? '1') == '1';
+    _shiftRequireCloseBeforeCheckout =
+        (settings['shift_require_close_before_checkout'] ?? '1') == '1';
+    _storeUtcOffsetSetting =
+        settings['store_utc_offset_minutes'] ?? WorkDateHelper.autoOffsetSetting;
     _enableServiceModule = (settings['enable_service_module'] ?? '1') == '1';
     _enableExpiryModule = (settings['enable_expiry_module'] ?? '1') == '1';
     _enableTransferModule = (settings['enable_transfer_module'] ?? '1') == '1';
@@ -269,6 +299,55 @@ class SettingsProvider extends ChangeNotifier {
     await DatabaseHelper.instance.setSetting('receipt_config_json', config.toJson());
     await DatabaseHelper.instance.setSetting('receipt_footer', config.footerText);
     await DatabaseHelper.instance.setSetting('printer_paper_size', config.paperSize);
+    notifyListeners();
+  }
+
+  Future<void> updateAttendanceShiftPolicies({
+    String? attendanceRequiredBeforeShift,
+    int? attendanceLateGraceMinutes,
+    String? attendanceWorkEndHour,
+    bool? attendanceRequireSelfieForStaff,
+    bool? shiftRequireCloseBeforeCheckout,
+    String? storeUtcOffsetSetting,
+  }) async {
+    final db = DatabaseHelper.instance;
+    if (attendanceRequiredBeforeShift != null) {
+      _attendanceRequiredBeforeShift =
+          AttendancePolicyMode.normalize(attendanceRequiredBeforeShift);
+      await db.setSetting(
+        'attendance_required_before_shift',
+        _attendanceRequiredBeforeShift,
+      );
+    }
+    if (attendanceLateGraceMinutes != null) {
+      _attendanceLateGraceMinutes = attendanceLateGraceMinutes.clamp(0, 180);
+      await db.setSetting(
+        'attendance_late_grace_minutes',
+        _attendanceLateGraceMinutes.toString(),
+      );
+    }
+    if (attendanceWorkEndHour != null && attendanceWorkEndHour.trim().isNotEmpty) {
+      _attendanceWorkEndHour = attendanceWorkEndHour.trim();
+      await db.setSetting('attendance_work_end_hour', _attendanceWorkEndHour);
+    }
+    if (attendanceRequireSelfieForStaff != null) {
+      _attendanceRequireSelfieForStaff = attendanceRequireSelfieForStaff;
+      await db.setSetting(
+        'attendance_require_selfie_for_staff',
+        _attendanceRequireSelfieForStaff ? '1' : '0',
+      );
+    }
+    if (shiftRequireCloseBeforeCheckout != null) {
+      _shiftRequireCloseBeforeCheckout = shiftRequireCloseBeforeCheckout;
+      await db.setSetting(
+        'shift_require_close_before_checkout',
+        _shiftRequireCloseBeforeCheckout ? '1' : '0',
+      );
+    }
+    if (storeUtcOffsetSetting != null && storeUtcOffsetSetting.trim().isNotEmpty) {
+      _storeUtcOffsetSetting = storeUtcOffsetSetting.trim();
+      await db.setSetting('store_utc_offset_minutes', _storeUtcOffsetSetting);
+    }
     notifyListeners();
   }
 }

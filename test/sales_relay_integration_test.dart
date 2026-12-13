@@ -8,6 +8,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:kasirtoko/database/db_helper.dart';
 import 'package:kasirtoko/database/sales_relay_dao.dart';
+import 'package:kasirtoko/models/attendance.dart';
 import 'package:kasirtoko/models/inventory_movement.dart';
 import 'package:kasirtoko/models/product.dart';
 import 'package:kasirtoko/models/purchase.dart';
@@ -705,6 +706,19 @@ void main() {
       expect(debtsAfterVoid.firstWhere((d) => d.invoiceNumber == 'INV-D2').remainingDebt, equals(50000));
 
       // 6. Pembatalan retur tunai (RTR-CASH-DMG) dengan shift terbuka membalik kas & stok rusak
+      await db.insertAttendance(
+        AttendanceModel(
+          employeeId: 1,
+          employeeName: 'Admin',
+          timestamp: DateTime.now(),
+          type: 'masuk',
+          status: 'tepat_waktu',
+          challengeCode: 'SRL-1',
+          validationHash: 'H-SRL-1',
+          photoPath: '',
+          isLivenessPassed: true,
+        ),
+      );
       final shiftId = await db.openShift(
         ShiftModel(
           cashierId: 1,
@@ -759,6 +773,19 @@ void main() {
       ]);
 
       // Admin juga melakukan 1 transaksi POS normal di toko (1 Beras tunai Rp72.000, HPP Rp60.000)
+      await db.insertAttendance(
+        AttendanceModel(
+          employeeId: 1,
+          employeeName: 'Kasir Toko',
+          timestamp: DateTime.now(),
+          type: 'masuk',
+          status: 'tepat_waktu',
+          challengeCode: 'SRL-2',
+          validationHash: 'H-SRL-2',
+          photoPath: '',
+          isLivenessPassed: true,
+        ),
+      );
       final shiftId = await db.openShift(
         ShiftModel(
           cashierId: 1,

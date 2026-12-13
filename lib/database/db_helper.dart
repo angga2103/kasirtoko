@@ -39,6 +39,8 @@ import '../models/warehouse_doc.dart';
 import '../models/cashier_accountability.dart';
 import '../services/transfer_packet_service.dart';
 import '../utils/security_helper.dart';
+import '../utils/work_date_helper.dart';
+import 'attendance_shift_dao.dart';
 import 'cashier_accountability_dao.dart';
 
 enum AuthAttemptStatus {
@@ -131,13 +133,16 @@ class TransferReceivePreview {
 }
 
 class DatabaseHelper {
-  static const int dbVersion = 12;
+  static const int dbVersion = 13;
   static final DatabaseHelper instance = DatabaseHelper._init();
   static Database? _database;
   static String? _testDbPath;
 
   @visibleForTesting
   void Function()? debugInjectV12FailureHook;
+
+  @visibleForTesting
+  void Function()? debugInjectV13FailureHook;
 
   final Map<String, _TerminalRateState> _terminalRateLimits = {};
   static bool _autoConfiguredTestIterations = false;
@@ -310,6 +315,7 @@ class DatabaseHelper {
     _terminalRateLimits.clear();
     _testDbPath = null;
     debugInjectV12FailureHook = null;
+    debugInjectV13FailureHook = null;
     if (_autoConfiguredTestIterations) {
       // ignore: invalid_use_of_visible_for_testing_member
       SecurityHelper.resetTestConfiguration();
@@ -755,6 +761,9 @@ class DatabaseHelper {
     if (oldVersion < 12) {
       await _applyV12Upgrade(db);
     }
+    if (oldVersion < 13) {
+      await _applyV13Upgrade(db);
+    }
   }
 
   /// V9 migration: Per-cashier accountability, mixed/split payment breakdown,
@@ -988,6 +997,7 @@ class DatabaseHelper {
 
     final hasTransactions = await _tableExists(db, 'transactions');
     if (hasTransactions) {
+      await _addColumnIfMissing(db, 'transactions', 'credit_used', 'REAL NOT NULL DEFAULT 0.0');
       await _addColumnIfMissing(db, 'transactions', 'cash_amount', 'REAL NOT NULL DEFAULT 0.0');
       await _addColumnIfMissing(db, 'transactions', 'qris_amount', 'REAL NOT NULL DEFAULT 0.0');
       await _addColumnIfMissing(db, 'transactions', 'transfer_amount', 'REAL NOT NULL DEFAULT 0.0');
@@ -1785,6 +1795,294 @@ class DatabaseHelper {
     }
 
     debugInjectV12FailureHook?.call();
+  }
+
+  /// V13 migration (non-destructive): Integrated Multi-Employee Attendance,
+  /// Multi-Cashier Shift Relation, Store Timezone Work Date, Anti-Duplicate Partial Unique Index,
+  /// Collective Admin Verification Metadata, and Granular RBAC Policy Seeds.
+  Future<void> _applyV13Upgrade(DatabaseExecutor db) async {
+    int? storeUtcOffsetMins;
+    if (await _tableExists(db, 'store_settings')) {
+      final tzRows = await db.query(
+        'store_settings',
+        where: 'key = ?',
+        whereArgs: ['store_utc_offset_minutes'],
+        limit: 1,
+      );
+      if (tzRows.isNotEmpty) {
+        storeUtcOffsetMins = WorkDateHelper.parseUtcOffsetMinutes(
+          tzRows.first['value']?.toString(),
+        );
+      }
+
+      const v13SettingsDefaults = {
+        'attendance_required_before_shift': AttendancePolicyMode.strict,
+        'attendance_late_grace_minutes': '0',
+        'attendance_work_end_hour': '17:00',
+        'attendance_require_selfie_for_staff': '1',
+        'shift_require_close_before_checkout': '1',
+        'store_utc_offset_minutes': WorkDateHelper.autoOffsetSetting,
+      };
+      for (final entry in v13SettingsDefaults.entries) {
+        await db.insert(
+          'store_settings',
+          {'key': entry.key, 'value': entry.value},
+          conflictAlgorithm: ConflictAlgorithm.ignore,
+        );
+      }
+    }
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS attendances (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        employee_id INTEGER NOT NULL,
+        employee_name TEXT NOT NULL,
+        timestamp TEXT NOT NULL,
+        type TEXT NOT NULL,
+        status TEXT NOT NULL,
+        late_minutes INTEGER NOT NULL DEFAULT 0,
+        challenge_code TEXT NOT NULL,
+        validation_hash TEXT NOT NULL,
+        photo_path TEXT NOT NULL,
+        is_liveness_passed INTEGER NOT NULL DEFAULT 1,
+        device_info TEXT NOT NULL DEFAULT '',
+        is_corrected INTEGER NOT NULL DEFAULT 0,
+        correction_note TEXT NOT NULL DEFAULT ''
+      )
+    ''');
+
+    if (await _tableExists(db, 'attendances')) {
+      await _addColumnIfMissing(db, 'attendances', 'work_date', "TEXT NOT NULL DEFAULT ''");
+      await _addColumnIfMissing(
+        db,
+        'attendances',
+        'attendance_method',
+        "TEXT NOT NULL DEFAULT '${AttendanceMethod.selfieLiveness}'",
+      );
+      await _addColumnIfMissing(db, 'attendances', 'recorded_by_user_id', 'INTEGER');
+      await _addColumnIfMissing(
+        db,
+        'attendances',
+        'recorded_by_user_name',
+        "TEXT NOT NULL DEFAULT ''",
+      );
+      await _addColumnIfMissing(db, 'attendances', 'recorded_at', "TEXT NOT NULL DEFAULT ''");
+      await _addColumnIfMissing(
+        db,
+        'attendances',
+        'verification_status',
+        "TEXT NOT NULL DEFAULT '${AttendanceVerificationStatus.verifiedLiveness}'",
+      );
+      await _addColumnIfMissing(db, 'attendances', 'notes', "TEXT NOT NULL DEFAULT ''");
+      await _addColumnIfMissing(db, 'attendances', 'shift_id', 'INTEGER');
+      await _addColumnIfMissing(db, 'attendances', 'terminal_id', "TEXT NOT NULL DEFAULT 'ADMIN'");
+      await _addColumnIfMissing(db, 'attendances', 'is_superseded', 'INTEGER NOT NULL DEFAULT 0');
+
+      // Backfill legacy attendances non-destructively in store timezone
+      final legacyAttRows = await db.query(
+        'attendances',
+        where: "work_date = '' OR work_date IS NULL OR recorded_at = '' OR recorded_at IS NULL",
+      );
+      for (final row in legacyAttRows) {
+        final attId = (row['id'] as num?)?.toInt();
+        if (attId == null) continue;
+        final tsRaw = (row['timestamp'] ?? '').toString();
+        final tsParsed = DateTime.tryParse(tsRaw) ?? DateTime.now();
+        final resolvedWd = WorkDateHelper.resolveWorkDate(
+          tsParsed,
+          storeUtcOffsetMinutes: storeUtcOffsetMins,
+        );
+        final isCorrected = (row['is_corrected'] ?? 0) == 1 ||
+            (row['status'] ?? '').toString() == 'koreksi_admin';
+        final rawLiveness = (row['is_liveness_passed'] ?? 1) == 1;
+        final existingMethod = (row['attendance_method'] ?? '').toString().trim();
+        final method = existingMethod.isNotEmpty &&
+                existingMethod != AttendanceMethod.selfieLiveness
+            ? existingMethod
+            : (isCorrected
+                ? AttendanceMethod.adminCorrection
+                : AttendanceMethod.selfieLiveness);
+        final effectiveLiveness = AttendanceMethod.isAdminProxy(method) ? false : rawLiveness;
+        final verStatus = isCorrected
+            ? AttendanceVerificationStatus.corrected
+            : (AttendanceMethod.isAdminProxy(method)
+                ? AttendanceVerificationStatus.adminVerified
+                : (effectiveLiveness
+                    ? AttendanceVerificationStatus.verifiedLiveness
+                    : AttendanceVerificationStatus.verifiedFallback));
+
+        final existingRecAt = (row['recorded_at'] ?? '').toString().trim();
+        final existingRecById = (row['recorded_by_user_id'] as num?)?.toInt();
+        final existingRecByName = (row['recorded_by_user_name'] ?? '').toString().trim();
+
+        await db.update(
+          'attendances',
+          {
+            'work_date': (row['work_date'] ?? '').toString().trim().isNotEmpty
+                ? row['work_date']
+                : resolvedWd,
+            'recorded_at': existingRecAt.isNotEmpty ? existingRecAt : tsParsed.toIso8601String(),
+            'attendance_method': method,
+            'is_liveness_passed': effectiveLiveness ? 1 : 0,
+            'verification_status': verStatus,
+            if (!isCorrected && existingRecById == null)
+              'recorded_by_user_id': row['employee_id'],
+            if (!isCorrected && existingRecByName.isEmpty)
+              'recorded_by_user_name': row['employee_name'] ?? '',
+          },
+          where: 'id = ?',
+          whereArgs: [attId],
+        );
+      }
+
+      // Deterministic non-destructive deduplication before creating partial UNIQUE index
+      final dupGroups = await db.rawQuery('''
+        SELECT employee_id, work_date, type, COUNT(*) AS cnt
+        FROM attendances
+        WHERE is_superseded = 0 AND work_date != ''
+        GROUP BY employee_id, work_date, type
+        HAVING cnt > 1
+      ''');
+      for (final grp in dupGroups) {
+        final empId = (grp['employee_id'] as num).toInt();
+        final wd = (grp['work_date'] ?? '').toString();
+        final type = (grp['type'] ?? '').toString();
+        final groupRows = await db.query(
+          'attendances',
+          where: 'employee_id = ? AND work_date = ? AND type = ? AND is_superseded = 0',
+          whereArgs: [empId, wd, type],
+          orderBy: 'is_corrected DESC, is_liveness_passed DESC, timestamp DESC, id DESC',
+        );
+        if (groupRows.length <= 1) continue;
+        final keptId = (groupRows.first['id'] as num).toInt();
+        final supersededIds = <int>[];
+        for (int i = 1; i < groupRows.length; i++) {
+          final dupId = (groupRows[i]['id'] as num).toInt();
+          supersededIds.add(dupId);
+          await db.update(
+            'attendances',
+            {
+              'is_superseded': 1,
+              'notes': '${(groupRows[i]['notes'] ?? '').toString()} [Superseded oleh migrasi v13; aktif=#$keptId]'
+                  .trim(),
+            },
+            where: 'id = ?',
+            whereArgs: [dupId],
+          );
+        }
+        if (await _tableExists(db, 'audit_logs')) {
+          await db.insert('audit_logs', {
+            'timestamp': DateTime.now().toIso8601String(),
+            'user_id': 0,
+            'user_name': 'Sistem Migrasi v13',
+            'user_role': 'system',
+            'action_type': 'migrasi_dedup_absensi',
+            'module': 'Absensi',
+            'object_id': 'ATT-DEDUP-$empId-$wd-$type',
+            'before_value': 'ids=${[keptId, ...supersededIds]}',
+            'after_value': 'active_id=$keptId, superseded=$supersededIds',
+            'details':
+                'Deduplikasi non-destruktif migrasi v13 untuk karyawan #$empId ($wd/$type): mempertahankan #$keptId dan menandai superseded $supersededIds.',
+          });
+        }
+      }
+
+      await db.execute('''
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_attendances_unique_active_day_type
+        ON attendances (employee_id, work_date, type)
+        WHERE is_superseded = 0 AND work_date != ''
+      ''');
+      await db.execute('''
+        CREATE INDEX IF NOT EXISTS idx_attendances_work_date_emp
+        ON attendances (work_date, employee_id, type)
+      ''');
+    }
+
+    if (await _tableExists(db, 'shifts')) {
+      await _addColumnIfMissing(db, 'shifts', 'attendance_id', 'INTEGER');
+      await _addColumnIfMissing(db, 'shifts', 'work_date', "TEXT NOT NULL DEFAULT ''");
+      await _addColumnIfMissing(db, 'shifts', 'opened_by_user_id', 'INTEGER');
+      await _addColumnIfMissing(db, 'shifts', 'opened_by_user_name', "TEXT NOT NULL DEFAULT ''");
+      await _addColumnIfMissing(db, 'shifts', 'closed_by_user_id', 'INTEGER');
+      await _addColumnIfMissing(db, 'shifts', 'closed_by_user_name', "TEXT NOT NULL DEFAULT ''");
+      await _addColumnIfMissing(
+        db,
+        'shifts',
+        'close_reason',
+        "TEXT NOT NULL DEFAULT '${ShiftCloseReason.normal}'",
+      );
+
+      final legacyShifts = await db.query(
+        'shifts',
+        where: "work_date = '' OR work_date IS NULL OR opened_by_user_id IS NULL",
+      );
+      for (final row in legacyShifts) {
+        final sId = (row['id'] as num?)?.toInt();
+        if (sId == null) continue;
+        final startRaw = (row['start_time'] ?? '').toString();
+        final startDt = DateTime.tryParse(startRaw) ?? DateTime.now();
+        final resolvedWd = WorkDateHelper.resolveWorkDate(
+          startDt,
+          storeUtcOffsetMinutes: storeUtcOffsetMins,
+        );
+        final status = (row['status'] ?? 'open').toString();
+        final cashierId = row['cashier_id'];
+        final cashierName = (row['cashier_name'] ?? '').toString();
+        await db.update(
+          'shifts',
+          {
+            'work_date': (row['work_date'] ?? '').toString().trim().isNotEmpty
+                ? row['work_date']
+                : resolvedWd,
+            if (row['opened_by_user_id'] == null) 'opened_by_user_id': cashierId,
+            if ((row['opened_by_user_name'] ?? '').toString().trim().isEmpty)
+              'opened_by_user_name': cashierName,
+            if (status != 'open' && row['closed_by_user_id'] == null)
+              'closed_by_user_id': cashierId,
+            if (status != 'open' && (row['closed_by_user_name'] ?? '').toString().trim().isEmpty)
+              'closed_by_user_name': cashierName,
+          },
+          where: 'id = ?',
+          whereArgs: [sId],
+        );
+      }
+
+      await db.execute('''
+        CREATE INDEX IF NOT EXISTS idx_shifts_attendance
+        ON shifts (attendance_id)
+      ''');
+      await db.execute('''
+        CREATE INDEX IF NOT EXISTS idx_shifts_work_date
+        ON shifts (work_date, status)
+      ''');
+      await db.execute('''
+        CREATE INDEX IF NOT EXISTS idx_shifts_cashier_open
+        ON shifts (cashier_id, status)
+      ''');
+    }
+
+    if (await _tableExists(db, 'transactions')) {
+      await _addColumnIfMissing(db, 'transactions', 'attendance_id', 'INTEGER');
+      await db.execute('''
+        CREATE INDEX IF NOT EXISTS idx_transactions_attendance
+        ON transactions (attendance_id)
+      ''');
+    }
+
+    if (await _tableExists(db, 'cashier_accountability_sessions')) {
+      await _addColumnIfMissing(
+        db,
+        'cashier_accountability_sessions',
+        'attendance_id',
+        'INTEGER',
+      );
+      await db.execute('''
+        CREATE INDEX IF NOT EXISTS idx_acct_sessions_attendance
+        ON cashier_accountability_sessions (attendance_id)
+      ''');
+    }
+
+    debugInjectV13FailureHook?.call();
   }
 
   /// Increments global monotonic `catalog_sync_version` inside the active transaction
@@ -2666,6 +2964,7 @@ class DatabaseHelper {
     await _applyV10Upgrade(db);
     await _applyV11Upgrade(db);
     await _applyV12Upgrade(db);
+    await _applyV13Upgrade(db);
     await _seedInitialData(db);
   }
 
@@ -2690,10 +2989,20 @@ class DatabaseHelper {
       'printer_paper_size': '58mm',
       'shift_start_hour': '08:00',
       'drawer_mode': DrawerMode.sharedDrawer,
+      'attendance_required_before_shift': AttendancePolicyMode.strict,
+      'attendance_late_grace_minutes': '0',
+      'attendance_work_end_hour': '17:00',
+      'attendance_require_selfie_for_staff': '1',
+      'shift_require_close_before_checkout': '1',
+      'store_utc_offset_minutes': WorkDateHelper.autoOffsetSetting,
     };
 
     for (final entry in defaultSettings.entries) {
-      await db.insert('store_settings', {'key': entry.key, 'value': entry.value});
+      await db.insert(
+        'store_settings',
+        {'key': entry.key, 'value': entry.value},
+        conflictAlgorithm: ConflictAlgorithm.ignore,
+      );
     }
 
     // Seed hashed default accounts using v2 PBKDF2-HMAC-SHA256 with separated salts
@@ -3315,6 +3624,86 @@ class DatabaseHelper {
   }) async {
     final res = await authenticateWithPassword(username, password, terminalId: terminalId);
     return res.user;
+  }
+
+  /// Authoritative PIN + RBAC + Mandatory-Reason + Terminal-Scoped Rate-Limit
+  /// validator for inline Admin / Owner / Supervisor overrides.
+  /// Never exposes or logs the raw PIN.
+  Future<({
+    UserModel? authorizer,
+    int httpStatus,
+    String errorCode,
+    String errorMessage,
+    int? retryAfterSeconds,
+  })> verifyAdminOverridePinServer({
+    required String pin,
+    required String overrideReason,
+    required String scopeKey,
+    bool requireOverridePermission = true,
+  }) async {
+    final attempt = await authenticateWithPin(
+      pin,
+      terminalId: 'override:${scopeKey.trim().isEmpty ? "ADMIN" : scopeKey.trim()}',
+    );
+    if (attempt.status == AuthAttemptStatus.lockedOut) {
+      return (
+        authorizer: null,
+        httpStatus: 429,
+        errorCode: 'PIN_RATE_LIMITED',
+        errorMessage: attempt.message,
+        retryAfterSeconds: attempt.retryAfterSeconds,
+      );
+    }
+    if (attempt.status == AuthAttemptStatus.inactive) {
+      return (
+        authorizer: null,
+        httpStatus: 403,
+        errorCode: 'ADMIN_OVERRIDE_INVALID',
+        errorMessage: attempt.message,
+        retryAfterSeconds: null,
+      );
+    }
+    if (!attempt.isSuccess || attempt.user == null) {
+      return (
+        authorizer: null,
+        httpStatus: 403,
+        errorCode: 'ADMIN_OVERRIDE_INVALID',
+        errorMessage: attempt.message.isNotEmpty
+            ? attempt.message
+            : 'PIN otorisasi Admin tidak valid.',
+        retryAfterSeconds: null,
+      );
+    }
+    final user = attempt.user!;
+    if (requireOverridePermission &&
+        !user.canRecordCollectiveAttendance &&
+        !user.canManageOthersShifts &&
+        !user.isOwner) {
+      return (
+        authorizer: null,
+        httpStatus: 403,
+        errorCode: 'PERMISSION_DENIED',
+        errorMessage:
+            'Akun "${user.name}" tidak memiliki hak akses otorisasi Admin/Supervisor.',
+        retryAfterSeconds: null,
+      );
+    }
+    if (overrideReason.trim().isEmpty) {
+      return (
+        authorizer: null,
+        httpStatus: 400,
+        errorCode: 'VALIDATION_ERROR',
+        errorMessage: 'Alasan otorisasi Admin wajib diisi untuk jejak audit.',
+        retryAfterSeconds: null,
+      );
+    }
+    return (
+      authorizer: user,
+      httpStatus: 200,
+      errorCode: '',
+      errorMessage: '',
+      retryAfterSeconds: null,
+    );
   }
 
   Future<UserModel?> login(String pin) => loginWithPin(pin);
@@ -4249,16 +4638,42 @@ class DatabaseHelper {
     return null;
   }
 
+  Future<int?> _validateActiveCheckInIdTxn(
+    DatabaseExecutor txn,
+    int? attendanceId,
+    int cashierId,
+  ) async {
+    if (attendanceId == null) return null;
+    final rows = await txn.query(
+      'attendances',
+      columns: ['id'],
+      where:
+          "id = ? AND employee_id = ? AND type = 'masuk' AND is_superseded = 0 AND status NOT IN ('izin', 'sakit')",
+      whereArgs: [attendanceId, cashierId],
+      limit: 1,
+    );
+    return rows.isNotEmpty ? (rows.first['id'] as num).toInt() : null;
+  }
+
   Future<int> insertTransaction(
     TransactionModel trx, {
     int? shiftId,
     String? terminalId,
     int? cashRegisterId,
     int? accountabilitySessionId,
+    UserModel? sharedShiftAdminAuthorizer,
+    String sharedShiftOverrideReason = '',
   }) async {
     final db = await database;
     final targetShiftId = shiftId ?? trx.shiftId;
     return await db.transaction((txn) async {
+      final policy = await AttendanceShiftDao.getPolicyTxn(txn);
+      final cashierCheckIn = await AttendanceShiftDao.findActiveOpenCheckInTxn(
+        txn,
+        trx.cashierId,
+        referenceTime: trx.date,
+        storeUtcOffsetMinutes: policy.storeUtcOffsetMinutes,
+      );
       // 0. Idempotency check (must never duplicate sales, stock deduction, or cash totals)
       final cleanIdemKey = trx.idempotencyKey?.trim();
       if (cleanIdemKey != null && cleanIdemKey.isNotEmpty) {
@@ -4332,6 +4747,42 @@ class DatabaseHelper {
           throw StateError(
             'Mode INDIVIDUAL_DRAWER: kasir #${trx.cashierId} (${trx.cashierName}) tidak diizinkan bertransaksi pada shift milik kasir #${activeShift.cashierId} (${activeShift.cashierName}).',
           );
+        }
+        final validatedTrxAttId =
+            await _validateActiveCheckInIdTxn(txn, trx.attendanceId, trx.cashierId);
+        final validatedAcctAttId = await _validateActiveCheckInIdTxn(
+          txn,
+          openPersonalAcct?.attendanceId,
+          trx.cashierId,
+        );
+
+        if (activeShift.drawerMode == DrawerMode.sharedDrawer &&
+            activeShift.cashierId != trx.cashierId &&
+            policy.attendanceRequiredBeforeShift == AttendancePolicyMode.strict &&
+            cashierCheckIn == null &&
+            validatedTrxAttId == null &&
+            validatedAcctAttId == null) {
+          if (sharedShiftAdminAuthorizer != null) {
+            await AttendanceShiftDao.authorizeMissingAttendanceForShiftTxn(
+              txn,
+              shift: ShiftModel(
+                cashierId: trx.cashierId,
+                cashierName: trx.cashierName,
+                terminalId: effectiveTerminal,
+                cashRegisterId: authorizedReg.id ?? 1,
+                drawerMode: activeShift.drawerMode,
+                startTime: trx.date,
+                startingCash: 0.0,
+              ),
+              adminAuthorizer: sharedShiftAdminAuthorizer,
+              overrideReason: sharedShiftOverrideReason,
+              policy: policy,
+            );
+          } else {
+            throw StateError(
+              'ATTENDANCE_REQUIRED: Kasir "${trx.cashierName}" wajib melakukan absensi MASUK terlebih dahulu sebelum bertugas di laci kas bersama.',
+            );
+          }
         }
         effectiveShiftId = targetShiftId;
         effectiveRegId = authorizedReg.id!;
@@ -4507,12 +4958,30 @@ class DatabaseHelper {
       }
       final breakdownJson = jsonEncode(breakdownEntries);
 
+      final refreshedCheckIn = cashierCheckIn ??
+          await AttendanceShiftDao.findActiveOpenCheckInTxn(
+            txn,
+            trx.cashierId,
+            referenceTime: trx.date,
+            storeUtcOffsetMinutes: policy.storeUtcOffsetMinutes,
+          );
+      final validatedSuppliedAttId =
+          await _validateActiveCheckInIdTxn(txn, trx.attendanceId, trx.cashierId);
+      final validatedOpenAcctAttId = await _validateActiveCheckInIdTxn(
+        txn,
+        openPersonalAcct?.attendanceId,
+        trx.cashierId,
+      );
+      final int? resolvedCashierAttendanceId =
+          refreshedCheckIn?.id ?? validatedSuppliedAttId ?? validatedOpenAcctAttId;
+
       final resolvedAcct = await CashierAccountabilityDao.resolveOrCreateActiveSessionTxn(
         txn,
         cashierId: trx.cashierId,
         cashierName: trx.cashierName,
         terminalId: effectiveTerminal,
         shiftId: effectiveShiftId,
+        attendanceId: resolvedCashierAttendanceId,
         cashRegisterId: effectiveRegId,
         requestedSessionId: reqAcctId,
       );
@@ -4522,6 +4991,11 @@ class DatabaseHelper {
         trxMap['shift_id'] = effectiveShiftId;
       } else {
         trxMap.remove('shift_id');
+      }
+      if (resolvedCashierAttendanceId != null) {
+        trxMap['attendance_id'] = resolvedCashierAttendanceId;
+      } else {
+        trxMap.remove('attendance_id');
       }
       trxMap['accountability_session_id'] = resolvedAcct.id;
       trxMap['terminal_id'] = effectiveTerminal;
@@ -4799,6 +5273,8 @@ class DatabaseHelper {
     String? terminalId,
     int? cashRegisterId,
     int? accountabilitySessionId,
+    UserModel? sharedShiftAdminAuthorizer,
+    String sharedShiftOverrideReason = '',
   }) async {
     final trxId = await insertTransaction(
       trx,
@@ -4806,6 +5282,8 @@ class DatabaseHelper {
       terminalId: terminalId,
       cashRegisterId: cashRegisterId,
       accountabilitySessionId: accountabilitySessionId,
+      sharedShiftAdminAuthorizer: sharedShiftAdminAuthorizer,
+      sharedShiftOverrideReason: sharedShiftOverrideReason,
     );
     final ids = trx.items.where((i) => !i.isService).map((i) => i.productId).toSet().toList();
     onMultiDeviceEvent?.call('stock_updated', {
@@ -7018,7 +7496,7 @@ class DatabaseHelper {
       return byCashier.isNotEmpty ? ShiftModel.fromMap(byCashier.first) : null;
     }
 
-    // SHARED_DRAWER or legacy fallback without parameters
+    // Explicit SHARED_DRAWER register lookup ONLY — never leak another cashier's individual shift!
     if (drawerMode == DrawerMode.sharedDrawer) {
       int targetRegId = 1;
       if (cashierId != null && terminalId != null && terminalId.trim().isNotEmpty) {
@@ -7039,15 +7517,9 @@ class DatabaseHelper {
         limit: 1,
       );
       if (res.isNotEmpty) return ShiftModel.fromMap(res.first);
+      return null;
     }
 
-    final res = await db.query(
-      'shifts',
-      where: "status = 'open'",
-      orderBy: 'id DESC',
-      limit: 1,
-    );
-    if (res.isNotEmpty) return ShiftModel.fromMap(res.first);
     return null;
   }
 
@@ -7057,14 +7529,19 @@ class DatabaseHelper {
     return res.map((e) => ShiftModel.fromMap(e)).toList();
   }
 
-  Future<int> openShift(ShiftModel shift) async {
+  Future<int> openShift(
+    ShiftModel shift, {
+    UserModel? adminAuthorizer,
+    String adminOverrideReason = '',
+  }) async {
     final db = await database;
-    return await db.transaction((txn) async {
+    final newShiftId = await db.transaction((txn) async {
       if (shift.startingCash < 0) {
         throw StateError('Modal awal shift tidak boleh negatif.');
       }
 
-      final drawerMode = await _getDrawerModeTxn(txn);
+      final policy = await AttendanceShiftDao.getPolicyTxn(txn);
+      final drawerMode = policy.drawerMode;
       final cleanTerm = shift.terminalId.trim().isNotEmpty ? shift.terminalId.trim() : 'ADMIN';
       final authReg = await resolveAuthorizedCashRegisterTxn(
         txn,
@@ -7088,40 +7565,142 @@ class DatabaseHelper {
         );
       }
 
-      // Rule: In INDIVIDUAL_DRAWER mode, same cashier cannot open 2 simultaneous open individual shifts
-      if (drawerMode == DrawerMode.individualDrawer) {
-        final existingForCashier = await txn.query(
-          'shifts',
-          where: "status = 'open' AND drawer_mode = ? AND cashier_id = ?",
-          whereArgs: [DrawerMode.individualDrawer, shift.cashierId],
-          limit: 1,
+      // Rule: One cashier cannot keep 2 concurrent open shifts
+      final existingForCashier = await txn.query(
+        'shifts',
+        where: "status = 'open' AND cashier_id = ?",
+        whereArgs: [shift.cashierId],
+        limit: 1,
+      );
+      if (existingForCashier.isNotEmpty) {
+        final active = ShiftModel.fromMap(existingForCashier.first);
+        throw StateError(
+          'Kasir "${shift.cashierName}" masih memiliki shift yang terbuka pada laci #${active.cashRegisterId}. Tutup shift aktif terlebih dahulu sebelum membuka shift baru.',
         );
-        if (existingForCashier.isNotEmpty) {
-          final active = ShiftModel.fromMap(existingForCashier.first);
+      }
+
+      // Check identity & authorization whenever an Admin/Supervisor override authorizer is passed
+      if (adminAuthorizer != null) {
+        if (!adminAuthorizer.canRecordCollectiveAttendance &&
+            !adminAuthorizer.canManageOthersShifts &&
+            !adminAuthorizer.isOwner) {
           throw StateError(
-            'Kasir "${shift.cashierName}" masih memiliki shift individu yang terbuka pada laci #${active.cashRegisterId}. Tutup shift aktif terlebih dahulu sebelum membuka shift baru.',
+            'Akun ${adminAuthorizer.name} tidak memiliki izin otorisasi shift/absensi.',
+          );
+        }
+        if (adminAuthorizer.id != shift.cashierId &&
+            !adminAuthorizer.canManageOthersShifts &&
+            !adminAuthorizer.isOwnerOrAdmin) {
+          throw StateError(
+            'Akun ${adminAuthorizer.name} tidak memiliki izin membuka shift untuk kasir lain.',
           );
         }
       }
+
+      // Enforce attendance policy & strictly link ONLY opening cashier's check-in attendance_id
+      final activeCheckIn = await AttendanceShiftDao.findActiveOpenCheckInTxn(
+        txn,
+        shift.cashierId,
+        referenceTime: shift.startTime,
+        storeUtcOffsetMinutes: policy.storeUtcOffsetMinutes,
+      );
+
+      int? resolvedAttendanceId = activeCheckIn?.id;
+      if (activeCheckIn == null) {
+        if (policy.attendanceRequiredBeforeShift == AttendancePolicyMode.strict) {
+          if (adminAuthorizer != null) {
+            resolvedAttendanceId =
+                await AttendanceShiftDao.authorizeMissingAttendanceForShiftTxn(
+              txn,
+              shift: shift,
+              adminAuthorizer: adminAuthorizer,
+              overrideReason: adminOverrideReason,
+              policy: policy,
+            );
+          } else {
+            throw StateError(
+              'ATTENDANCE_REQUIRED: Kasir "${shift.cashierName}" wajib melakukan absensi MASUK terlebih dahulu sebelum membuka shift kasir (kebijakan toko: strict). Silakan absen masuk atau minta otorisasi Admin.',
+            );
+          }
+        } else if (policy.attendanceRequiredBeforeShift == AttendancePolicyMode.warnOnly) {
+          await txn.insert('audit_logs', {
+            'timestamp': DateTime.now().toIso8601String(),
+            'user_id': adminAuthorizer?.id ?? shift.cashierId,
+            'user_name': adminAuthorizer?.name ?? shift.cashierName,
+            'user_role': adminAuthorizer?.role ?? AppRoles.cashier,
+            'action_type': 'buka_shift_tanpa_absen_warning',
+            'module': 'Shift',
+            'object_id': 'USER-${shift.cashierId}',
+            'before_value': 'attendance=belum_hadir',
+            'after_value': 'allowed=warn_only',
+            'details':
+                'Shift kasir ${shift.cashierName} dibuka dengan status peringatan (belum absen masuk, kebijakan warn_only).',
+          });
+        }
+      }
+
+      final resolvedWorkDate = activeCheckIn?.workDate ??
+          WorkDateHelper.resolveWorkDate(
+            shift.startTime,
+            storeUtcOffsetMinutes: policy.storeUtcOffsetMinutes,
+          );
+      final openerId = adminAuthorizer?.id ?? shift.openedByUserId ?? shift.cashierId;
+      final openerName =
+          (adminAuthorizer?.name ?? shift.openedByUserName).trim().isNotEmpty
+              ? (adminAuthorizer?.name ?? shift.openedByUserName).trim()
+              : shift.cashierName;
 
       final shiftMap = shift.toMap();
       shiftMap['terminal_id'] = cleanTerm;
       shiftMap['cash_register_id'] = authReg.id;
       shiftMap['drawer_mode'] = drawerMode;
-      final newShiftId = await txn.insert('shifts', shiftMap);
+      shiftMap['attendance_id'] = resolvedAttendanceId;
+      shiftMap['work_date'] = resolvedWorkDate;
+      shiftMap['opened_by_user_id'] = openerId;
+      shiftMap['opened_by_user_name'] = openerName;
+      final insertedShiftId = await txn.insert('shifts', shiftMap);
+
+      if (adminAuthorizer != null && adminAuthorizer.id != shift.cashierId) {
+        await txn.insert('audit_logs', {
+          'timestamp': DateTime.now().toIso8601String(),
+          'user_id': adminAuthorizer.id ?? 0,
+          'user_name': adminAuthorizer.name,
+          'user_role': adminAuthorizer.role,
+          'action_type': 'buka_shift_oleh_admin',
+          'module': 'Shift',
+          'object_id': 'SHIFT-$insertedShiftId',
+          'before_value': 'status=closed',
+          'after_value':
+              'cashier_id=${shift.cashierId}, register_id=${authReg.id}, attendance_id=$resolvedAttendanceId',
+          'details':
+              '${adminAuthorizer.name} membukakan Shift #$insertedShiftId untuk ${shift.cashierName}${adminOverrideReason.trim().isNotEmpty ? ": ${adminOverrideReason.trim()}" : ""}',
+        });
+      }
+
       await CashierAccountabilityDao.resolveOrCreateActiveSessionTxn(
         txn,
         cashierId: shift.cashierId,
         cashierName: shift.cashierName,
         terminalId: cleanTerm,
-        shiftId: newShiftId,
+        shiftId: insertedShiftId,
+        attendanceId: resolvedAttendanceId,
         cashRegisterId: authReg.id,
       );
-      return newShiftId;
+      return insertedShiftId;
     });
+
+    onMultiDeviceEvent?.call('shift_changed', {'shift_id': newShiftId, 'status': 'open'});
+    return newShiftId;
   }
 
-  Future<void> closeShift(int shiftId, double actualCash, double difference, String note) async {
+  Future<void> closeShift(
+    int shiftId,
+    double actualCash,
+    double difference,
+    String note, {
+    UserModel? closedBy,
+    String closeReason = ShiftCloseReason.normal,
+  }) async {
     final db = await database;
     await db.transaction((txn) async {
       final rows = await txn.query('shifts', where: 'id = ?', whereArgs: [shiftId], limit: 1);
@@ -7132,10 +7711,20 @@ class DatabaseHelper {
       if (!current.isOpen) {
         throw StateError('Shift ini sudah ditutup dan tidak dapat diubah kembali.');
       }
+      if (closedBy != null &&
+          closedBy.id != current.cashierId &&
+          !closedBy.canManageOthersShifts &&
+          !closedBy.isOwnerOrAdmin) {
+        throw StateError('Anda tidak berwenang menutup shift milik kasir lain.');
+      }
+
       final liveDiff = actualCash - current.expectedCash;
       if (liveDiff.abs() > 0.01 && note.trim().isEmpty) {
         throw StateError('Terdapat selisih kas sebesar Rp ${liveDiff.toInt()}. Keterangan wajib diisi.');
       }
+      final closerId = closedBy?.id ?? current.cashierId;
+      final closerName = (closedBy?.name ?? current.cashierName).trim();
+
       await txn.update(
         'shifts',
         {
@@ -7144,10 +7733,33 @@ class DatabaseHelper {
           'difference': liveDiff,
           'status': 'closed',
           'note': note.trim(),
+          'closed_by_user_id': closerId,
+          'closed_by_user_name': closerName,
+          'close_reason': closeReason,
         },
         where: "id = ? AND status = 'open'",
         whereArgs: [shiftId],
       );
+
+      if (closeReason == ShiftCloseReason.adminForceClose ||
+          (closedBy != null && closedBy.id != current.cashierId)) {
+        await txn.insert('audit_logs', {
+          'timestamp': DateTime.now().toIso8601String(),
+          'user_id': closedBy?.id ?? 0,
+          'user_name': closerName,
+          'user_role': closedBy?.role ?? AppRoles.admin,
+          'action_type': closeReason == ShiftCloseReason.adminForceClose
+              ? 'tutup_paksa_shift_admin'
+              : 'tutup_shift_oleh_admin',
+          'module': 'Kas & Shift',
+          'object_id': 'SHIFT-$shiftId',
+          'before_value': 'status=open, expected=${current.expectedCash.toInt()}',
+          'after_value':
+              'status=closed, actual=${actualCash.toInt()}, diff=${liveDiff.toInt()}, reason=$closeReason',
+          'details':
+              '$closerName menutup shift #${current.id} (${current.cashierName}): ${note.trim()}',
+        });
+      }
     });
     onMultiDeviceEvent?.call('shift_changed', {'shift_id': shiftId, 'status': 'closed'});
   }
@@ -7214,7 +7826,7 @@ class DatabaseHelper {
         txRows = await db.query(
           'transactions',
           where:
-              "status != 'voided' AND (shift_id = ? OR (shift_id IS NULL AND COALESCE(terminal_id, 'ADMIN') = 'ADMIN' AND COALESCE(cash_register_id, 1) = 1 AND date >= ? AND date <= ?))",
+              "status != 'voided' AND (shift_id = ? OR (shift_id IS NULL AND accountability_session_id IS NULL AND COALESCE(terminal_id, 'ADMIN') = 'ADMIN' AND COALESCE(cash_register_id, 1) = 1 AND date >= ? AND date <= ?))",
           whereArgs: [shift.id, startIso, endIso],
         );
       } else {
@@ -7622,7 +8234,7 @@ class DatabaseHelper {
     final db = await database;
     final rows = await db.query(
       'attendances',
-      where: 'employee_id = ?',
+      where: 'employee_id = ? AND is_superseded = 0',
       whereArgs: [employeeId],
       orderBy: 'timestamp DESC, id DESC',
       limit: 1,
@@ -7631,14 +8243,20 @@ class DatabaseHelper {
     return AttendanceModel.fromMap(rows.first);
   }
 
-  Future<List<AttendanceModel>> getAttendancesTodayForEmployee(int employeeId, DateTime refDate) async {
+  Future<List<AttendanceModel>> getAttendancesTodayForEmployee(
+    int employeeId,
+    DateTime refDate,
+  ) async {
     final db = await database;
-    final start = DateTime(refDate.year, refDate.month, refDate.day).toIso8601String();
-    final end = DateTime(refDate.year, refDate.month, refDate.day, 23, 59, 59, 999).toIso8601String();
+    final policy = await AttendanceShiftDao.getPolicyTxn(db);
+    final wd = WorkDateHelper.resolveWorkDate(
+      refDate,
+      storeUtcOffsetMinutes: policy.storeUtcOffsetMinutes,
+    );
     final rows = await db.query(
       'attendances',
-      where: 'employee_id = ? AND timestamp >= ? AND timestamp <= ?',
-      whereArgs: [employeeId, start, end],
+      where: 'employee_id = ? AND work_date = ? AND is_superseded = 0',
+      whereArgs: [employeeId, wd],
       orderBy: 'timestamp ASC, id ASC',
     );
     return rows.map((e) => AttendanceModel.fromMap(e)).toList();
@@ -7646,82 +8264,62 @@ class DatabaseHelper {
 
   Future<DateTime?> getMaxSystemActivityTimestamp() async {
     final db = await database;
-    final dates = <DateTime>[];
-    for (final q in [
-      'SELECT MAX(timestamp) as dt FROM attendances',
-      'SELECT MAX(date) as dt FROM transactions',
-      'SELECT MAX(timestamp) as dt FROM audit_logs',
-    ]) {
-      final r = await db.rawQuery(q);
-      final raw = r.first['dt']?.toString();
-      if (raw != null && raw.isNotEmpty) {
-        final parsed = DateTime.tryParse(raw);
-        if (parsed != null) dates.add(parsed);
-      }
-    }
-    if (dates.isEmpty) return null;
-    dates.sort();
-    return dates.last;
+    return AttendanceShiftDao.getMaxSystemActivityTimestampTxn(db);
   }
 
-  Future<int> insertAttendance(AttendanceModel att) async {
+  Future<int> insertAttendance(
+    AttendanceModel att, {
+    UserModel? adminOverrideActor,
+    String overrideReason = '',
+  }) async {
     final db = await database;
-    return await db.transaction((txn) async {
+    final insertedId = await db.transaction((txn) async {
+      final policy = await AttendanceShiftDao.getPolicyTxn(txn);
+      final latestSystemTime =
+          await AttendanceShiftDao.getMaxSystemActivityTimestampTxn(txn);
+
       // 1. Device clock anti-tampering check
-      final maxRows = await txn.rawQuery('''
-        SELECT MAX(dt) as max_dt FROM (
-          SELECT MAX(timestamp) as dt FROM attendances
-          UNION ALL
-          SELECT MAX(date) as dt FROM transactions
-          UNION ALL
-          SELECT MAX(timestamp) as dt FROM audit_logs
-        )
-      ''');
-      final maxRaw = maxRows.first['max_dt']?.toString();
-      if (maxRaw != null && maxRaw.isNotEmpty) {
-        final latestSystemTime = DateTime.tryParse(maxRaw);
-        if (latestSystemTime != null &&
-            att.timestamp.isBefore(latestSystemTime.subtract(const Duration(minutes: 2)))) {
+      // Admin proxy records validate real recordedAt so legitimate late/backdated entries are not blocked by morning transactions.
+      final clockTarget = att.isAdminProxy ? att.recordedAt : att.timestamp;
+      if (latestSystemTime != null &&
+          clockTarget.isBefore(latestSystemTime.subtract(const Duration(minutes: 2)))) {
+        throw StateError(
+          'Waktu perangkat terdeteksi mundur dari aktivitas terakhir di database. Sinkronkan jam perangkat sebelum absensi.',
+        );
+      }
+
+      // 2. Anti-replay challenge token check
+      final resolvedWdInitial = WorkDateHelper.resolveWorkDate(
+        att.timestamp,
+        storeUtcOffsetMinutes: policy.storeUtcOffsetMinutes,
+      );
+      if (!att.challengeCode.startsWith('ADMIN-')) {
+        final dupToken = await txn.query(
+          'attendances',
+          where:
+              'employee_id = ? AND challenge_code = ? AND work_date = ? AND is_superseded = 0',
+          whereArgs: [att.employeeId, att.challengeCode, resolvedWdInitial],
+          limit: 1,
+        );
+        if (dupToken.isNotEmpty) {
           throw StateError(
-            'Waktu perangkat terdeteksi mundur dari aktivitas terakhir di database. Sinkronkan jam perangkat sebelum absensi.',
+            'Token tantangan sudah digunakan (cegah duplikasi / replay). Muat ulang kamera.',
           );
         }
       }
 
-      // 2. Anti-replay challenge token check (prevent duplicate submission with same token by employee)
-      final dupToken = await txn.query(
-        'attendances',
-        where: 'employee_id = ? AND challenge_code = ? AND timestamp >= ?',
-        whereArgs: [
-          att.employeeId,
-          att.challengeCode,
-          DateTime(att.timestamp.year, att.timestamp.month, att.timestamp.day).toIso8601String(),
-        ],
-        limit: 1,
-      );
-      if (dupToken.isNotEmpty && att.challengeCode != 'ADMIN-CORRECTION') {
-        throw StateError('Token tantangan sudah digunakan (cegah duplikasi / replay). Muat ulang kamera.');
-      }
-
-      // 3. Strict session sequence check on same work day
-      final dayStart = DateTime(att.timestamp.year, att.timestamp.month, att.timestamp.day).toIso8601String();
-      final dayEnd =
-          DateTime(att.timestamp.year, att.timestamp.month, att.timestamp.day, 23, 59, 59, 999).toIso8601String();
-      final todayRows = await txn.query(
-        'attendances',
-        where: 'employee_id = ? AND timestamp >= ? AND timestamp <= ?',
-        whereArgs: [att.employeeId, dayStart, dayEnd],
-        orderBy: 'timestamp DESC, id DESC',
-      );
-
-      final hasCheckedInToday = todayRows.any((r) => r['type'] == 'masuk');
-      final hasCheckedOutToday = todayRows.any((r) => r['type'] == 'pulang');
-
+      String effectiveWorkDate = resolvedWdInitial;
       if (att.type == 'masuk') {
-        if (hasCheckedInToday) {
-          final prev = AttendanceModel.fromMap(
-            todayRows.firstWhere((r) => r['type'] == 'masuk'),
-          );
+        final sameDayRows = await txn.query(
+          'attendances',
+          where:
+              "employee_id = ? AND work_date = ? AND type = 'masuk' AND is_superseded = 0",
+          whereArgs: [att.employeeId, effectiveWorkDate],
+          orderBy: 'timestamp DESC, id DESC',
+          limit: 1,
+        );
+        if (sameDayRows.isNotEmpty) {
+          final prev = AttendanceModel.fromMap(sameDayRows.first);
           final hhmm =
               '${prev.timestamp.hour.toString().padLeft(2, '0')}:${prev.timestamp.minute.toString().padLeft(2, '0')}';
           throw StateError(
@@ -7729,23 +8327,106 @@ class DatabaseHelper {
           );
         }
       } else if (att.type == 'pulang') {
-        if (!hasCheckedInToday) {
-          throw StateError('Anda belum melakukan absensi MASUK hari ini. Lakukan absensi masuk terlebih dahulu.');
-        }
-        if (hasCheckedOutToday) {
-          final prevOut = AttendanceModel.fromMap(
-            todayRows.firstWhere((r) => r['type'] == 'pulang'),
+        // Overnight shift support: match open check-in on today OR yesterday unclosed shift
+        final openCheckIn = await AttendanceShiftDao.findActiveOpenCheckInTxn(
+          txn,
+          att.employeeId,
+          referenceTime: att.timestamp,
+          storeUtcOffsetMinutes: policy.storeUtcOffsetMinutes,
+          includeExcusedLeave: false,
+        );
+        if (openCheckIn == null) {
+          final todayOut = await txn.query(
+            'attendances',
+            where:
+                "employee_id = ? AND work_date = ? AND type = 'pulang' AND is_superseded = 0",
+            whereArgs: [att.employeeId, resolvedWdInitial],
+            limit: 1,
           );
-          final hhmm =
-              '${prevOut.timestamp.hour.toString().padLeft(2, '0')}:${prevOut.timestamp.minute.toString().padLeft(2, '0')}';
+          if (todayOut.isNotEmpty) {
+            final prevOut = AttendanceModel.fromMap(todayOut.first);
+            final hhmm =
+                '${prevOut.timestamp.hour.toString().padLeft(2, '0')}:${prevOut.timestamp.minute.toString().padLeft(2, '0')}';
+            throw StateError(
+              'Anda sudah melakukan absensi PULANG hari ini pada pukul $hhmm. Tidak dapat absen pulang dua kali.',
+            );
+          }
           throw StateError(
-            'Anda sudah melakukan absensi PULANG hari ini pada pukul $hhmm. Tidak dapat absen pulang dua kali.',
+            'Anda belum melakukan absensi MASUK hari ini. Lakukan absensi masuk terlebih dahulu.',
           );
+        }
+
+        if (att.timestamp.isBefore(openCheckIn.timestamp)) {
+          throw StateError(
+            'Waktu absensi PULANG tidak boleh lebih awal dari waktu MASUK.',
+          );
+        }
+        effectiveWorkDate = openCheckIn.workDate;
+
+        // Enforce active-shift block on check-out unless authorized by Admin/Owner with audit log
+        if (policy.shiftRequireCloseBeforeCheckout) {
+          final openShifts =
+              await AttendanceShiftDao.findOpenShiftsForCashierTxn(txn, att.employeeId);
+          if (openShifts.isNotEmpty) {
+            final activeShiftId = (openShifts.first['id'] as num).toInt();
+            if (adminOverrideActor == null) {
+              throw StateError(
+                'SHIFT_OPEN_CHECKOUT_BLOCKED: Anda masih memiliki Shift Kasir Aktif (#$activeShiftId) yang belum ditutup. Tutup shift kasir terlebih dahulu sebelum absen pulang.',
+              );
+            }
+            if (!adminOverrideActor.canManageOthersShifts &&
+                !adminOverrideActor.canRecordCollectiveAttendance &&
+                !adminOverrideActor.isOwner) {
+              throw StateError(
+                'Akun ${adminOverrideActor.name} tidak memiliki izin otorisasi absen pulang saat shift masih terbuka.',
+              );
+            }
+            if (overrideReason.trim().isEmpty) {
+              throw StateError(
+                'Alasan otorisasi Admin wajib diisi untuk absen pulang saat Shift #$activeShiftId masih terbuka.',
+              );
+            }
+          }
         }
       }
 
-      return await txn.insert('attendances', att.toMap());
+      final insertMap = att.toMap();
+      insertMap['work_date'] = effectiveWorkDate;
+      insertMap['is_liveness_passed'] =
+          att.isAdminProxy ? 0 : (att.isLivenessPassed ? 1 : 0);
+      if (att.isAdminProxy &&
+          insertMap['verification_status'] == AttendanceVerificationStatus.verifiedLiveness) {
+        insertMap['verification_status'] = AttendanceVerificationStatus.adminVerified;
+      }
+
+      final newId = await txn.insert('attendances', insertMap);
+
+      if (att.type == 'pulang' && adminOverrideActor != null) {
+        await txn.insert('audit_logs', {
+          'timestamp': DateTime.now().toIso8601String(),
+          'user_id': adminOverrideActor.id ?? 0,
+          'user_name': adminOverrideActor.name,
+          'user_role': adminOverrideActor.role,
+          'action_type': 'absensi_pulang_paksa_shift_aktif',
+          'module': 'Absensi',
+          'object_id': 'ATT-$newId',
+          'before_value': 'work_date=$effectiveWorkDate, check_out=pending',
+          'after_value':
+              'check_out_id=$newId, override_by=${adminOverrideActor.name}',
+          'details':
+              '${adminOverrideActor.name} mengotorisasi absen PULANG ${att.employeeName} walau shift masih terbuka: ${overrideReason.trim()}',
+        });
+      }
+
+      return newId;
     });
+
+    onMultiDeviceEvent?.call('attendance_changed', {
+      'attendance_id': insertedId,
+      'employee_id': att.employeeId,
+      'type': att.type,
+    });
+    return insertedId;
   }
 
   Future<void> correctAttendanceByAdmin({
@@ -7754,9 +8435,13 @@ class DatabaseHelper {
     required int newLateMinutes,
     required String correctionNote,
     required UserModel admin,
+    DateTime? newEffectiveTimestamp,
+    String? newNotes,
   }) async {
-    if (!admin.hasPermission(AppPermissions.manageEmployees) && !admin.isOwner) {
-      throw StateError('Hanya Admin / Owner yang berwenang melakukan koreksi absensi.');
+    if (!admin.canCorrectAttendance && !admin.isOwner) {
+      throw StateError(
+        'Hanya Owner / Admin berizin koreksi absensi yang berwenang melakukan koreksi absensi.',
+      );
     }
     if (correctionNote.trim().isEmpty) {
       throw StateError('Alasan koreksi wajib diisi.');
@@ -7766,14 +8451,43 @@ class DatabaseHelper {
       final rows = await txn.query('attendances', where: 'id = ?', whereArgs: [attendanceId], limit: 1);
       if (rows.isEmpty) throw StateError('Data absensi tidak ditemukan.');
       final oldAtt = AttendanceModel.fromMap(rows.first);
+      final policy = await AttendanceShiftDao.getPolicyTxn(txn);
+      final updatedTs = newEffectiveTimestamp ?? oldAtt.timestamp;
+      final updatedWd = WorkDateHelper.resolveWorkDate(
+        updatedTs,
+        storeUtcOffsetMinutes: policy.storeUtcOffsetMinutes,
+      );
+
+      if (updatedWd != oldAtt.workDate) {
+        final conflict = await txn.query(
+          'attendances',
+          where:
+              'employee_id = ? AND work_date = ? AND type = ? AND is_superseded = 0 AND id != ?',
+          whereArgs: [oldAtt.employeeId, updatedWd, oldAtt.type, attendanceId],
+          limit: 1,
+        );
+        if (conflict.isNotEmpty) {
+          throw StateError(
+            'Sudah ada data absensi ${oldAtt.type.toUpperCase()} untuk ${oldAtt.employeeName} pada tanggal kerja $updatedWd.',
+          );
+        }
+      }
 
       await txn.update(
         'attendances',
         {
+          'timestamp': updatedTs.toIso8601String(),
+          'work_date': updatedWd,
           'status': newStatus,
           'late_minutes': newLateMinutes,
           'is_corrected': 1,
+          'is_liveness_passed': 0, // Corrected entries must not claim live liveness
+          'verification_status': AttendanceVerificationStatus.corrected,
+          'recorded_by_user_id': admin.id ?? oldAtt.recordedByUserId,
+          'recorded_by_user_name': admin.name,
+          'recorded_at': DateTime.now().toIso8601String(),
           'correction_note': '${correctionNote.trim()} (oleh ${admin.name})',
+          if (newNotes != null) 'notes': newNotes.trim(),
         },
         where: 'id = ?',
         whereArgs: [attendanceId],
@@ -7787,16 +8501,41 @@ class DatabaseHelper {
         'action_type': 'koreksi_absensi',
         'module': 'Absensi',
         'object_id': 'ATT-$attendanceId',
-        'before_value': 'status=${oldAtt.status}, lateMinutes=${oldAtt.lateMinutes}',
-        'after_value': 'status=$newStatus, lateMinutes=$newLateMinutes',
-        'details': 'Koreksi absensi ${oldAtt.employeeName} (${oldAtt.type}): ${correctionNote.trim()}',
+        'before_value':
+            'time=${oldAtt.timestamp.toIso8601String()}, work_date=${oldAtt.workDate}, status=${oldAtt.status}, lateMinutes=${oldAtt.lateMinutes}',
+        'after_value':
+            'time=${updatedTs.toIso8601String()}, work_date=$updatedWd, status=$newStatus, lateMinutes=$newLateMinutes',
+        'details':
+            'Koreksi absensi ${oldAtt.employeeName} (${oldAtt.type}): ${correctionNote.trim()}',
       });
     });
+
+    onMultiDeviceEvent?.call('attendance_changed', {'attendance_id': attendanceId});
   }
 
-  Future<List<AttendanceModel>> getRecentAttendances({int limit = 150}) async {
+  Future<List<AttendanceModel>> getRecentAttendances({
+    int limit = 150,
+    String? workDate,
+    int? employeeId,
+  }) async {
     final db = await database;
-    final res = await db.query('attendances', orderBy: 'timestamp DESC', limit: limit);
+    final whereParts = <String>['is_superseded = 0'];
+    final args = <dynamic>[];
+    if (workDate != null && workDate.trim().isNotEmpty) {
+      whereParts.add('work_date = ?');
+      args.add(workDate.trim());
+    }
+    if (employeeId != null) {
+      whereParts.add('employee_id = ?');
+      args.add(employeeId);
+    }
+    final res = await db.query(
+      'attendances',
+      where: whereParts.join(' AND '),
+      whereArgs: args,
+      orderBy: 'timestamp DESC, id DESC',
+      limit: limit,
+    );
     return res.map((e) => AttendanceModel.fromMap(e)).toList();
   }
 

@@ -660,6 +660,28 @@ class AuthoritativeCheckoutService {
       items: allFinalItems,
     );
 
+    UserModel? sharedOverrideAuthorizer;
+    final rawAdminPin = (payload['admin_override_pin'] ?? '').toString().trim();
+    final overrideReason = (payload['override_reason'] ?? '').toString().trim();
+    if (rawAdminPin.isNotEmpty) {
+      final check = await _dbHelper.verifyAdminOverridePinServer(
+        pin: rawAdminPin,
+        overrideReason: overrideReason,
+        scopeKey: terminal.terminalId,
+      );
+      if (check.authorizer == null) {
+        throw CheckoutDomainException(
+          httpStatus: check.httpStatus,
+          errorCode: check.errorCode,
+          message: check.errorMessage,
+          details: check.retryAfterSeconds != null
+              ? {'retry_after_seconds': check.retryAfterSeconds!}
+              : const {},
+        );
+      }
+      sharedOverrideAuthorizer = check.authorizer!;
+    }
+
     late final int insertedId;
     try {
       insertedId = await _dbHelper.insertTransactionWithBroadcast(
@@ -668,12 +690,18 @@ class AuthoritativeCheckoutService {
         terminalId: terminal.terminalId,
         cashRegisterId: effectiveRegId,
         accountabilitySessionId: openAcct?.id,
+        sharedShiftAdminAuthorizer: sharedOverrideAuthorizer,
+        sharedShiftOverrideReason: overrideReason,
       );
     } catch (e) {
+      final cleanMsg = e.toString().replaceFirst('Bad state: ', '');
+      final errorCode = cleanMsg.startsWith('ATTENDANCE_REQUIRED:')
+          ? 'ATTENDANCE_REQUIRED'
+          : (cleanMsg.startsWith('SHIFT_') ? 'SHIFT_CONFLICT' : 'INSUFFICIENT_STOCK');
       throw CheckoutDomainException(
         httpStatus: 409,
-        errorCode: 'INSUFFICIENT_STOCK',
-        message: e.toString().replaceFirst('Bad state: ', ''),
+        errorCode: errorCode,
+        message: cleanMsg,
       );
     }
 
