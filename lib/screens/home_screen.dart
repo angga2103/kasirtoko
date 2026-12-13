@@ -8,6 +8,7 @@ import '../models/service_order.dart';
 import '../models/stock_opname.dart';
 import '../models/transaction.dart';
 import '../models/user.dart';
+import '../providers/attendance_provider.dart';
 import '../providers/auth_provider.dart';
 import '../providers/backup_provider.dart';
 import '../providers/cash_flow_provider.dart';
@@ -22,6 +23,7 @@ import '../utils/currency_format.dart';
 import '../utils/date_format.dart';
 import 'attendance/attendance_camera_screen.dart';
 import 'attendance/attendance_history_screen.dart';
+import 'attendance/daily_operations_dashboard_screen.dart';
 import 'cash_flow/cash_flow_screen.dart';
 import 'cash_flow/shift_screen.dart';
 import 'customers/customer_list_screen.dart';
@@ -62,9 +64,19 @@ class _HomeScreenState extends State<HomeScreen> {
     });
   }
 
+  AttendanceProvider? _tryReadAttendance(BuildContext context, {bool listen = false}) {
+    try {
+      return Provider.of<AttendanceProvider>(context, listen: listen);
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<void> _refreshAll() async {
     if (!mounted) return;
     final auth = Provider.of<AuthProvider>(context, listen: false);
+    final attProv = _tryReadAttendance(context, listen: false);
+    Map<String, dynamic> analytics = _analytics;
     await Future.wait([
       Provider.of<ProductProvider>(context, listen: false).loadProducts(),
       Provider.of<CashFlowProvider>(context, listen: false).checkOpenShift(
@@ -74,8 +86,14 @@ class _HomeScreenState extends State<HomeScreen> {
       Provider.of<DebtProvider>(context, listen: false).loadDebts(),
       Provider.of<SettingsProvider>(context, listen: false).loadSettings(),
       Provider.of<ServiceOrderProvider>(context, listen: false).loadOrders(),
+      if (attProv != null &&
+          (auth.currentUser?.canViewAllAttendance == true ||
+              auth.currentUser?.canViewAllShifts == true))
+        attProv.loadDailyOperationsDashboard(),
+      DatabaseHelper.instance.getDashboardAnalytics().then((res) {
+        analytics = res;
+      }),
     ]);
-    final analytics = await DatabaseHelper.instance.getDashboardAnalytics();
     if (mounted) {
       setState(() {
         _analytics = analytics;
@@ -411,6 +429,11 @@ class _HomeScreenState extends State<HomeScreen> {
 
                   // 2. Statistics Grid
                   _buildStatisticsSection(auth, cashFlow, productProv),
+                  if (auth.currentUser?.canViewAllAttendance == true ||
+                      auth.currentUser?.canViewAllShifts == true) ...[
+                    const SizedBox(height: 14),
+                    _buildOperationsSummaryBanner(context),
+                  ],
                   const SizedBox(height: 18),
 
                   // 3. Quick Actions
@@ -565,6 +588,57 @@ class _HomeScreenState extends State<HomeScreen> {
               icon: const Icon(Icons.point_of_sale_rounded),
               label: const Text('BUKA KASIR (POS)'),
             ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildOperationsSummaryBanner(BuildContext context) {
+    final attProv = _tryReadAttendance(context, listen: true);
+    if (attProv == null) return const SizedBox.shrink();
+    final snap = attProv.dailySnapshot;
+    final present = snap?.presentCount ?? 0;
+    final total = snap?.totalEmployees ?? 0;
+    final absent = snap?.absentCount ?? 0;
+    final lateCount = snap?.lateCount ?? 0;
+    final activeShifts = snap?.activeCashierShiftsCount ?? 0;
+
+    return Container(
+      key: const ValueKey('home_operations_banner'),
+      padding: const EdgeInsets.all(14),
+      decoration: AppTheme.cardDecoration(borderColor: AppTheme.primaryGreenLight),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Row(
+            children: [
+              Icon(Icons.groups_rounded, size: 18, color: AppTheme.primaryGreen),
+              SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  'Ringkasan Karyawan & Shift Hari Ini',
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            snap == null
+                ? 'Memuat data kehadiran tim...'
+                : 'Hadir: $present/$total • Belum hadir: $absent • Terlambat: $lateCount • Shift aktif: $activeShifts',
+            style: const TextStyle(fontSize: 12, color: AppTheme.textSecondary),
+          ),
+          const SizedBox(height: 10),
+          Align(
+            alignment: Alignment.centerRight,
+            child: ElevatedButton.icon(
+              key: const ValueKey('btn_home_open_ops_dashboard'),
+              icon: const Icon(Icons.dashboard_rounded, size: 17),
+              label: const Text('Pantau Absensi & Shift'),
+              onPressed: () => _pushAndRefresh(const DailyOperationsDashboardScreen()),
+            ),
+          ),
         ],
       ),
     );
@@ -821,6 +895,15 @@ class _HomeScreenState extends State<HomeScreen> {
         color: AppTheme.accentPurple,
         onTap: () => _pushAndRefresh(const AttendanceCameraScreen()),
       ),
+      if (auth.currentUser?.canViewAllAttendance == true ||
+          auth.currentUser?.canViewAllShifts == true)
+        _ModuleItem(
+          title: 'Pantau Tim & Shift',
+          subtitle: 'Absensi & Multi-Kasir',
+          icon: Icons.monitor_heart_rounded,
+          color: AppTheme.accentIndigo,
+          onTap: () => _pushAndRefresh(const DailyOperationsDashboardScreen()),
+        ),
       _ModuleItem(
         title: 'Rekap Absensi',
         subtitle: 'Kedisiplinan',

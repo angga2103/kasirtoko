@@ -7,6 +7,7 @@ import 'package:provider/provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:kasirtoko/database/db_helper.dart';
+import 'package:kasirtoko/models/attendance.dart';
 import 'package:kasirtoko/models/inventory_movement.dart';
 import 'package:kasirtoko/models/product.dart';
 import 'package:kasirtoko/models/product_unit.dart';
@@ -515,6 +516,19 @@ void main() {
   group('Surat Jalan Nota POS (No Double Stock Deduction) & Legacy v9 -> v10 Migration', () {
     test('Link Surat Jalan via scanned TRX|INV-... barcode without deducting stock + locking + void + summary + PDF/ESC-P', () async {
       await DatabaseHelper.instance.openTestDatabase();
+      await DatabaseHelper.instance.insertAttendance(
+        AttendanceModel(
+          employeeId: 1,
+          employeeName: 'Kasir 1',
+          timestamp: DateTime.now(),
+          type: 'masuk',
+          status: 'tepat_waktu',
+          challengeCode: 'SJ-1',
+          validationHash: 'H-SJ-1',
+          photoPath: '',
+          isLivenessPassed: true,
+        ),
+      );
       final shiftId = await DatabaseHelper.instance.openShift(
         ShiftModel(cashierId: 1, cashierName: 'Kasir 1', startTime: DateTime.now(), startingCash: 100000),
       );

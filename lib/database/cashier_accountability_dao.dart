@@ -5,6 +5,7 @@ import '../models/cash_flow.dart';
 import '../models/cash_register.dart';
 import '../models/cashier_accountability.dart';
 import '../models/user.dart';
+import 'attendance_shift_dao.dart';
 import 'db_helper.dart';
 
 class CashierAccountabilityDao {
@@ -118,6 +119,7 @@ class CashierAccountabilityDao {
     required String cashierName,
     String terminalId = 'ADMIN',
     int? shiftId,
+    int? attendanceId,
     int? cashRegisterId,
     String storageType = StorageContainerType.cashBox,
     String? storageLabel,
@@ -186,6 +188,15 @@ class CashierAccountabilityDao {
           : AppRoles.cashier;
 
       final now = DateTime.now();
+      final policy = await AttendanceShiftDao.getPolicyTxn(txn);
+      final resolvedAttendanceId = attendanceId ??
+          (await AttendanceShiftDao.findActiveOpenCheckInTxn(
+            txn,
+            cashierId,
+            referenceTime: now,
+            storeUtcOffsetMinutes: policy.storeUtcOffsetMinutes,
+          ))
+              ?.id;
       final composedNote = (cleanIdem != null && cleanIdem.isNotEmpty)
           ? '${notes.trim()} [IDEM:$cleanIdem]'.trim()
           : notes.trim();
@@ -195,6 +206,7 @@ class CashierAccountabilityDao {
         cashierName: cashierName,
         terminalId: terminalId.trim().isNotEmpty ? terminalId.trim() : 'ADMIN',
         shiftId: shiftId,
+        attendanceId: resolvedAttendanceId,
         cashRegisterId: cashRegisterId,
         branchName: branchName,
         storageType: normType,
@@ -247,6 +259,7 @@ class CashierAccountabilityDao {
     required String cashierName,
     String terminalId = 'ADMIN',
     int? shiftId,
+    int? attendanceId,
     int? cashRegisterId,
     int? requestedSessionId,
   }) async {
@@ -274,6 +287,19 @@ class CashierAccountabilityDao {
 
     final existing = await getOpenSessionForCashierTxn(txn, cashierId);
     if (existing != null) {
+      if (existing.attendanceId == null && attendanceId != null) {
+        await txn.update(
+          'cashier_accountability_sessions',
+          {'attendance_id': attendanceId},
+          where: 'id = ?',
+          whereArgs: [existing.id],
+        );
+        return CashierAccountabilitySessionModel.fromMap({
+          ...existing.toMap(),
+          'id': existing.id,
+          'attendance_id': attendanceId,
+        });
+      }
       return existing;
     }
 
@@ -317,12 +343,22 @@ class CashierAccountabilityDao {
     }
 
     final now = DateTime.now();
+    final policy = await AttendanceShiftDao.getPolicyTxn(txn);
+    final resolvedAttendanceId = attendanceId ??
+        (await AttendanceShiftDao.findActiveOpenCheckInTxn(
+          txn,
+          cashierId,
+          referenceTime: now,
+          storeUtcOffsetMinutes: policy.storeUtcOffsetMinutes,
+        ))
+            ?.id;
     final model = CashierAccountabilitySessionModel(
       sessionCode: _generateCode('KAS'),
       cashierId: cashierId,
       cashierName: cashierName,
       terminalId: terminalId.trim().isNotEmpty ? terminalId.trim() : 'ADMIN',
       shiftId: shiftId,
+      attendanceId: resolvedAttendanceId,
       cashRegisterId: cashRegisterId,
       branchName: branchName,
       storageType: containerType,

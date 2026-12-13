@@ -13,6 +13,7 @@ import '../../services/whatsapp_service.dart';
 import '../../utils/app_theme.dart';
 import '../../utils/date_format.dart';
 import 'cashier_accountability_tabs.dart';
+import 'daily_operations_dashboard_screen.dart';
 
 enum AttendanceReportFocus {
   all,
@@ -108,7 +109,7 @@ class _AttendanceHistoryScreenState extends State<AttendanceHistoryScreen>
     if (!mounted) return;
     final auth = Provider.of<AuthProvider>(context, listen: false);
     final user = auth.currentUser;
-    final canViewAll = user?.isOwnerOrAdmin == true;
+    final canViewAll = user?.canViewAllAttendance == true || user?.isOwnerOrAdmin == true;
     final effectiveCashierId = canViewAll ? _cashierFilter : (user?.id ?? -1);
 
     setState(() => _loadingSupervision = true);
@@ -322,7 +323,12 @@ class _AttendanceHistoryScreenState extends State<AttendanceHistoryScreen>
     final attProv = Provider.of<AttendanceProvider>(context);
     final settings = Provider.of<SettingsProvider>(context);
     final auth = Provider.of<AuthProvider>(context);
-    final isOwnerOrAdmin = auth.currentUser?.isOwnerOrAdmin == true;
+    final user = auth.currentUser;
+    final isOwnerOrAdmin = user?.isOwnerOrAdmin == true;
+    final canViewAllAttendance = user?.canViewAllAttendance == true || isOwnerOrAdmin;
+    final canCorrectAttendance = user?.canCorrectAttendance == true;
+    final canViewDashboard =
+        canViewAllAttendance || user?.canViewAllShifts == true || user?.canRecordCollectiveAttendance == true;
 
     final depositsTab = CashierDepositsSupervisionTab(
       report: _supervisionReport,
@@ -374,7 +380,13 @@ class _AttendanceHistoryScreenState extends State<AttendanceHistoryScreen>
         ];
         tabViews = [
           _buildDisciplineSummaryTab(attProv),
-          _buildPhotoLogsTab(attProv, settings, isOwnerOrAdmin, attendanceOnly: true),
+          _buildPhotoLogsTab(
+            attProv,
+            settings,
+            canViewAllAttendance,
+            canCorrectAttendance: canCorrectAttendance,
+            attendanceOnly: true,
+          ),
         ];
         break;
       case AttendanceReportFocus.deposits:
@@ -400,7 +412,12 @@ class _AttendanceHistoryScreenState extends State<AttendanceHistoryScreen>
           _buildDisciplineSummaryTab(attProv),
           depositsTab,
           discrepancyTab,
-          _buildPhotoLogsTab(attProv, settings, isOwnerOrAdmin),
+          _buildPhotoLogsTab(
+            attProv,
+            settings,
+            canViewAllAttendance,
+            canCorrectAttendance: canCorrectAttendance,
+          ),
         ];
         break;
     }
@@ -408,6 +425,25 @@ class _AttendanceHistoryScreenState extends State<AttendanceHistoryScreen>
     return Scaffold(
       appBar: AppBar(
         title: Text(appBarTitle),
+        actions: [
+          if (canViewDashboard)
+            IconButton(
+              icon: const Icon(Icons.groups_rounded),
+              tooltip: 'Dashboard Kehadiran & Shift',
+              onPressed: () async {
+                await Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => const DailyOperationsDashboardScreen(),
+                  ),
+                );
+                if (mounted) {
+                  await attProv.loadAttendances();
+                  await _loadSupervisionData();
+                }
+              },
+            ),
+        ],
         bottom: TabBar(
           controller: _tabController,
           isScrollable: _tabCount > 2,
@@ -446,18 +482,16 @@ class _AttendanceHistoryScreenState extends State<AttendanceHistoryScreen>
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
-                    Expanded(
-                      child: Text(
-                        s.employeeName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
-                      ),
+                    Text(
+                      s.employeeName,
+                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
                     ),
-                    const SizedBox(width: 8),
                     Container(
                       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                       decoration: BoxDecoration(
@@ -519,16 +553,17 @@ class _AttendanceHistoryScreenState extends State<AttendanceHistoryScreen>
   Widget _buildPhotoLogsTab(
     AttendanceProvider attProv,
     SettingsProvider settings,
-    bool isOwnerOrAdmin, {
+    bool canViewAllAttendance, {
+    bool canCorrectAttendance = false,
     bool attendanceOnly = false,
   }) {
     final allEvidence =
         (_supervisionReport['evidencePhotos'] as List<EvidencePhotoModel>?) ?? const [];
     final currentUserId = Provider.of<AuthProvider>(context, listen: false).currentUser?.id;
-    final evidencePhotos = isOwnerOrAdmin
+    final evidencePhotos = canViewAllAttendance
         ? allEvidence
         : allEvidence.where((e) => e.uploadedById == currentUserId).toList();
-    final attendances = isOwnerOrAdmin
+    final attendances = canViewAllAttendance
         ? attProv.attendances
         : attProv.attendances.where((a) => a.employeeId == currentUserId).toList();
 
@@ -583,7 +618,11 @@ class _AttendanceHistoryScreenState extends State<AttendanceHistoryScreen>
                 ),
               ),
               for (final a in attendances) ...[
-                _buildAttendancePhotoCard(a, settings, isOwnerOrAdmin),
+                _buildAttendancePhotoCard(
+                  a,
+                  settings,
+                  canCorrectAttendance: canCorrectAttendance,
+                ),
                 const SizedBox(height: 10),
               ],
             ],
@@ -594,7 +633,7 @@ class _AttendanceHistoryScreenState extends State<AttendanceHistoryScreen>
   }
 
   Widget _buildAttendancePhotoCard(
-      AttendanceModel a, SettingsProvider settings, bool isOwnerOrAdmin) {
+      AttendanceModel a, SettingsProvider settings, {required bool canCorrectAttendance}) {
     final photoFile = File(a.photoPath);
 
         return Card(
@@ -658,9 +697,19 @@ class _AttendanceHistoryScreenState extends State<AttendanceHistoryScreen>
                         style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.bold, color: Colors.amber),
                       ),
                       Text(
-                        'Liveness: ${a.isLivenessPassed ? "Lolos (Manusia Hidup Asli)" : "Manual"}${a.deviceInfo.isNotEmpty ? " • ${a.deviceInfo}" : ""}',
-                        style: const TextStyle(fontSize: 10, color: AppTheme.textMuted),
+                        '${AttendanceMethod.label(a.attendanceMethod)} • ${AttendanceVerificationStatus.label(a.verificationStatus)}${a.deviceInfo.isNotEmpty ? " • ${a.deviceInfo}" : ""}',
+                        style: const TextStyle(fontSize: 10.5, color: AppTheme.textMuted),
                       ),
+                      if (a.recordedByUserName.isNotEmpty && a.recordedByUserId != a.employeeId)
+                        Text(
+                          'Dicatat oleh: ${a.recordedByUserName}',
+                          style: const TextStyle(fontSize: 10.5, color: AppTheme.accentIndigo),
+                        ),
+                      if (a.notes.isNotEmpty)
+                        Text(
+                          'Catatan: ${a.notes}',
+                          style: const TextStyle(fontSize: 10.5, color: AppTheme.textSecondary),
+                        ),
                       if (a.isCorrected)
                         Padding(
                           padding: const EdgeInsets.only(top: 4),
@@ -687,7 +736,7 @@ class _AttendanceHistoryScreenState extends State<AttendanceHistoryScreen>
                         );
                       },
                     ),
-                    if (isOwnerOrAdmin && a.id != null)
+                    if (canCorrectAttendance && a.id != null)
                       IconButton(
                         icon: const Icon(Icons.edit_note_rounded, color: AppTheme.accentOrange),
                         tooltip: 'Koreksi Audit Admin',

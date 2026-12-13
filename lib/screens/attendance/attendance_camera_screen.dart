@@ -6,6 +6,7 @@ import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
 import 'package:image/image.dart' as img;
 import 'package:provider/provider.dart';
 import '../../models/attendance.dart';
+import '../../models/user.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/attendance_provider.dart';
 import '../../providers/settings_provider.dart';
@@ -13,9 +14,18 @@ import '../../services/liveness_service.dart';
 import '../../services/image_watermark_service.dart';
 import '../../services/whatsapp_service.dart';
 import '../../utils/app_theme.dart';
+import '../../utils/work_date_helper.dart';
+import '../cash_flow/shift_screen.dart';
+import 'admin_override_dialog.dart';
+import 'daily_operations_dashboard_screen.dart';
 
 class AttendanceCameraScreen extends StatefulWidget {
-  const AttendanceCameraScreen({super.key});
+  final String initialType;
+
+  const AttendanceCameraScreen({
+    super.key,
+    this.initialType = 'masuk',
+  });
 
   @override
   State<AttendanceCameraScreen> createState() => _AttendanceCameraScreenState();
@@ -45,6 +55,7 @@ class _AttendanceCameraScreenState extends State<AttendanceCameraScreen> {
   @override
   void initState() {
     super.initState();
+    _attendanceType = widget.initialType == 'pulang' ? 'pulang' : 'masuk';
     _livenessService = LivenessService();
     _issueFreshChallenge();
     _initializeCamera();
@@ -165,9 +176,32 @@ class _AttendanceCameraScreenState extends State<AttendanceCameraScreen> {
     }
   }
 
-  Future<void> _takeAttendancePicture() async {
+  Future<void> _handleAdminOverrideCheckout() async {
+    final overrideRes = await showAdminOverrideDialog(
+      context,
+      title: 'Otorisasi Pulang (Shift Masih Aktif)',
+      subtitle:
+          'Kasir masih memiliki shift terbuka. Hanya Owner/Admin/Supervisor berwenang yang dapat mengizinkan check-out tanpa menutup shift lebih dulu.',
+      permissionCheck: (u) =>
+          u.canManageOthersShifts || u.canRecordCollectiveAttendance,
+      deniedMessage:
+          'Akun ini tidak memiliki izin untuk mengotorisasi absen pulang darurat.',
+      defaultReason: 'Pulang darurat dengan otorisasi Admin',
+      confirmLabel: 'Izinkan Check-Out',
+    );
+    if (overrideRes == null || !mounted) return;
+    await _takeAttendancePicture(
+      adminOverrideActor: overrideRes.authorizer,
+      overrideReason: overrideRes.reason,
+    );
+  }
+
+  Future<void> _takeAttendancePicture({
+    UserModel? adminOverrideActor,
+    String overrideReason = '',
+  }) async {
     if (_isCapturing) return;
-    if (_isTokenExpired) {
+    if (_isTokenExpired && adminOverrideActor == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('Token tantangan kedaluwarsa (>120 detik). Tekan Refresh Token terlebih dahulu.'),
@@ -185,6 +219,7 @@ class _AttendanceCameraScreenState extends State<AttendanceCameraScreen> {
     final validationErr = await attProv.validateAttendanceAttempt(
       employeeId: user?.id ?? 1,
       type: _attendanceType,
+      overrideOpenShiftOnCheckout: adminOverrideActor != null,
     );
     if (validationErr != null) {
       if (mounted) {
@@ -196,7 +231,7 @@ class _AttendanceCameraScreenState extends State<AttendanceCameraScreen> {
       return;
     }
 
-    if (_isCameraInitialized && !_isLivenessPassed) {
+    if (_isCameraInitialized && !_isLivenessPassed && adminOverrideActor == null) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
@@ -225,6 +260,7 @@ class _AttendanceCameraScreenState extends State<AttendanceCameraScreen> {
         rawPath = dummyFile.path;
       }
 
+      final now = DateTime.now();
       final watermarkResult = await ImageWatermarkService.stampWatermark(
         sourceImagePath: rawPath,
         employeeId: user?.id ?? 1,
@@ -234,25 +270,41 @@ class _AttendanceCameraScreenState extends State<AttendanceCameraScreen> {
         shiftStartHour: settings.shiftStartHour,
       );
 
+      final isForcedByAdmin = adminOverrideActor != null;
       final attendance = AttendanceModel(
         employeeId: user?.id ?? 1,
         employeeName: user?.name ?? 'Karyawan',
-        timestamp: DateTime.now(),
+        timestamp: now,
+        workDate: WorkDateHelper.resolveWorkDate(
+          now,
+          storeUtcOffsetMinutes: settings.storeUtcOffsetMinutes,
+        ),
         type: _attendanceType,
         status: watermarkResult.isLate ? 'terlambat' : 'tepat_waktu',
         lateMinutes: watermarkResult.lateMinutes,
         challengeCode: _challengeToken,
         validationHash: watermarkResult.validationHash,
         photoPath: watermarkResult.savedPath,
-        isLivenessPassed: _isLivenessPassed,
+        isLivenessPassed: isForcedByAdmin ? false : _isLivenessPassed,
+        attendanceMethod: AttendanceMethod.selfieLiveness,
+        verificationStatus: isForcedByAdmin
+            ? AttendanceVerificationStatus.adminVerified
+            : (_isLivenessPassed
+                ? AttendanceVerificationStatus.verifiedLiveness
+                : AttendanceVerificationStatus.verifiedFallback),
+        notes: overrideReason,
         deviceInfo: '${Platform.operatingSystem} ${Platform.operatingSystemVersion}'.trim(),
       );
 
-      await attProv.recordAttendance(attendance);
+      await attProv.recordAttendance(
+        attendance,
+        adminOverrideActor: adminOverrideActor,
+        overrideReason: overrideReason,
+      );
 
       await auth.logAction(
-        'absensi_selfie',
-        'Absensi $_attendanceType: ${user?.name} (${attendance.status.toUpperCase()}, Token: $_challengeToken)',
+        isForcedByAdmin ? 'absensi_override_admin' : 'absensi_selfie',
+        'Absensi $_attendanceType: ${user?.name} (${attendance.status.toUpperCase()}, Token: $_challengeToken${isForcedByAdmin ? ", Override: ${adminOverrideActor.name}" : ""})',
         module: 'absensi',
         objectId: _challengeToken,
       );
@@ -341,7 +393,16 @@ class _AttendanceCameraScreenState extends State<AttendanceCameraScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final auth = Provider.of<AuthProvider>(context);
+    final currentUser = auth.currentUser;
+    final canOpenOpsDashboard = currentUser != null &&
+        (currentUser.canViewAllAttendance ||
+            currentUser.canRecordCollectiveAttendance ||
+            currentUser.canViewAllShifts);
     final challengeText = LivenessService.getChallengeInstruction(_currentChallenge);
+    final isShiftBlockError =
+        _preValidationError != null &&
+        _preValidationError!.contains('SHIFT_OPEN_CHECKOUT_BLOCKED');
     final blocked = _preValidationError != null || _isTokenExpired;
 
     return Scaffold(
@@ -349,6 +410,22 @@ class _AttendanceCameraScreenState extends State<AttendanceCameraScreen> {
       appBar: AppBar(
         backgroundColor: Colors.black,
         title: const Text('Absensi Selfie (Liveness Anti-AI)'),
+        actions: [
+          if (canOpenOpsDashboard)
+            IconButton(
+              icon: const Icon(Icons.groups_rounded),
+              tooltip: 'Pantau Tim & Absen Kolektif',
+              onPressed: () async {
+                await Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => const DailyOperationsDashboardScreen(),
+                  ),
+                );
+                if (mounted) _checkEligibility();
+              },
+            ),
+        ],
       ),
       body: SafeArea(
         child: Column(
@@ -391,16 +468,63 @@ class _AttendanceCameraScreenState extends State<AttendanceCameraScreen> {
 
             if (_preValidationError != null)
               Container(
+                key: const ValueKey('attendance_prevalidation_banner'),
                 width: double.infinity,
                 margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
                 padding: const EdgeInsets.all(10),
                 decoration: BoxDecoration(
-                  color: AppTheme.accentRed.withValues(alpha: 0.9),
+                  color: AppTheme.accentRed.withValues(alpha: 0.92),
                   borderRadius: BorderRadius.circular(10),
                 ),
-                child: Text(
-                  _preValidationError!,
-                  style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      _preValidationError!,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    if (isShiftBlockError) ...[
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        children: [
+                          ElevatedButton.icon(
+                            key: const ValueKey('btn_close_shift_before_checkout'),
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: Colors.white,
+                              foregroundColor: AppTheme.accentRed,
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                            ),
+                            icon: const Icon(Icons.lock_clock_rounded, size: 16),
+                            label: const Text('Tutup Shift Sekarang', style: TextStyle(fontSize: 12)),
+                            onPressed: () async {
+                              await Navigator.push(
+                                context,
+                                MaterialPageRoute(builder: (_) => const ShiftScreen()),
+                              );
+                              if (mounted) _checkEligibility();
+                            },
+                          ),
+                          OutlinedButton.icon(
+                            key: const ValueKey('btn_admin_override_checkout'),
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: Colors.white,
+                              side: const BorderSide(color: Colors.white),
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                            ),
+                            icon: const Icon(Icons.admin_panel_settings_rounded, size: 16),
+                            label: const Text('Otorisasi Admin (PIN)', style: TextStyle(fontSize: 12)),
+                            onPressed: _handleAdminOverrideCheckout,
+                          ),
+                        ],
+                      ),
+                    ],
+                  ],
                 ),
               ),
 

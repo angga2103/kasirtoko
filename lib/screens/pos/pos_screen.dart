@@ -47,7 +47,10 @@ class _PosScreenState extends State<PosScreen> {
           }
         }),
         pos.loadPromos(),
-        cashFlow.checkOpenShift(),
+        cashFlow.checkOpenShift(
+          cashierId: Provider.of<AuthProvider>(context, listen: false).currentUser?.id,
+          terminalId: 'ADMIN',
+        ),
         custProv.loadCustomers(),
       ]);
       if (!mounted) return;
@@ -409,7 +412,12 @@ class _PosScreenState extends State<PosScreen> {
               onPressed: () {
                 Navigator.pop(ctx);
                 Navigator.push(context, MaterialPageRoute(builder: (_) => const ShiftScreen())).then((_) {
-                  if (mounted) cashFlow.checkOpenShift();
+                  if (mounted) {
+                    cashFlow.checkOpenShift(
+                      cashierId: Provider.of<AuthProvider>(context, listen: false).currentUser?.id,
+                      terminalId: 'ADMIN',
+                    );
+                  }
                 });
               },
             ),
@@ -743,7 +751,12 @@ class _PosScreenState extends State<PosScreen> {
             InkWell(
               onTap: () {
                 Navigator.push(context, MaterialPageRoute(builder: (_) => const ShiftScreen())).then((_) {
-                  if (mounted) cashFlow.checkOpenShift();
+                  if (mounted) {
+                    cashFlow.checkOpenShift(
+                      cashierId: Provider.of<AuthProvider>(context, listen: false).currentUser?.id,
+                      terminalId: 'ADMIN',
+                    );
+                  }
                 });
               },
               borderRadius: BorderRadius.circular(10),

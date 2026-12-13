@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:kasirtoko/database/db_helper.dart';
+import 'package:kasirtoko/models/attendance.dart';
 import 'package:kasirtoko/models/inventory_movement.dart';
 import 'package:kasirtoko/models/product.dart';
 import 'package:kasirtoko/models/return_item.dart';
@@ -263,6 +264,19 @@ void main() {
     test('getStockAuditSummary separates sale_out, promo_out, return_in, damaged_in, and internal_out accurately', () async {
       final db = DatabaseHelper.instance;
       final now = DateTime.now();
+      await db.insertAttendance(
+        AttendanceModel(
+          employeeId: 1,
+          employeeName: 'Kasir A',
+          timestamp: now,
+          type: 'masuk',
+          status: 'tepat_waktu',
+          challengeCode: 'AUD-1',
+          validationHash: 'H-AUD-1',
+          photoPath: '',
+          isLivenessPassed: true,
+        ),
+      );
       final shiftId = await db.openShift(
         ShiftModel(cashierId: 1, cashierName: 'Kasir A', startingCash: 100000, startTime: now),
       );
@@ -450,6 +464,19 @@ void main() {
       await tester.runAsync(() async {
         final db = DatabaseHelper.instance;
         final now = DateTime.now();
+        await db.insertAttendance(
+          AttendanceModel(
+            employeeId: 1,
+            employeeName: 'Kasir Uji',
+            timestamp: now,
+            type: 'masuk',
+            status: 'tepat_waktu',
+            challengeCode: 'AUD-2',
+            validationHash: 'H-AUD-2',
+            photoPath: '',
+            isLivenessPassed: true,
+          ),
+        );
         final shiftId = await db.openShift(
           ShiftModel(cashierId: 1, cashierName: 'Kasir Uji', startingCash: 50000, startTime: now),
         );

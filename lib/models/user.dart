@@ -79,6 +79,11 @@ class AppPermissions {
   static const String manageStoreSettings = 'manage_store_settings';
   static const String manageEmployees = 'manage_employees';
   static const String openCashDrawer = 'open_cash_drawer';
+  static const String viewAllAttendance = 'view_all_attendance';
+  static const String recordCollectiveAttendance = 'record_collective_attendance';
+  static const String correctAttendance = 'correct_attendance';
+  static const String viewAllShifts = 'view_all_shifts';
+  static const String manageOthersShifts = 'manage_others_shifts';
 
   static const Map<String, String> labels = {
     viewDashboard: 'Dashboard & Ringkasan',
@@ -97,6 +102,11 @@ class AppPermissions {
     manageStoreSettings: 'Pengaturan Toko & Backup',
     manageEmployees: 'Manajemen Karyawan & Hak Akses',
     openCashDrawer: 'Buka Laci Kasir Manual',
+    viewAllAttendance: 'Pantau Absensi Seluruh Karyawan',
+    recordCollectiveAttendance: 'Absenkan Karyawan Lain (Kolektif)',
+    correctAttendance: 'Koreksi Data & Jam Absensi',
+    viewAllShifts: 'Pantau Seluruh Shift & Rekap Per Kasir',
+    manageOthersShifts: 'Buka / Tutup Paksa Shift Kasir Lain',
   };
 
   static Map<String, bool> allTrue() => {
@@ -125,6 +135,11 @@ class AppPermissions {
           manageStoreSettings: true,
           manageEmployees: false,
           openCashDrawer: true,
+          viewAllAttendance: true,
+          recordCollectiveAttendance: true,
+          correctAttendance: true,
+          viewAllShifts: true,
+          manageOthersShifts: true,
         };
       case AppRoles.supervisor:
         return {
@@ -144,6 +159,11 @@ class AppPermissions {
           manageStoreSettings: false,
           manageEmployees: false,
           openCashDrawer: true,
+          viewAllAttendance: true,
+          recordCollectiveAttendance: true,
+          correctAttendance: false,
+          viewAllShifts: true,
+          manageOthersShifts: true,
         };
       case AppRoles.cashier:
         return {
@@ -163,6 +183,11 @@ class AppPermissions {
           manageStoreSettings: false,
           manageEmployees: false,
           openCashDrawer: false,
+          viewAllAttendance: false,
+          recordCollectiveAttendance: false,
+          correctAttendance: false,
+          viewAllShifts: false,
+          manageOthersShifts: false,
         };
       case AppRoles.warehouse:
         return {
@@ -182,6 +207,11 @@ class AppPermissions {
           manageStoreSettings: false,
           manageEmployees: false,
           openCashDrawer: false,
+          viewAllAttendance: false,
+          recordCollectiveAttendance: false,
+          correctAttendance: false,
+          viewAllShifts: false,
+          manageOthersShifts: false,
         };
       case AppRoles.technician:
         return {
@@ -201,6 +231,11 @@ class AppPermissions {
           manageStoreSettings: false,
           manageEmployees: false,
           openCashDrawer: false,
+          viewAllAttendance: false,
+          recordCollectiveAttendance: false,
+          correctAttendance: false,
+          viewAllShifts: false,
+          manageOthersShifts: false,
         };
       case AppRoles.delivery:
         return {
@@ -220,6 +255,11 @@ class AppPermissions {
           manageStoreSettings: false,
           manageEmployees: false,
           openCashDrawer: false,
+          viewAllAttendance: false,
+          recordCollectiveAttendance: false,
+          correctAttendance: false,
+          viewAllShifts: false,
+          manageOthersShifts: false,
         };
       case AppRoles.sales:
         return {
@@ -239,6 +279,11 @@ class AppPermissions {
           manageStoreSettings: false,
           manageEmployees: false,
           openCashDrawer: false,
+          viewAllAttendance: false,
+          recordCollectiveAttendance: false,
+          correctAttendance: false,
+          viewAllShifts: false,
+          manageOthersShifts: false,
         };
       default:
         return defaultForRole(AppRoles.cashier);
@@ -308,6 +353,17 @@ class UserModel {
     if (isOwner) return true;
     return permissions[permissionKey] ?? false;
   }
+
+  bool get canViewAllAttendance =>
+      isOwner || hasPermission(AppPermissions.viewAllAttendance);
+  bool get canRecordCollectiveAttendance =>
+      isOwner || hasPermission(AppPermissions.recordCollectiveAttendance);
+  bool get canCorrectAttendance =>
+      isOwner || hasPermission(AppPermissions.correctAttendance);
+  bool get canViewAllShifts =>
+      isOwner || hasPermission(AppPermissions.viewAllShifts);
+  bool get canManageOthersShifts =>
+      isOwner || hasPermission(AppPermissions.manageOthersShifts);
 
   Map<String, dynamic> toMap() {
     return {

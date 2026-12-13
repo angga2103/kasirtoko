@@ -274,9 +274,14 @@ void main() {
       expect(p1 == p2, isFalse);
     });
 
-    test('UserModel enforces 8 roles, 16 granular permissions, and owner override', () {
+    test('UserModel enforces 8 roles, 21 granular permissions, and owner override', () {
       expect(AppRoles.all.length, 8);
-      expect(AppPermissions.labels.length, 16);
+      expect(AppPermissions.labels.length, 21);
+      expect(AppPermissions.labels.containsKey(AppPermissions.viewAllAttendance), isTrue);
+      expect(AppPermissions.labels.containsKey(AppPermissions.recordCollectiveAttendance), isTrue);
+      expect(AppPermissions.labels.containsKey(AppPermissions.correctAttendance), isTrue);
+      expect(AppPermissions.labels.containsKey(AppPermissions.viewAllShifts), isTrue);
+      expect(AppPermissions.labels.containsKey(AppPermissions.manageOthersShifts), isTrue);
 
       final owner = UserModel(name: 'Owner', role: AppRoles.owner);
       for (final key in AppPermissions.labels.keys) {

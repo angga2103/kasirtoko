@@ -630,8 +630,9 @@ void main() {
     test('upgrades v11 -> v12 with verified pre-v12 backup, preserves all data, migrates active loads to Legacy bucket, and stays idempotent', () async {
       final dbDir = await databaseFactoryFfi.getDatabasesPath();
       final dbPath = p.join(dbDir, 'admin_v11_to_v12_success.db');
-      final backupPath = p.join(dbDir, 'admin_v11_to_v12_success_pre_v12_backup.db');
-      await _deleteDbArtifacts(dbPath, 'admin_v11_to_v12_success_pre_v12_backup.db');
+      final backupName = 'admin_v11_to_v12_success_pre_v${DatabaseHelper.dbVersion}_backup.db';
+      final backupPath = p.join(dbDir, backupName);
+      await _deleteDbArtifacts(dbPath, backupName);
 
       await _seedLegacyV11Database(dbPath);
 
@@ -666,17 +667,21 @@ void main() {
       }
 
       // 2. Live DB integrity, version & FK check
-      expect(DatabaseHelper.dbVersion, 12);
+      expect(DatabaseHelper.dbVersion, greaterThanOrEqualTo(12));
       final liveVer = Sqflite.firstIntValue(await db.rawQuery('PRAGMA user_version'));
-      expect(liveVer, 12);
+      expect(liveVer, DatabaseHelper.dbVersion);
       final integ = await db.rawQuery('PRAGMA integrity_check');
       expect(integ.first.values.first.toString().toLowerCase(), 'ok');
       final fkViolations = await db.rawQuery('PRAGMA foreign_key_check');
       expect(fkViolations, isEmpty);
 
-      // 3. Zero row loss across all historical & operational tables
+      // 3. Zero row loss across all historical & operational tables (v13+ may add default settings rows)
       final postCounts = await _collectRowCounts(db);
-      expect(postCounts, preCounts);
+      expect(postCounts['store_settings'], greaterThanOrEqualTo(preCounts['store_settings']!));
+      final operationalTables = postCounts.keys.where((k) => k != 'store_settings');
+      for (final tbl in operationalTables) {
+        expect(postCounts[tbl], preCounts[tbl], reason: 'Row count changed on table $tbl');
+      }
 
       // Stock & historical COGS remain untouched by migration
       final prod1 = await db.query('products', where: 'id = 1', limit: 1);
@@ -768,7 +773,7 @@ void main() {
     test('automatically restores verified v11 backup when v12 migration fails mid-way, then recovers cleanly', () async {
       final dbDir = await databaseFactoryFfi.getDatabasesPath();
       final dbPath = p.join(dbDir, 'admin_v11_to_v12_rollback.db');
-      await _deleteDbArtifacts(dbPath, 'admin_v11_to_v12_rollback_pre_v12_backup.db');
+      await _deleteDbArtifacts(dbPath, 'admin_v11_to_v12_rollback_pre_v${DatabaseHelper.dbVersion}_backup.db');
 
       await _seedLegacyV11Database(dbPath, includeSalesPolicy: true);
 
@@ -820,12 +825,12 @@ void main() {
         await restored.close();
       }
 
-      // Now retry without injected fault -> upgrades cleanly to v12
+      // Now retry without injected fault -> upgrades cleanly to latest dbVersion
       final recovered = await DatabaseHelper.instance.openTestDatabase(
         path: dbPath,
         deleteIfExists: false,
       );
-      expect(Sqflite.firstIntValue(await recovered.rawQuery('PRAGMA user_version')), 12);
+      expect(Sqflite.firstIntValue(await recovered.rawQuery('PRAGMA user_version')), DatabaseHelper.dbVersion);
       // Existing custom sales policy (max 2) must be preserved via INSERT OR IGNORE
       final salesPolicy = await recovered.query(
         'session_policies',
@@ -835,16 +840,16 @@ void main() {
       expect((salesPolicy.first['max_active_sessions'] as num).toInt(), 2);
     });
 
-    test('fresh v12 install creates clean v12 schema with zero FK issues', () async {
+    test('fresh v12+ install creates clean latest schema with zero FK issues', () async {
       final dbDir = await databaseFactoryFfi.getDatabasesPath();
       final dbPath = p.join(dbDir, 'admin_fresh_v12.db');
-      await _deleteDbArtifacts(dbPath, 'admin_fresh_v12_pre_v12_backup.db');
+      await _deleteDbArtifacts(dbPath, 'admin_fresh_v12_pre_v${DatabaseHelper.dbVersion}_backup.db');
 
       final db = await DatabaseHelper.instance.openTestDatabase(
         path: dbPath,
         deleteIfExists: true,
       );
-      expect(Sqflite.firstIntValue(await db.rawQuery('PRAGMA user_version')), 12);
+      expect(Sqflite.firstIntValue(await db.rawQuery('PRAGMA user_version')), DatabaseHelper.dbVersion);
       expect(await db.rawQuery('PRAGMA foreign_key_check'), isEmpty);
       expect(
         Sqflite.firstIntValue(await db.rawQuery('SELECT COUNT(*) FROM sales_van_loads_v2')),

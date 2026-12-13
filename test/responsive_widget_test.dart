@@ -140,7 +140,11 @@ class FakePurchaseProvider extends PurchaseProvider {
 
 class FakeAttendanceProvider extends AttendanceProvider {
   @override
-  Future<void> loadAttendances() async {}
+  Future<void> loadAttendances({
+    String? workDate,
+    int limit = 300,
+    bool includeDashboardSnapshot = true,
+  }) async {}
 }
 
 Widget _wrapWithProviders(Widget child, {PosProvider? posOverride}) {

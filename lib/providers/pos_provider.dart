@@ -9,6 +9,7 @@ import '../models/promo_usage.dart';
 import '../models/receipt_config.dart';
 import '../models/transaction.dart';
 import '../models/transaction_item.dart';
+import '../models/user.dart';
 import '../services/promo_engine.dart';
 
 class HeldOrder {
@@ -567,6 +568,9 @@ class PosProvider extends ChangeNotifier {
     String storeAddress = '',
     String storePhone = '',
     ReceiptConfigModel? receiptConfig,
+    int? attendanceId,
+    UserModel? sharedShiftAdminAuthorizer,
+    String sharedShiftOverrideReason = '',
   }) async {
     if (_isCheckingOut || _cartItems.isEmpty) return null;
     _isCheckingOut = true;
@@ -649,6 +653,7 @@ class PosProvider extends ChangeNotifier {
         idempotencyKey: idempotencyKey,
         customerId: _customerId,
         shiftId: activeShiftId,
+        attendanceId: attendanceId,
         accountabilitySessionId: activeAccountabilitySessionId,
         customerName: _customerName,
         customerPhone: _customerPhone,
@@ -681,6 +686,8 @@ class PosProvider extends ChangeNotifier {
         terminalId: terminalId,
         cashRegisterId: cashRegisterId,
         accountabilitySessionId: activeAccountabilitySessionId,
+        sharedShiftAdminAuthorizer: sharedShiftAdminAuthorizer,
+        sharedShiftOverrideReason: sharedShiftOverrideReason,
       );
 
       final persisted = await DatabaseHelper.instance.getTransactionByInvoice(invoice);

@@ -9,9 +9,11 @@ import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:uuid/uuid.dart';
 
+import 'package:kasirtoko/database/attendance_shift_dao.dart';
 import 'package:kasirtoko/database/cashier_accountability_dao.dart';
 import 'package:kasirtoko/database/db_helper.dart';
 import 'package:kasirtoko/database/multi_device_dao.dart';
+import 'package:kasirtoko/models/attendance_shift_models.dart';
 import 'package:kasirtoko/models/cash_register.dart';
 import 'package:kasirtoko/models/cashier_accountability.dart';
 import 'package:kasirtoko/models/customer.dart';
@@ -207,8 +209,18 @@ Future<({
   );
   final cId = await DatabaseHelper.instance.insertCustomer(cust);
 
+  final adminUser = admin.copyWith(id: adminId);
+  await AttendanceShiftDao().recordCollectiveAttendanceByAdmin(
+    actor: adminUser,
+    entries: [
+      CollectiveAttendanceEntryInput(employeeId: adminId, type: 'masuk', notes: 'Seed Admin'),
+      CollectiveAttendanceEntryInput(employeeId: aId, type: 'masuk', notes: 'Seed Kasir A'),
+      CollectiveAttendanceEntryInput(employeeId: bId, type: 'masuk', notes: 'Seed Kasir B'),
+    ],
+  );
+
   return (
-    admin: admin.copyWith(id: adminId),
+    admin: adminUser,
     kasirA: kasirA.copyWith(id: aId),
     kasirB: kasirB.copyWith(id: bId),
     prod: prod.copyWith(id: pId),

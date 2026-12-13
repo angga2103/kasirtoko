@@ -1,13 +1,17 @@
 import 'package:flutter/foundation.dart';
+import '../database/attendance_shift_dao.dart';
 import '../database/cashier_accountability_dao.dart';
 import '../database/db_helper.dart';
+import '../models/attendance.dart';
 import '../models/cash_flow.dart';
 import '../models/cashier_accountability.dart';
 import '../models/shift.dart';
+import '../models/user.dart';
 
 class CashFlowProvider extends ChangeNotifier {
   final CashierAccountabilityDao _acctDao = CashierAccountabilityDao();
   ShiftModel? _currentShift;
+  AttendanceModel? _activeCheckIn;
   CashierAccountabilitySessionModel? _activeAccountabilitySession;
   List<ShiftModel> _openShifts = [];
   List<ShiftModel> _shiftHistory = [];
@@ -15,6 +19,7 @@ class CashFlowProvider extends ChangeNotifier {
   bool _isLoading = false;
 
   ShiftModel? get currentShift => _currentShift;
+  AttendanceModel? get activeCheckIn => _activeCheckIn;
   CashierAccountabilitySessionModel? get activeAccountabilitySession =>
       _activeAccountabilitySession;
   List<ShiftModel> get openShifts => _openShifts;
@@ -51,6 +56,15 @@ class CashFlowProvider extends ChangeNotifier {
       if (targetCashierId != null) {
         _activeAccountabilitySession =
             await _acctDao.getOpenSessionForCashier(targetCashierId);
+        final db = await DatabaseHelper.instance.database;
+        final policy = await AttendanceShiftDao.getPolicyTxn(db);
+        _activeCheckIn = await AttendanceShiftDao.findActiveOpenCheckInTxn(
+          db,
+          targetCashierId,
+          storeUtcOffsetMinutes: policy.storeUtcOffsetMinutes,
+        );
+      } else {
+        _activeCheckIn = null;
       }
       if (_currentShift != null) {
         _cashFlows = await DatabaseHelper.instance.getCashFlowsForShift(_currentShift!.id!);
@@ -71,6 +85,8 @@ class CashFlowProvider extends ChangeNotifier {
     required double startingCash,
     String terminalId = 'ADMIN',
     int? cashRegisterId,
+    UserModel? adminAuthorizer,
+    String adminOverrideReason = '',
   }) async {
     final mode = await DatabaseHelper.instance.getDrawerMode();
     final reg = await DatabaseHelper.instance.resolveAuthorizedCashRegister(
@@ -88,9 +104,15 @@ class CashFlowProvider extends ChangeNotifier {
       startTime: DateTime.now(),
       startingCash: startingCash,
       status: 'open',
+      openedByUserId: adminAuthorizer?.id ?? cashierId,
+      openedByUserName: adminAuthorizer?.name ?? cashierName,
     );
 
-    final id = await DatabaseHelper.instance.openShift(shift);
+    final id = await DatabaseHelper.instance.openShift(
+      shift,
+      adminAuthorizer: adminAuthorizer,
+      adminOverrideReason: adminOverrideReason,
+    );
     await checkOpenShift(
       cashierId: cashierId,
       terminalId: terminalId,
@@ -106,6 +128,8 @@ class CashFlowProvider extends ChangeNotifier {
       startTime: shift.startTime,
       startingCash: startingCash,
       status: 'open',
+      openedByUserId: adminAuthorizer?.id ?? cashierId,
+      openedByUserName: adminAuthorizer?.name ?? cashierName,
     );
     notifyListeners();
   }
@@ -192,6 +216,8 @@ class CashFlowProvider extends ChangeNotifier {
   Future<Map<String, dynamic>?> endShift({
     required double actualCashCount,
     required String note,
+    UserModel? closedBy,
+    String closeReason = ShiftCloseReason.normal,
   }) async {
     if (_currentShift == null) return null;
 
@@ -211,6 +237,8 @@ class CashFlowProvider extends ChangeNotifier {
       actualCashCount,
       diff,
       note,
+      closedBy: closedBy,
+      closeReason: closeReason,
     );
 
     final closedSnapshot = ShiftModel(

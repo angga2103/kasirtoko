@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:kasirtoko/database/db_helper.dart';
+import 'package:kasirtoko/models/attendance.dart';
 import 'package:kasirtoko/models/product.dart';
 import 'package:kasirtoko/models/shift.dart';
 import 'package:kasirtoko/models/transaction.dart';
@@ -194,6 +195,19 @@ void main() {
 
       final now = DateTime.now();
       await tester.runAsync(() async {
+        await DatabaseHelper.instance.insertAttendance(
+          AttendanceModel(
+            employeeId: 1,
+            employeeName: 'Owner',
+            timestamp: now,
+            type: 'masuk',
+            status: 'tepat_waktu',
+            challengeCode: 'STG2-1',
+            validationHash: 'H-STG2-1',
+            photoPath: '',
+            isLivenessPassed: true,
+          ),
+        );
         await DatabaseHelper.instance.openShift(
           ShiftModel(cashierId: 1, cashierName: 'Owner', startingCash: 500000, startTime: now),
         );
@@ -302,6 +316,19 @@ void main() {
       await tester.runAsync(() async {
         final db = DatabaseHelper.instance;
         final now = DateTime.now();
+        await db.insertAttendance(
+          AttendanceModel(
+            employeeId: 1,
+            employeeName: 'Owner',
+            timestamp: now,
+            type: 'masuk',
+            status: 'tepat_waktu',
+            challengeCode: 'STG2-2',
+            validationHash: 'H-STG2-2',
+            photoPath: '',
+            isLivenessPassed: true,
+          ),
+        );
         final shiftId = await db.openShift(
           ShiftModel(cashierId: 1, cashierName: 'Owner', startingCash: 100000, startTime: now),
         );

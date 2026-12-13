@@ -5,6 +5,7 @@ import 'package:provider/provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:kasirtoko/database/db_helper.dart';
+import 'package:kasirtoko/models/attendance.dart';
 import 'package:kasirtoko/models/customer.dart';
 import 'package:kasirtoko/models/inventory_movement.dart';
 import 'package:kasirtoko/models/product.dart';
@@ -57,6 +58,22 @@ class _QaSettingsProvider extends SettingsProvider {
   String generateTransactionNumber() => 'INV-QA-${DateTime.now().millisecondsSinceEpoch}';
 }
 
+Future<void> _seedCheckIn(DateTime now, {int empId = 1, String name = 'Kasir'}) async {
+  await DatabaseHelper.instance.insertAttendance(
+    AttendanceModel(
+      employeeId: empId,
+      employeeName: name,
+      timestamp: now,
+      type: 'masuk',
+      status: 'tepat_waktu',
+      challengeCode: 'RSFQ-$empId',
+      validationHash: 'H-RSFQ-$empId',
+      photoPath: '',
+      isLivenessPassed: true,
+    ),
+  );
+}
+
 void main() {
   sqfliteFfiInit();
   databaseFactory = databaseFactoryFfi;
@@ -72,6 +89,7 @@ void main() {
 
     test('Scenario 1 & 2: Full & Partial Cash Return with Good Condition + Sellable Ledger', () async {
       final now = DateTime.now();
+      await _seedCheckIn(now, name: 'Kasir 1');
       final shiftId = await DatabaseHelper.instance.openShift(
         ShiftModel(cashierId: 1, cashierName: 'Kasir 1', startingCash: 100000, startTime: now),
       );
@@ -177,6 +195,7 @@ void main() {
 
     test('Scenario 3: Damaged return goes to damaged_stock, NOT sellable stock, and loss affects profit', () async {
       final now = DateTime.now();
+      await _seedCheckIn(now);
       final shiftId = await DatabaseHelper.instance.openShift(
         ShiftModel(cashierId: 1, cashierName: 'Kasir', startingCash: 100000, startTime: now),
       );
@@ -249,6 +268,7 @@ void main() {
 
     test('Scenario 4: Quarantine bucket & releaseQuarantineStock to sellable and damaged', () async {
       final now = DateTime.now();
+      await _seedCheckIn(now);
       final shiftId = await DatabaseHelper.instance.openShift(
         ShiftModel(cashierId: 1, cashierName: 'Kasir', startingCash: 200000, startTime: now),
       );
@@ -343,6 +363,7 @@ void main() {
 
     test('Scenario 5 (EXACT REPORTED CASE): Minyak Goreng 41 -> Sale 1 (40) -> Tukar Barang Sama Kondisi Baik = 40', () async {
       final now = DateTime.now();
+      await _seedCheckIn(now, name: 'Kasir Audit');
       final shiftId = await DatabaseHelper.instance.openShift(
         ShiftModel(cashierId: 1, cashierName: 'Kasir Audit', startingCash: 100000, startTime: now),
       );
@@ -435,6 +456,7 @@ void main() {
 
     test('Scenario 6: Exchange Same SKU with DAMAGED returned item -> sellable drops to 39, damaged becomes 1', () async {
       final now = DateTime.now();
+      await _seedCheckIn(now);
       final shiftId = await DatabaseHelper.instance.openShift(
         ShiftModel(cashierId: 1, cashierName: 'Kasir', startingCash: 100000, startTime: now),
       );
@@ -515,6 +537,7 @@ void main() {
 
     test('Scenario 7, 8 & 9: Cross-SKU Exchange (Upgrade cash/diff, Downgrade credit/cash, Out-of-stock block & rollback)', () async {
       final now = DateTime.now();
+      await _seedCheckIn(now);
       final shiftId = await DatabaseHelper.instance.openShift(
         ShiftModel(cashierId: 1, cashierName: 'Kasir', startingCash: 100000, startTime: now),
       );
@@ -648,6 +671,7 @@ void main() {
 
     test('Scenario 10 & 11: Customer Credit issuance + POS partial credit redemption & Transfer/QRIS refund vs cash drawer', () async {
       final now = DateTime.now();
+      await _seedCheckIn(now);
       final shiftId = await DatabaseHelper.instance.openShift(
         ShiftModel(cashierId: 1, cashierName: 'Kasir', startingCash: 100000, startTime: now),
       );
@@ -831,6 +855,7 @@ void main() {
 
     test('Scenario 12 (Kasbon Over-Return Excess), 13 (Insufficient Cash & Service Item), 14 (Idempotency)', () async {
       final now = DateTime.now();
+      await _seedCheckIn(now);
       final shiftId = await DatabaseHelper.instance.openShift(
         ShiftModel(cashierId: 1, cashierName: 'Kasir', startingCash: 10000, startTime: now),
       );
@@ -1004,6 +1029,7 @@ void main() {
 
     test('Scenario 15: Historical price retention when discounts/tax apply and catalog price increases later', () async {
       final now = DateTime.now();
+      await _seedCheckIn(now);
       final shiftId = await DatabaseHelper.instance.openShift(
         ShiftModel(cashierId: 1, cashierName: 'Kasir', startingCash: 100000, startTime: now),
       );
@@ -1053,6 +1079,7 @@ void main() {
 
     test('Scenario 16 & 17: Void Return Order atomic reversal (stock, exchange, cash, credit, status) & post-void safety', () async {
       final now = DateTime.now();
+      await _seedCheckIn(now);
       final shiftId = await DatabaseHelper.instance.openShift(
         ShiftModel(cashierId: 1, cashierName: 'Kasir', startingCash: 100000, startTime: now),
       );
@@ -1318,6 +1345,7 @@ void main() {
       late int custId;
       await tester.runAsync(() async {
         final now = DateTime.now();
+        await _seedCheckIn(now);
         final shiftId = await DatabaseHelper.instance.openShift(
           ShiftModel(cashierId: 1, cashierName: 'Kasir', startingCash: 100000, startTime: now),
         );

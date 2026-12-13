@@ -1,7 +1,9 @@
 import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:kasirtoko/database/attendance_shift_dao.dart';
 import 'package:kasirtoko/database/db_helper.dart';
+import 'package:kasirtoko/models/attendance_shift_models.dart';
 import 'package:kasirtoko/models/cash_register.dart';
 import 'package:kasirtoko/models/product.dart';
 import 'package:kasirtoko/models/shift.dart';
@@ -47,6 +49,14 @@ void main() {
       );
 
       final now = DateTime.now();
+      await AttendanceShiftDao().recordCollectiveAttendanceByAdmin(
+        actor: owner,
+        entries: [
+          CollectiveAttendanceEntryInput(employeeId: owner.id!, type: 'masuk', effectiveTimestamp: now, notes: 'Test seed'),
+          CollectiveAttendanceEntryInput(employeeId: kasir.id!, type: 'masuk', effectiveTimestamp: now, notes: 'Test seed'),
+          CollectiveAttendanceEntryInput(employeeId: supervisor.id!, type: 'masuk', effectiveTimestamp: now, notes: 'Test seed'),
+        ],
+      );
       final sharedShiftId = await DatabaseHelper.instance.openShift(
         ShiftModel(
           cashierId: owner.id!,
@@ -294,6 +304,23 @@ void main() {
       });
 
       // Open two independent parallel shifts in INDIVIDUAL_DRAWER
+      await AttendanceShiftDao().recordCollectiveAttendanceByAdmin(
+        actor: owner,
+        entries: [
+          CollectiveAttendanceEntryInput(
+            employeeId: kasir.id!,
+            type: 'masuk',
+            effectiveTimestamp: now.subtract(const Duration(minutes: 10)),
+            notes: 'Test seed kasir',
+          ),
+          CollectiveAttendanceEntryInput(
+            employeeId: supervisor.id!,
+            type: 'masuk',
+            effectiveTimestamp: now.subtract(const Duration(minutes: 10)),
+            notes: 'Test seed supervisor',
+          ),
+        ],
+      );
       final shiftKasirId = await DatabaseHelper.instance.openShift(
         ShiftModel(
           cashierId: kasir.id!,
@@ -420,6 +447,23 @@ void main() {
         ProductModel(code: 'CV-1', name: 'Earphone Bass', sellingPrice: 40000, costPrice: 25000, stock: 10),
       );
       final now = DateTime.now();
+      await AttendanceShiftDao().recordCollectiveAttendanceByAdmin(
+        actor: owner,
+        entries: [
+          CollectiveAttendanceEntryInput(
+            employeeId: kasir.id!,
+            type: 'masuk',
+            effectiveTimestamp: now.subtract(const Duration(hours: 3)),
+            notes: 'Test seed kasir',
+          ),
+          CollectiveAttendanceEntryInput(
+            employeeId: owner.id!,
+            type: 'masuk',
+            effectiveTimestamp: now.subtract(const Duration(hours: 3)),
+            notes: 'Test seed owner',
+          ),
+        ],
+      );
 
       // 1. Shift 1 executes 2 transactions (1 paid tunai, 1 pre-payment pending void case) and CLOSES
       final shift1Id = await DatabaseHelper.instance.openShift(

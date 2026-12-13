@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:kasirtoko/database/db_helper.dart';
+import 'package:kasirtoko/models/attendance.dart';
 import 'package:kasirtoko/models/inventory_movement.dart';
 import 'package:kasirtoko/models/product.dart';
 import 'package:kasirtoko/models/return_exchange_item.dart';
@@ -24,6 +25,19 @@ void main() {
 
   test('REGRESSION GUARD: Minyak Goreng 41 -> Sale 1 (40) -> Empty exchange blocked & Full Exchange keeps Stock 40', () async {
     final now = DateTime.now();
+    await DatabaseHelper.instance.insertAttendance(
+      AttendanceModel(
+        employeeId: 1,
+        employeeName: 'Kasir Audit',
+        timestamp: now,
+        type: 'masuk',
+        status: 'tepat_waktu',
+        challengeCode: 'RFR-1',
+        validationHash: 'H-RFR-1',
+        photoPath: '',
+        isLivenessPassed: true,
+      ),
+    );
     final shiftId = await DatabaseHelper.instance.openShift(
       ShiftModel(cashierId: 1, cashierName: 'Kasir Audit', startingCash: 100000, startTime: now),
     );

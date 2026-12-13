@@ -259,6 +259,7 @@ class CashierAccountabilitySessionModel {
   final String cashierName;
   final String terminalId;
   final int? shiftId;
+  final int? attendanceId;
   final int? cashRegisterId;
   final String branchName;
   final String storageType;
@@ -294,6 +295,7 @@ class CashierAccountabilitySessionModel {
     required this.cashierName,
     this.terminalId = 'ADMIN',
     this.shiftId,
+    this.attendanceId,
     this.cashRegisterId,
     this.branchName = 'Cabang Utama',
     this.storageType = StorageContainerType.cashBox,
@@ -363,6 +365,7 @@ class CashierAccountabilitySessionModel {
         'cashier_name': cashierName,
         'terminal_id': terminalId,
         'shift_id': shiftId,
+        'attendance_id': attendanceId,
         'cash_register_id': cashRegisterId,
         'branch_name': branchName,
         'storage_type': storageType,
@@ -400,6 +403,7 @@ class CashierAccountabilitySessionModel {
         'cashier_name': cashierName,
         'terminal_id': terminalId,
         'shift_id': shiftId,
+        'attendance_id': attendanceId,
         'cash_register_id': cashRegisterId,
         'branch_name': branchName,
         'storage_type': storageType,
@@ -438,6 +442,7 @@ class CashierAccountabilitySessionModel {
       cashierName: (m['cashier_name'] ?? 'Kasir').toString(),
       terminalId: (m['terminal_id'] ?? 'ADMIN').toString(),
       shiftId: (m['shift_id'] as num?)?.toInt(),
+      attendanceId: (m['attendance_id'] as num?)?.toInt(),
       cashRegisterId: (m['cash_register_id'] as num?)?.toInt(),
       branchName: (m['branch_name'] ?? 'Cabang Utama').toString(),
       storageType: (m['storage_type'] ?? StorageContainerType.cashBox).toString(),

@@ -8,6 +8,7 @@ import 'package:provider/provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:kasirtoko/database/db_helper.dart';
+import 'package:kasirtoko/models/attendance.dart';
 import 'package:kasirtoko/models/cash_register.dart';
 import 'package:kasirtoko/models/customer.dart';
 import 'package:kasirtoko/models/operational_models.dart';
@@ -450,6 +451,19 @@ class _AdminTestHarness {
     await h.customer.loadCustomers();
     await h.cashFlow.checkOpenShift(cashierId: h.auth.currentUser?.id ?? 1);
     if (!h.cashFlow.isShiftOpen) {
+      await DatabaseHelper.instance.insertAttendance(
+        AttendanceModel(
+          employeeId: h.auth.currentUser?.id ?? 1,
+          employeeName: h.auth.currentUser?.name ?? 'Pemilik Toko',
+          timestamp: DateTime.now(),
+          type: 'masuk',
+          status: 'tepat_waktu',
+          challengeCode: 'GLB-1',
+          validationHash: 'H-GLB-1',
+          photoPath: '',
+          isLivenessPassed: true,
+        ),
+      );
       await h.cashFlow.startShift(
         cashierId: h.auth.currentUser?.id ?? 1,
         cashierName: h.auth.currentUser?.name ?? 'Pemilik Toko',

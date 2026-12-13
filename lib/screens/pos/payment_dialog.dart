@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import '../../database/db_helper.dart';
 import '../../models/customer.dart';
+import '../../models/user.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/cash_flow_provider.dart';
 import '../../providers/customer_provider.dart';
@@ -15,6 +16,8 @@ import '../../services/printer/printer_manager.dart';
 import '../../utils/app_theme.dart';
 import '../../utils/currency_format.dart';
 import '../../utils/quick_cash_helper.dart';
+import '../attendance/admin_override_dialog.dart';
+import '../attendance/attendance_camera_screen.dart';
 import 'receipt_dialog.dart';
 
 class PaymentDialog extends StatefulWidget {
@@ -64,7 +67,7 @@ class _PaymentDialogState extends State<PaymentDialog> {
       final custProv = Provider.of<CustomerProvider>(context, listen: false);
       await Future.wait([
         if (_selectedCustomerId != null) _loadCustomerCredit(_selectedCustomerId),
-        cashFlow.checkOpenShift(cashierId: auth.currentUser?.id),
+        cashFlow.checkOpenShift(cashierId: auth.currentUser?.id, terminalId: 'ADMIN'),
         custProv.loadCustomers(),
       ]);
     });
@@ -293,6 +296,32 @@ class _PaymentDialogState extends State<PaymentDialog> {
     final cashier = auth.currentUser;
     final customInvoice = settings.generateTransactionNumber();
 
+    await _executeCheckoutTransaction(
+      pos: pos,
+      auth: auth,
+      productProv: productProv,
+      cashFlow: cashFlow,
+      debtProv: debtProv,
+      settings: settings,
+      printerProv: printerProv,
+      cashier: cashier,
+      customInvoice: customInvoice,
+    );
+  }
+
+  Future<void> _executeCheckoutTransaction({
+    required PosProvider pos,
+    required AuthProvider auth,
+    required ProductProvider productProv,
+    required CashFlowProvider cashFlow,
+    required DebtProvider debtProv,
+    required SettingsProvider settings,
+    required PrinterProvider printerProv,
+    required UserModel? cashier,
+    required String customInvoice,
+    UserModel? sharedShiftAdminAuthorizer,
+    String sharedShiftOverrideReason = '',
+  }) async {
     try {
       final transaction = await pos.checkout(
         cashierId: cashier?.id ?? 1,
@@ -300,6 +329,7 @@ class _PaymentDialogState extends State<PaymentDialog> {
         customInvoiceNumber: customInvoice,
         activeShiftId: cashFlow.currentShift?.id,
         activeAccountabilitySessionId: cashFlow.activeAccountabilitySession?.id,
+        attendanceId: cashFlow.activeCheckIn?.id,
         terminalId: cashFlow.currentShift?.terminalId ??
             cashFlow.activeAccountabilitySession?.terminalId ??
             'ADMIN',
@@ -311,6 +341,8 @@ class _PaymentDialogState extends State<PaymentDialog> {
         storeAddress: settings.storeAddress,
         storePhone: settings.storePhone,
         receiptConfig: settings.receiptConfig,
+        sharedShiftAdminAuthorizer: sharedShiftAdminAuthorizer,
+        sharedShiftOverrideReason: sharedShiftOverrideReason,
       );
 
       if (transaction == null) {
@@ -335,7 +367,7 @@ class _PaymentDialogState extends State<PaymentDialog> {
 
       // Sync background providers
       await productProv.loadProducts();
-      await cashFlow.checkOpenShift(cashierId: cashier?.id);
+      await cashFlow.checkOpenShift(cashierId: cashier?.id, terminalId: 'ADMIN');
       if (transaction.paymentMethod == 'kasbon' || transaction.effectiveKasbonAmount > 0.001) {
         await debtProv.loadDebts();
       }
@@ -361,11 +393,82 @@ class _PaymentDialogState extends State<PaymentDialog> {
         builder: (_) => ReceiptDialog(transaction: transaction),
       );
     } catch (e) {
+      if (!mounted) return;
+      final msg = e.toString().replaceFirst('Bad state: ', '').replaceFirst('StateError: ', '');
+      if (msg.contains('ATTENDANCE_REQUIRED') && sharedShiftAdminAuthorizer == null) {
+        setState(() => _isSubmitting = false);
+        final choice = await showDialog<String>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('Absensi Kasir Diperlukan'),
+            content: Text(
+              'Kasir "${cashier?.name ?? "Kasir"}" belum absen masuk sebelum bertransaksi di Laci Bersama.\n\n'
+              'Silakan absen masuk terlebih dahulu atau minta otorisasi PIN Admin.',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, null),
+                child: const Text('Batal'),
+              ),
+              OutlinedButton.icon(
+                icon: const Icon(Icons.admin_panel_settings_rounded, size: 17),
+                label: const Text('Otorisasi Admin (PIN)'),
+                onPressed: () => Navigator.pop(ctx, 'override'),
+              ),
+              ElevatedButton.icon(
+                icon: const Icon(Icons.camera_front_rounded, size: 17),
+                label: const Text('Absen Selfie'),
+                onPressed: () => Navigator.pop(ctx, 'checkin'),
+              ),
+            ],
+          ),
+        );
+        if (!mounted || choice == null) return;
+        if (choice == 'checkin') {
+          await Navigator.push(
+            context,
+            MaterialPageRoute(builder: (_) => const AttendanceCameraScreen()),
+          );
+          if (mounted) {
+            await cashFlow.checkOpenShift(cashierId: cashier?.id, terminalId: 'ADMIN');
+          }
+          return;
+        }
+        if (choice == 'override') {
+          final overrideRes = await showAdminOverrideDialog(
+            context,
+            title: 'Otorisasi Transaksi Laci Bersama',
+            subtitle:
+                'Masukkan PIN Owner/Admin/Supervisor untuk mengesahkan kehadiran "${cashier?.name ?? "Kasir"}" pada transaksi laci bersama.',
+            permissionCheck: (u) =>
+                u.canRecordCollectiveAttendance || u.canManageOthersShifts,
+            defaultReason: 'Otorisasi transaksi kasir bersama',
+          );
+          if (overrideRes != null && mounted) {
+            setState(() => _isSubmitting = true);
+            await _executeCheckoutTransaction(
+              pos: pos,
+              auth: auth,
+              productProv: productProv,
+              cashFlow: cashFlow,
+              debtProv: debtProv,
+              settings: settings,
+              printerProv: printerProv,
+              cashier: cashier,
+              customInvoice: customInvoice,
+              sharedShiftAdminAuthorizer: overrideRes.authorizer,
+              sharedShiftOverrideReason: overrideRes.reason,
+            );
+          }
+          return;
+        }
+      }
+
       if (mounted) {
         setState(() => _isSubmitting = false);
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(e.toString().replaceFirst('Bad state: ', '').replaceFirst('StateError: ', '')),
+            content: Text(msg),
             backgroundColor: AppTheme.accentRed,
           ),
         );

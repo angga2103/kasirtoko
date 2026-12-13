@@ -1,7 +1,17 @@
+import '../utils/work_date_helper.dart';
+
+class ShiftCloseReason {
+  static const String normal = 'normal';
+  static const String adminForceClose = 'admin_force_close';
+  static const String endOfDay = 'end_of_day';
+}
+
 class ShiftModel {
   final int? id;
   final int cashierId;
   final String cashierName;
+  final int? attendanceId; // Strictly bound to the opening cashier's check-in attendance
+  final String workDate;
   final String terminalId;
   final int cashRegisterId;
   final String drawerMode; // 'SHARED_DRAWER' | 'INDIVIDUAL_DRAWER'
@@ -20,11 +30,18 @@ class ShiftModel {
   final double? difference;
   final String status; // 'open', 'closed'
   final String note;
+  final int? openedByUserId;
+  final String openedByUserName;
+  final int? closedByUserId;
+  final String closedByUserName;
+  final String closeReason;
 
   ShiftModel({
     this.id,
     required this.cashierId,
     required this.cashierName,
+    this.attendanceId,
+    String? workDate,
     this.terminalId = 'ADMIN',
     this.cashRegisterId = 1,
     this.drawerMode = 'SHARED_DRAWER',
@@ -43,7 +60,18 @@ class ShiftModel {
     this.difference,
     this.status = 'open',
     this.note = '',
-  });
+    int? openedByUserId,
+    String? openedByUserName,
+    this.closedByUserId,
+    this.closedByUserName = '',
+    this.closeReason = ShiftCloseReason.normal,
+  })  : workDate = (workDate != null && workDate.trim().isNotEmpty)
+            ? workDate.trim()
+            : WorkDateHelper.resolveWorkDate(startTime),
+        openedByUserId = openedByUserId ?? cashierId,
+        openedByUserName = (openedByUserName != null && openedByUserName.trim().isNotEmpty)
+            ? openedByUserName.trim()
+            : cashierName;
 
   double get expectedCash =>
       startingCash + totalSalesCash + totalCashIn - totalCashOut - totalReturnCash;
@@ -58,6 +86,8 @@ class ShiftModel {
       if (id != null) 'id': id,
       'cashier_id': cashierId,
       'cashier_name': cashierName,
+      'attendance_id': attendanceId,
+      'work_date': workDate,
       'terminal_id': terminalId,
       'cash_register_id': cashRegisterId,
       'drawer_mode': drawerMode,
@@ -76,20 +106,32 @@ class ShiftModel {
       'difference': difference,
       'status': status,
       'note': note,
+      'opened_by_user_id': openedByUserId,
+      'opened_by_user_name': openedByUserName,
+      'closed_by_user_id': closedByUserId,
+      'closed_by_user_name': closedByUserName,
+      'close_reason': closeReason,
     };
   }
 
   factory ShiftModel.fromMap(Map<String, dynamic> map) {
     final rawTerm = (map['terminal_id'] ?? '').toString().trim();
+    final start = DateTime.parse(map['start_time'].toString());
+    final wd = (map['work_date'] ?? '').toString().trim();
+    final cId = (map['cashier_id'] as num?)?.toInt() ?? 1;
+    final cName = (map['cashier_name'] ?? 'Kasir').toString();
+    final rawOpenedName = (map['opened_by_user_name'] ?? '').toString().trim();
     return ShiftModel(
-      id: map['id'] as int?,
-      cashierId: map['cashier_id'] ?? 1,
-      cashierName: map['cashier_name'] ?? 'Kasir',
+      id: (map['id'] as num?)?.toInt(),
+      cashierId: cId,
+      cashierName: cName,
+      attendanceId: (map['attendance_id'] as num?)?.toInt(),
+      workDate: wd.isNotEmpty ? wd : WorkDateHelper.resolveWorkDate(start),
       terminalId: rawTerm.isNotEmpty ? rawTerm : 'ADMIN',
       cashRegisterId: (map['cash_register_id'] as num?)?.toInt() ?? 1,
       drawerMode: (map['drawer_mode'] ?? 'SHARED_DRAWER').toString(),
-      startTime: DateTime.parse(map['start_time']),
-      endTime: map['end_time'] != null ? DateTime.parse(map['end_time']) : null,
+      startTime: start,
+      endTime: map['end_time'] != null ? DateTime.parse(map['end_time'].toString()) : null,
       startingCash: (map['starting_cash'] as num).toDouble(),
       totalSalesCash: (map['total_sales_cash'] as num?)?.toDouble() ?? 0.0,
       totalSalesQris: (map['total_sales_qris'] as num?)?.toDouble() ?? 0.0,
@@ -101,8 +143,13 @@ class ShiftModel {
       totalReturnCash: (map['total_return_cash'] as num?)?.toDouble() ?? 0.0,
       actualCash: (map['actual_cash'] as num?)?.toDouble(),
       difference: (map['difference'] as num?)?.toDouble(),
-      status: map['status'] ?? 'open',
-      note: map['note'] ?? '',
+      status: (map['status'] ?? 'open').toString(),
+      note: (map['note'] ?? '').toString(),
+      openedByUserId: (map['opened_by_user_id'] as num?)?.toInt() ?? cId,
+      openedByUserName: rawOpenedName.isNotEmpty ? rawOpenedName : cName,
+      closedByUserId: (map['closed_by_user_id'] as num?)?.toInt(),
+      closedByUserName: (map['closed_by_user_name'] ?? '').toString(),
+      closeReason: (map['close_reason'] ?? ShiftCloseReason.normal).toString(),
     );
   }
 }

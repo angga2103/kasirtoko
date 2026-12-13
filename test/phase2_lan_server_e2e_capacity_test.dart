@@ -8,8 +8,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:uuid/uuid.dart';
 
+import 'package:kasirtoko/database/attendance_shift_dao.dart';
 import 'package:kasirtoko/database/db_helper.dart';
 import 'package:kasirtoko/database/multi_device_dao.dart';
+import 'package:kasirtoko/models/attendance_shift_models.dart';
 import 'package:kasirtoko/models/cash_register.dart';
 import 'package:kasirtoko/models/customer.dart';
 import 'package:kasirtoko/models/print_job.dart';
@@ -450,7 +452,14 @@ void main() {
         expect(preShiftTrx['statusCode'], 409);
         expect(preShiftTrx['error']['code'], 'SHIFT_CLOSED');
 
-        // Open shared shift on REG-MAIN
+        // Supervisor checks in first under strict v13 attendance-before-shift policy, then opens shared shift on REG-MAIN
+        final supCheckInRes = await term1.call(
+          'POST',
+          '/api/v1/attendance/check-in',
+          body: {'allow_camera_fallback': true},
+        );
+        expect(supCheckInRes['statusCode'], 201);
+
         final openShiftRes = await term1.call(
           'POST',
           '/api/v1/shifts/open',
@@ -643,6 +652,12 @@ void main() {
           'pin': '123456',
         });
         term2.sessionToken = t2Login['data']['session_token'].toString();
+        final t2InRes = await term2.call(
+          'POST',
+          '/api/v1/attendance/check-in',
+          body: {'allow_camera_fallback': true},
+        );
+        expect(t2InRes['statusCode'], 201);
 
         final s1Open = await term1.call('POST', '/api/v1/shifts/open',
             idempotencyKey: const Uuid().v4(),
@@ -703,6 +718,14 @@ void main() {
           stock: initialStock,
         ));
 
+        final ownerBench = (await DatabaseHelper.instance.getUsers()).firstWhere((u) => u.id == 1);
+        await AttendanceShiftDao().recordCollectiveAttendanceByAdmin(
+          actor: ownerBench,
+          entries: const [
+            CollectiveAttendanceEntryInput(employeeId: 1, type: 'masuk', notes: 'Bench Owner'),
+            CollectiveAttendanceEntryInput(employeeId: 3, type: 'masuk', notes: 'Bench Kasir'),
+          ],
+        );
         await DatabaseHelper.instance.openShift(ShiftModel(
           cashierId: 1,
           cashierName: 'Pemilik Toko',
