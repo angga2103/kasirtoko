@@ -30,6 +30,10 @@ class _ShiftScreenState extends State<ShiftScreen> {
   final TextEditingController _startingCashCtrl = TextEditingController(text: '100000');
   final TextEditingController _actualCashCtrl = TextEditingController();
   final TextEditingController _closeNoteCtrl = TextEditingController();
+  final TextEditingController _customDepositCtrl = TextEditingController();
+  bool _alsoCloseAccountability = true;
+  bool _depositAllPhysical = true;
+  bool _ownerSelfConfirmClose = false;
 
   AttendanceProvider? _tryReadAttendance({bool listen = false}) {
     try {
@@ -187,7 +191,158 @@ class _ShiftScreenState extends State<ShiftScreen> {
     _startingCashCtrl.dispose();
     _actualCashCtrl.dispose();
     _closeNoteCtrl.dispose();
+    _customDepositCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _executeUnifiedShiftClose({
+    required CashFlowProvider cashFlow,
+    required AuthProvider auth,
+    required SettingsProvider settings,
+    required ShiftModel shift,
+    required bool closeDrawerShift,
+    required bool alsoCloseAccountability,
+  }) async {
+    final actor = auth.currentUser;
+    if (actor == null) return;
+    final count =
+        double.tryParse(_actualCashCtrl.text.replaceAll(RegExp(r'[^0-9]'), '')) ?? 0.0;
+    final note = _closeNoteCtrl.text.trim();
+    if (closeDrawerShift && (count - shift.expectedCash).abs() > 0.01 && note.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Terdapat selisih kas laci. Catatan penjelasan wajib diisi sebelum menutup shift.',
+          ),
+          backgroundColor: AppTheme.accentRed,
+        ),
+      );
+      return;
+    }
+
+    final useSelfConfirm = actor.isOwnerOrAdmin && _ownerSelfConfirmClose;
+    double? customDep;
+    if (alsoCloseAccountability && !useSelfConfirm && !_depositAllPhysical) {
+      customDep = double.tryParse(
+            _customDepositCtrl.text.replaceAll(RegExp(r'[^0-9]'), ''),
+          ) ??
+          0.0;
+    }
+
+    try {
+      final endResult = await cashFlow.endShiftUnified(
+        actor: actor,
+        actualCashCount: count,
+        note: note,
+        closeDrawerShift: closeDrawerShift,
+        alsoCloseAccountability: alsoCloseAccountability,
+        reportedDepositAmount: customDep,
+        reportAllPhysicalAsDeposit: useSelfConfirm || _depositAllPhysical,
+        ownerSelfConfirm: useSelfConfirm,
+        approvePendingExpensesOnSelfConfirm: useSelfConfirm,
+      );
+
+      final closedShift = endResult['shift'] as ShiftModel?;
+      final closedSess = endResult['closedSession'] as CashierAccountabilitySessionModel?;
+      final autoConfirmed = endResult['autoConfirmedDeposit'] == true;
+      final totalTrx = (endResult['totalTransactions'] as int?) ?? 0;
+      final totalGrossProfit =
+          (endResult['totalGrossProfit'] as num?)?.toDouble() ?? 0.0;
+
+      if (closedShift != null) {
+        await auth.logAction(
+          'tutup_shift',
+          'Tutup shift kasir ${closedShift.cashierName}: Fisik: ${CurrencyHelper.format(count)}, Selisih: ${CurrencyHelper.format(closedShift.difference ?? 0.0)}'
+              '${closedSess != null ? " + Sesi ${closedSess.sessionCode}${autoConfirmed ? " (Disahkan)" : ""}" : ""}',
+          module: 'shift',
+          objectId: 'SHIFT-${closedShift.id}',
+        );
+      } else if (closedSess != null) {
+        await auth.logAction(
+          'tutup_sesi_kasir',
+          'Tutup sesi pribadi ${closedSess.sessionCode} tanpa menutup laci bersama (Fisik: ${CurrencyHelper.format(count)})',
+          module: 'shift',
+          objectId: closedSess.sessionCode,
+        );
+      }
+
+      _actualCashCtrl.clear();
+      _closeNoteCtrl.clear();
+      _customDepositCtrl.clear();
+
+      if (!mounted) return;
+      await _tryReadAttendance()?.loadDailyOperationsDashboard();
+      if (!mounted) return;
+
+      final summaryLines = <String>[
+        if (closedShift != null) 'Total $totalTrx transaksi tercatat pada shift ini.',
+        if (closedSess != null)
+          autoConfirmed
+              ? 'Sesi setoran ${closedSess.sessionCode} langsung disahkan masuk kas toko.'
+              : 'Sesi setoran ${closedSess.sessionCode} ikut ditutup & siap diperiksa Admin.',
+        if (closedShift != null)
+          '\nIngin langsung kirim ringkasan laporan shift ini ke WhatsApp Owner?',
+      ];
+
+      await showDialog(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(closedShift != null ? 'Shift & Setoran Ditutup' : 'Sesi Kas Ditutup'),
+          content: Text(summaryLines.join('\n')),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Tutup'),
+            ),
+            OutlinedButton.icon(
+              key: const ValueKey('btn_post_shift_checkout'),
+              icon: const Icon(Icons.logout_rounded),
+              label: const Text('Lanjut Absen Pulang'),
+              onPressed: () async {
+                Navigator.pop(ctx);
+                await Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => const AttendanceCameraScreen(
+                      initialType: 'pulang',
+                    ),
+                  ),
+                );
+              },
+            ),
+            if (closedShift != null)
+              ElevatedButton.icon(
+                icon: const Icon(Icons.share_rounded),
+                label: const Text('Kirim ke WA Owner'),
+                onPressed: () async {
+                  Navigator.pop(ctx);
+                  await WhatsAppService.sendShiftReportToAdmin(
+                    shift: closedShift,
+                    ownerPhone: settings.ownerPhone,
+                    storeName: settings.storeName,
+                    totalTransactions: totalTrx,
+                    totalGrossProfit: totalGrossProfit,
+                  );
+                },
+              ),
+          ],
+        ),
+      );
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              e
+                  .toString()
+                  .replaceFirst('Bad state: ', '')
+                  .replaceFirst('ArgumentError: ', ''),
+            ),
+            backgroundColor: AppTheme.accentRed,
+          ),
+        );
+      }
+    }
   }
 
   Future<void> _showAdminCorrectDialog(ShiftModel closedShift) async {
@@ -422,6 +577,73 @@ class _ShiftScreenState extends State<ShiftScreen> {
                           isBold: true,
                           highlightColor: AppTheme.primaryGreen,
                         ),
+                        if (cashFlow.isAccountabilityOpen &&
+                            cashFlow.activeAccountabilitySession != null) ...[
+                          const Divider(height: 16),
+                          Builder(
+                            builder: (_) {
+                              final sess = cashFlow.activeAccountabilitySession!;
+                              return Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Wrap(
+                                    spacing: 8,
+                                    runSpacing: 4,
+                                    crossAxisAlignment: WrapCrossAlignment.center,
+                                    children: [
+                                      Text(
+                                        'Kartu Setoran: ${sess.sessionCode}',
+                                        style: const TextStyle(
+                                          fontWeight: FontWeight.w700,
+                                          fontSize: 12.5,
+                                        ),
+                                      ),
+                                      Text(
+                                        'Wajib Setor: ${CurrencyHelper.format(sess.remainingRecognizedToDeposit)}',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w700,
+                                          color: sess.remainingRecognizedToDeposit > 0.01
+                                              ? AppTheme.accentOrange
+                                              : AppTheme.primaryGreen,
+                                        ),
+                                      ),
+                                      if (sess.unverifiedCashExpenses > 0.01)
+                                        Text(
+                                          '(Nota Blm ACC: ${CurrencyHelper.format(sess.unverifiedCashExpenses)})',
+                                          style: const TextStyle(
+                                            fontSize: 11,
+                                            color: AppTheme.accentOrange,
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 8),
+                                  Wrap(
+                                    spacing: 8,
+                                    runSpacing: 6,
+                                    children: [
+                                      OutlinedButton.icon(
+                                        icon: const Icon(Icons.receipt_long_rounded, size: 16),
+                                        label: const Text('Ajukan Pengeluaran'),
+                                        onPressed: auth.currentUser == null
+                                            ? null
+                                            : () => _showExpenseDialog(context, cashFlow, auth, sess),
+                                      ),
+                                      OutlinedButton.icon(
+                                        icon: const Icon(Icons.payments_outlined, size: 16),
+                                        label: const Text('Lapor Setoran'),
+                                        onPressed: auth.currentUser == null
+                                            ? null
+                                            : () => _showDepositDialog(context, cashFlow, auth, sess),
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              );
+                            },
+                          ),
+                        ],
                       ],
                     ),
                   ),
@@ -435,9 +657,11 @@ class _ShiftScreenState extends State<ShiftScreen> {
                       borderRadius: BorderRadius.circular(12),
                       border: Border.all(color: Colors.grey.shade300),
                     ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
+                    child: Material(
+                      type: MaterialType.transparency,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
                         const Text(
                           'Rekonsiliasi Tutup Shift',
                           style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: AppTheme.textDark),
@@ -515,115 +739,175 @@ class _ShiftScreenState extends State<ShiftScreen> {
                               );
                             },
                           ),
-                          const SizedBox(height: 16),
+                          const SizedBox(height: 12),
                         ],
 
-                        SizedBox(
-                          width: double.infinity,
-                          child: ElevatedButton(
-                            style: ElevatedButton.styleFrom(backgroundColor: AppTheme.accentOrange),
-                            onPressed: _actualCashCtrl.text.trim().isEmpty
-                                ? null
-                                : () async {
-                                    final count = double.tryParse(
-                                            _actualCashCtrl.text.replaceAll(RegExp(r'[^0-9]'), '')) ??
-                                        0.0;
-                                    final diff = count - shift.expectedCash;
-                                    if (diff.abs() > 0.01 && _closeNoteCtrl.text.trim().isEmpty) {
-                                      ScaffoldMessenger.of(context).showSnackBar(
-                                        const SnackBar(
-                                          content: Text('Terdapat selisih kas laci. Catatan penjelasan wajib diisi sebelum menutup shift.'),
-                                          backgroundColor: AppTheme.accentRed,
+                        Builder(
+                          builder: (_) {
+                            final activeUser = auth.currentUser;
+                            final sess = cashFlow.activeAccountabilitySession;
+                            final hasOpenAcct = cashFlow.isAccountabilityOpen && sess != null;
+                            final isSharedOtherCashier = hasOpenAcct &&
+                                shift.drawerMode == DrawerMode.sharedDrawer &&
+                                activeUser != null &&
+                                shift.cashierId != activeUser.id;
+                            final canSubmitClose = _actualCashCtrl.text.trim().isNotEmpty;
+
+                            return Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                if (isSharedOtherCashier) ...[
+                                  Container(
+                                    padding: const EdgeInsets.all(10),
+                                    margin: const EdgeInsets.only(bottom: 10),
+                                    decoration: BoxDecoration(
+                                      color: Colors.teal.shade50,
+                                      borderRadius: BorderRadius.circular(8),
+                                      border: Border.all(color: Colors.teal.shade200),
+                                    ),
+                                    child: Text(
+                                      'Laci bersama dibuka oleh ${shift.cashierName}. Anda dapat menutup tugas setoran pribadi (${sess.sessionCode}) tanpa menutup laci toko.',
+                                      style: const TextStyle(fontSize: 12),
+                                    ),
+                                  ),
+                                ] else if (hasOpenAcct) ...[
+                                  SwitchListTile(
+                                    key: const ValueKey('switch_close_with_accountability'),
+                                    dense: true,
+                                    contentPadding: EdgeInsets.zero,
+                                    title: Text(
+                                      'Sekaligus tutup & lapor setoran (${sess.sessionCode})',
+                                      style: const TextStyle(
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                    subtitle: const Text(
+                                      'Agar tidak perlu menutup kartu setoran terpisah setelah tutup shift',
+                                      style: TextStyle(fontSize: 11),
+                                    ),
+                                    value: _alsoCloseAccountability,
+                                    onChanged: (v) => setState(() => _alsoCloseAccountability = v),
+                                  ),
+                                ],
+                                if (hasOpenAcct && (_alsoCloseAccountability || isSharedOtherCashier)) ...[
+                                  if (isOwnerOrAdmin)
+                                    SwitchListTile(
+                                      key: const ValueKey('switch_owner_self_confirm'),
+                                      dense: true,
+                                      contentPadding: EdgeInsets.zero,
+                                      title: const Text(
+                                        'Langsung sahkan masuk kas toko',
+                                        style: TextStyle(
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w600,
                                         ),
-                                      );
-                                      return;
-                                    }
-
-                                    try {
-                                      final endResult = await cashFlow.endShift(
-                                        actualCashCount: count,
-                                        note: _closeNoteCtrl.text.trim(),
-                                      );
-                                      if (endResult == null) return;
-
-                                      final closedShift = endResult['shift'] as ShiftModel;
-                                      final totalTrx = (endResult['totalTransactions'] as int?) ?? 0;
-                                      final totalGrossProfit =
-                                          (endResult['totalGrossProfit'] as num?)?.toDouble() ?? 0.0;
-
-                                      await auth.logAction(
-                                        'tutup_shift',
-                                        'Tutup shift kasir ${closedShift.cashierName}: Fisik: ${CurrencyHelper.format(count)}, Selisih: ${CurrencyHelper.format(closedShift.difference ?? 0.0)}',
-                                        module: 'shift',
-                                        objectId: 'SHIFT-${closedShift.id}',
-                                      );
-
-                                      _actualCashCtrl.clear();
-                                      _closeNoteCtrl.clear();
-
-                                      if (!mounted) return;
-                                      showDialog(
-                                        context: context,
-                                        builder: (ctx) => AlertDialog(
-                                          title: const Text('Shift Telah Ditutup'),
-                                          content: Text(
-                                            'Total $totalTrx transaksi tercatat.\nIngin langsung kirim ringkasan laporan shift ini ke WhatsApp Owner?',
-                                          ),
-                                          actions: [
-                                            TextButton(
-                                              onPressed: () {
-                                                Navigator.pop(ctx);
-                                              },
-                                              child: const Text('Tutup'),
-                                            ),
-                                            OutlinedButton.icon(
-                                              key: const ValueKey('btn_post_shift_checkout'),
-                                              icon: const Icon(Icons.logout_rounded),
-                                              label: const Text('Lanjut Absen Pulang'),
-                                              onPressed: () async {
-                                                Navigator.pop(ctx);
-                                                await Navigator.push(
-                                                  context,
-                                                  MaterialPageRoute(
-                                                    builder: (_) => const AttendanceCameraScreen(
-                                                      initialType: 'pulang',
-                                                    ),
-                                                  ),
-                                                );
-                                              },
-                                            ),
-                                            ElevatedButton.icon(
-                                              icon: const Icon(Icons.share_rounded),
-                                              label: const Text('Kirim ke WA Owner'),
-                                              onPressed: () async {
-                                                Navigator.pop(ctx);
-                                                await WhatsAppService.sendShiftReportToAdmin(
-                                                  shift: closedShift,
-                                                  ownerPhone: settings.ownerPhone,
-                                                  storeName: settings.storeName,
-                                                  totalTransactions: totalTrx,
-                                                  totalGrossProfit: totalGrossProfit,
-                                                );
-                                              },
-                                            ),
-                                          ],
+                                      ),
+                                      subtitle: const Text(
+                                        'Setoran otomatis berstatus Selesai & Cocok bila uang sesuai',
+                                        style: TextStyle(fontSize: 11),
+                                      ),
+                                      value: _ownerSelfConfirmClose,
+                                      onChanged: (v) =>
+                                          setState(() => _ownerSelfConfirmClose = v),
+                                    ),
+                                  if (!(isOwnerOrAdmin && _ownerSelfConfirmClose)) ...[
+                                    SwitchListTile(
+                                      key: const ValueKey('switch_deposit_all_physical'),
+                                      dense: true,
+                                      contentPadding: EdgeInsets.zero,
+                                      title: const Text(
+                                        'Setor seluruh uang fisik di atas ke Admin',
+                                        style: TextStyle(fontSize: 12.5),
+                                      ),
+                                      value: _depositAllPhysical,
+                                      onChanged: (v) =>
+                                          setState(() => _depositAllPhysical = v),
+                                    ),
+                                    if (!_depositAllPhysical) ...[
+                                      const SizedBox(height: 6),
+                                      TextField(
+                                        controller: _customDepositCtrl,
+                                        keyboardType: TextInputType.number,
+                                        decoration: const InputDecoration(
+                                          labelText: 'Nominal Setor Penutup (Rp)',
+                                          prefixText: 'Rp ',
+                                          helperText:
+                                              'Isi bila sebagian uang disisakan sebagai modal laci besok',
                                         ),
-                                      );
-                                    } catch (e) {
-                                      if (mounted) {
-                                        ScaffoldMessenger.of(context).showSnackBar(
-                                          SnackBar(
-                                            content: Text(e.toString().replaceFirst('Bad state: ', '').replaceFirst('ArgumentError: ', '')),
-                                            backgroundColor: AppTheme.accentRed,
-                                          ),
-                                        );
-                                      }
-                                    }
-                                  },
-                            child: const Text('TUTUP SHIFT KASIR SEKARANG'),
-                          ),
+                                      ),
+                                    ],
+                                  ],
+                                ],
+                                const SizedBox(height: 12),
+                                if (isSharedOtherCashier) ...[
+                                  SizedBox(
+                                    width: double.infinity,
+                                    child: ElevatedButton(
+                                      key: const ValueKey('btn_close_personal_shared_only'),
+                                      style: ElevatedButton.styleFrom(
+                                        backgroundColor: AppTheme.primaryGreen,
+                                      ),
+                                      onPressed: !canSubmitClose
+                                          ? null
+                                          : () => _executeUnifiedShiftClose(
+                                                cashFlow: cashFlow,
+                                                auth: auth,
+                                                settings: settings,
+                                                shift: shift,
+                                                closeDrawerShift: false,
+                                                alsoCloseAccountability: true,
+                                              ),
+                                      child: const Text('TUTUP TUGAS & SETOR SAYA (LACI TETAP BUKA)'),
+                                    ),
+                                  ),
+                                  if (isOwnerOrAdmin ||
+                                      activeUser.canManageOthersShifts) ...[
+                                    const SizedBox(height: 8),
+                                    OutlinedButton(
+                                      onPressed: !canSubmitClose
+                                          ? null
+                                          : () => _executeUnifiedShiftClose(
+                                                cashFlow: cashFlow,
+                                                auth: auth,
+                                                settings: settings,
+                                                shift: shift,
+                                                closeDrawerShift: true,
+                                                alsoCloseAccountability: true,
+                                              ),
+                                      child: Text(
+                                        'Tutup Shift Laci Toko (${shift.cashierName})',
+                                      ),
+                                    ),
+                                  ],
+                                ] else ...[
+                                  SizedBox(
+                                    width: double.infinity,
+                                    child: ElevatedButton(
+                                      style: ElevatedButton.styleFrom(
+                                        backgroundColor: AppTheme.accentOrange,
+                                      ),
+                                      onPressed: !canSubmitClose
+                                          ? null
+                                          : () => _executeUnifiedShiftClose(
+                                                cashFlow: cashFlow,
+                                                auth: auth,
+                                                settings: settings,
+                                                shift: shift,
+                                                closeDrawerShift: true,
+                                                alsoCloseAccountability:
+                                                    hasOpenAcct && _alsoCloseAccountability,
+                                              ),
+                                      child: const Text('TUTUP SHIFT KASIR SEKARANG'),
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            );
+                          },
                         ),
                       ],
+                    ),
                     ),
                   ),
                 ] else ...[
@@ -677,14 +961,15 @@ class _ShiftScreenState extends State<ShiftScreen> {
                   const SizedBox(height: 16),
                   _buildMultiCashierOpenShiftsCard(cashFlow, auth),
                 ],
-                const SizedBox(height: 16),
-                if (cashFlow.isAccountabilityOpen)
+                if (!cashFlow.isShiftOpen && cashFlow.isAccountabilityOpen) ...[
+                  const SizedBox(height: 16),
                   _buildPersonalAccountabilityCard(
                     context: context,
                     cashFlow: cashFlow,
                     auth: auth,
-                  )
-                else
+                  ),
+                ] else if (!cashFlow.isAccountabilityOpen) ...[
+                  const SizedBox(height: 16),
                   Container(
                     decoration: AppTheme.cardDecoration(),
                     clipBehavior: Clip.antiAlias,
@@ -724,6 +1009,7 @@ class _ShiftScreenState extends State<ShiftScreen> {
                       ),
                     ),
                   ),
+                ],
 
                 const SizedBox(height: 24),
                 const Text(
@@ -1009,7 +1295,7 @@ class _ShiftScreenState extends State<ShiftScreen> {
               SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  'Pertanggungjawaban Kas Pribadi (Non-Hardware)',
+                  'Sesi Setoran Kasir Aktif',
                   style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14.5),
                 ),
               ),
@@ -1035,7 +1321,7 @@ class _ShiftScreenState extends State<ShiftScreen> {
           ],
           const SizedBox(height: 6),
           const Text(
-            'Kasir dapat membuka sesi kas pribadi memakai tas pinggang, dompet, cash box, atau penyimpanan bersama secara independen tanpa syarat laci fisik.',
+            'Shift laci belum dibuka/sudah tutup, sementara kartu setoran kasir masih aktif. Tutup & hitung uang fisik di bawah agar catatan setoran bersih.',
             style: TextStyle(fontSize: 11.5, color: AppTheme.textSecondary),
           ),
           const SizedBox(height: 12),
@@ -1441,13 +1727,15 @@ class _ShiftScreenState extends State<ShiftScreen> {
     final depCtrl = TextEditingController();
     final noteCtrl = TextEditingController();
     ProcessedEvidencePhoto? pickedPhoto;
+    bool depositAll = true;
+    bool ownerSelfConfirm = false;
 
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDlg) => AlertDialog(
           insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
-          title: const Text('Tutup Sesi Kas Pribadi (Blind Count)'),
+          title: const Text('Tutup & Selesaikan Sesi Kas'),
           content: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 420),
             child: SingleChildScrollView(
@@ -1455,9 +1743,13 @@ class _ShiftScreenState extends State<ShiftScreen> {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  const Text(
-                    'Sesi kas Anda dapat ditutup kapan saja tanpa menutup shift kasir lain.',
-                    style: TextStyle(fontSize: 12, color: AppTheme.textSecondary),
+                  Text(
+                    'Tagihan diakui saat ini: ${CurrencyHelper.format(sess.remainingRecognizedToDeposit)}',
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: AppTheme.primaryGreen,
+                    ),
                   ),
                   const SizedBox(height: 10),
                   TextField(
@@ -1468,16 +1760,41 @@ class _ShiftScreenState extends State<ShiftScreen> {
                       prefixText: 'Rp ',
                     ),
                   ),
-                  const SizedBox(height: 8),
-                  TextField(
-                    controller: depCtrl,
-                    keyboardType: TextInputType.number,
-                    decoration: const InputDecoration(
-                      labelText: 'Nominal Setor Penutup (Opsional)',
-                      prefixText: 'Rp ',
+                  const SizedBox(height: 6),
+                  if (user.isOwnerOrAdmin)
+                    SwitchListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text(
+                        'Langsung sahkan masuk kas toko',
+                        style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                      ),
+                      value: ownerSelfConfirm,
+                      onChanged: (v) => setDlg(() => ownerSelfConfirm = v),
                     ),
-                  ),
-                  const SizedBox(height: 8),
+                  if (!ownerSelfConfirm) ...[
+                    SwitchListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text(
+                        'Setor seluruh uang fisik di atas ke Admin',
+                        style: TextStyle(fontSize: 12.5),
+                      ),
+                      value: depositAll,
+                      onChanged: (v) => setDlg(() => depositAll = v),
+                    ),
+                    if (!depositAll) ...[
+                      TextField(
+                        controller: depCtrl,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: 'Nominal Setor Penutup (Opsional)',
+                          prefixText: 'Rp ',
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                    ],
+                  ],
                   TextField(
                     controller: noteCtrl,
                     decoration: const InputDecoration(labelText: 'Catatan Penutupan Sesi'),
@@ -1504,7 +1821,11 @@ class _ShiftScreenState extends State<ShiftScreen> {
     );
     if (ok == true) {
       final counted = double.tryParse(countedCtrl.text.replaceAll(RegExp(r'[^0-9]'), '')) ?? 0.0;
-      final dep = double.tryParse(depCtrl.text.replaceAll(RegExp(r'[^0-9]'), ''));
+      final double? dep = ownerSelfConfirm
+          ? counted
+          : (depositAll
+              ? counted
+              : double.tryParse(depCtrl.text.replaceAll(RegExp(r'[^0-9]'), '')));
       final dao = CashierAccountabilityDao();
       if (pickedPhoto != null) {
         await dao.registerEvidencePhoto(
@@ -1521,17 +1842,20 @@ class _ShiftScreenState extends State<ShiftScreen> {
           ),
         );
       }
-      await dao.closeSession(
-        accountabilitySessionId: sess.id!,
-        actorUserId: user.id ?? 1,
-        actorName: user.name,
-        countedCash: counted,
-        reportedDepositAmount: dep,
-        storageLocation: sess.storageLabel,
+      await cashFlow.endShiftUnified(
+        actor: user,
+        actualCashCount: counted,
         note: noteCtrl.text.trim(),
+        closeDrawerShift: false,
+        alsoCloseAccountability: true,
+        accountabilitySessionId: sess.id,
+        reportedDepositAmount: dep,
+        reportAllPhysicalAsDeposit: ownerSelfConfirm || depositAll,
+        ownerSelfConfirm: user.isOwnerOrAdmin && ownerSelfConfirm,
+        approvePendingExpensesOnSelfConfirm: user.isOwnerOrAdmin && ownerSelfConfirm,
+        storageLocation: sess.storageLabel,
         evidencePhotoUuid: pickedPhoto?.photoUuid ?? '',
       );
-      await cashFlow.checkOpenShift(cashierId: user.id);
     }
     countedCtrl.dispose();
     depCtrl.dispose();

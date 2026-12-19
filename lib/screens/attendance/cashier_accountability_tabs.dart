@@ -26,7 +26,7 @@ void _notifyStaffAccountabilityChange(
         .notifyAccountabilityUpdated({
       'action': action,
       'cashier_id': cashierId,
-      if (sessionId != null) 'session_id': sessionId,
+      'session_id': ?sessionId,
     });
   } catch (_) {}
 }
@@ -217,6 +217,11 @@ class _CashierDepositsSupervisionTabState
         s.settlementStatus != SettlementStatus.adjustedByAdmin) {
       return (label: 'Ada Kelebihan (Perlu Cek)', color: AppTheme.accentBlue);
     }
+    if (!s.isOpen &&
+        (s.settlementStatus == SettlementStatus.settled ||
+            s.settlementStatus == SettlementStatus.adjustedByAdmin)) {
+      return (label: 'Selesai & Cocok', color: AppTheme.primaryGreen);
+    }
     if (s.remainingRecognizedToDeposit > 0.01) {
       return (
         label: s.isOpen ? 'Shift Berjalan' : 'Belum Setor Penuh',
@@ -301,68 +306,84 @@ class _CashierDepositsSupervisionTabState
               ),
               const SizedBox(height: 6),
               for (final dep in pendingDeposits)
-                Card(
-                  margin: const EdgeInsets.only(bottom: 8),
-                  child: Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                Builder(
+                  builder: (_) {
+                    final matchedSess = sessions
+                        .where((s) => s.id == dep.accountabilitySessionId)
+                        .firstOrNull;
+                    final sessPendingExps = pendingExpenses
+                        .where((e) => e.accountabilitySessionId == dep.accountabilitySessionId)
+                        .toList();
+                    return Card(
+                      margin: const EdgeInsets.only(bottom: 8),
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Expanded(
-                              child: Text(
-                                'Setoran • ${dep.cashierName}',
-                                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5),
-                              ),
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    'Setoran • ${dep.cashierName}',
+                                    style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5),
+                                  ),
+                                ),
+                                Text(
+                                  CurrencyHelper.format(dep.reportedAmount),
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    color: AppTheme.accentBlue,
+                                  ),
+                                ),
+                              ],
                             ),
                             Text(
-                              CurrencyHelper.format(dep.reportedAmount),
-                              style: const TextStyle(
-                                fontWeight: FontWeight.bold,
-                                color: AppTheme.accentBlue,
-                              ),
+                              'Wadah: ${dep.storageLocation} • ${DateHelper.formatFull(dep.reportedAt)}',
+                              style: const TextStyle(fontSize: 11.5, color: AppTheme.textSecondary),
                             ),
-                          ],
-                        ),
-                        Text(
-                          'Wadah: ${dep.storageLocation} • ${DateHelper.formatFull(dep.reportedAt)}',
-                          style: const TextStyle(fontSize: 11.5, color: AppTheme.textSecondary),
-                        ),
-                        if (dep.cashierNote.isNotEmpty)
-                          Text(dep.cashierNote, style: const TextStyle(fontSize: 11.5)),
-                        const SizedBox(height: 8),
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 6,
-                          children: [
-                            ElevatedButton.icon(
-                              icon: const Icon(Icons.check_circle_outline_rounded, size: 16),
-                              label: const Text('Terima'),
-                              onPressed: actor == null
-                                  ? null
-                                  : () => _showVerifyDepositDialog(actor, deposit: dep),
-                            ),
-                            if (dep.evidencePhotoPath.isNotEmpty || dep.evidencePhotoUuid.isNotEmpty)
-                              OutlinedButton.icon(
-                                icon: const Icon(Icons.photo_outlined, size: 16),
-                                label: const Text('Lihat Foto'),
-                                onPressed: () => _showEvidencePreviewDialog(
-                                  context,
-                                  title: 'Bukti Setoran • ${dep.cashierName}',
-                                  photoUuid: dep.evidencePhotoUuid,
-                                  filePath: dep.evidencePhotoPath,
-                                  hash: dep.evidenceHash,
-                                  linkedId: dep.depositCode,
-                                  allPhotos: evidencePhotos,
+                            if (dep.cashierNote.isNotEmpty)
+                              Text(dep.cashierNote, style: const TextStyle(fontSize: 11.5)),
+                            const SizedBox(height: 8),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 6,
+                              children: [
+                                ElevatedButton.icon(
+                                  icon: const Icon(Icons.check_circle_outline_rounded, size: 16),
+                                  label: const Text('Terima'),
+                                  onPressed: actor == null
+                                      ? null
+                                      : () => _showVerifyDepositDialog(
+                                            actor,
+                                            deposit: dep,
+                                            session: matchedSess,
+                                            sessionPendingExpenses: sessPendingExps,
+                                            evidencePhotos: evidencePhotos,
+                                          ),
                                 ),
-                              ),
+                                if (dep.evidencePhotoPath.isNotEmpty || dep.evidencePhotoUuid.isNotEmpty)
+                                  OutlinedButton.icon(
+                                    icon: const Icon(Icons.photo_outlined, size: 16),
+                                    label: const Text('Lihat Foto'),
+                                    onPressed: () => _showEvidencePreviewDialog(
+                                      context,
+                                      title: 'Bukti Setoran • ${dep.cashierName}',
+                                      photoUuid: dep.evidencePhotoUuid,
+                                      filePath: dep.evidencePhotoPath,
+                                      hash: dep.evidenceHash,
+                                      linkedId: dep.depositCode,
+                                      allPhotos: evidencePhotos,
+                                    ),
+                                  ),
+                              ],
+                            ),
                           ],
                         ),
-                      ],
-                    ),
-                  ),
+                      ),
+                    );
+                  },
                 ),
               for (final exp in pendingExpenses)
                 Card(
@@ -630,10 +651,36 @@ class _CashierDepositsSupervisionTabState
                                   runSpacing: 4,
                                   children: [
                                     _Pill(statusInfo.label, statusInfo.color),
-                                    const Text(
-                                      'Ketuk untuk detail',
-                                      style: TextStyle(fontSize: 11, color: AppTheme.textMuted),
-                                    ),
+                                    if (widget.canAdminVerify &&
+                                        actor != null &&
+                                        !s.isOpen &&
+                                        s.remainingRecognizedToDeposit > 0.01 &&
+                                        !pendingDeposits.any((d) => d.accountabilitySessionId == s.id))
+                                      TextButton.icon(
+                                        style: TextButton.styleFrom(
+                                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                          minimumSize: Size.zero,
+                                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                        ),
+                                        icon: const Icon(Icons.verified_rounded, size: 15),
+                                        label: const Text('Terima Setoran', style: TextStyle(fontSize: 11.5)),
+                                        onPressed: () {
+                                          final sessPendingExps = pendingExpenses
+                                              .where((e) => e.accountabilitySessionId == s.id)
+                                              .toList();
+                                          _showVerifyDepositDialog(
+                                            actor,
+                                            session: s,
+                                            sessionPendingExpenses: sessPendingExps,
+                                            evidencePhotos: evidencePhotos,
+                                          );
+                                        },
+                                      )
+                                    else
+                                      const Text(
+                                        'Ketuk untuk detail',
+                                        style: TextStyle(fontSize: 11, color: AppTheme.textMuted),
+                                      ),
                                   ],
                                 ),
                               ),
@@ -707,66 +754,358 @@ class _CashierDepositsSupervisionTabState
     UserModel admin, {
     CashierDepositModel? deposit,
     CashierAccountabilitySessionModel? session,
+    List<CashFlowModel> sessionPendingExpenses = const [],
+    List<EvidencePhotoModel> evidencePhotos = const [],
   }) async {
-    final defaultAmt = deposit?.reportedAmount ?? session?.remainingRecognizedToDeposit ?? 0.0;
+    final targetSessId = deposit?.accountabilitySessionId ?? session?.id;
+    final matchingPendingExpenses = sessionPendingExpenses
+        .where((e) =>
+            e.isOut &&
+            e.isPendingAdmin &&
+            (targetSessId == null || e.accountabilitySessionId == targetSessId))
+        .toList();
+
+    final defaultAmt =
+        deposit?.reportedAmount ?? session?.remainingRecognizedToDeposit ?? 0.0;
     final amtCtrl = TextEditingController(text: defaultAmt.toInt().toString());
     final noteCtrl = TextEditingController();
     ProcessedEvidencePhoto? pickedPhoto;
+    final approvedExpIds = <int>{};
+    bool closeOpenSessionFirst = false;
+    String inlineChoice = LiabilityDecision.pendingReview; // or '__PAID_NOW__' or LiabilityDecision.*
+    String? dialogErr;
 
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDlg) => AlertDialog(
-          insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
-          title: Text(deposit != null
-              ? 'Verifikasi Setoran ${deposit.depositCode}'
-              : 'Catat & Terima Setoran Langsung'),
-          content: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 420),
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  if (deposit != null)
-                    Text(
-                      'Kasir ${deposit.cashierName} melaporkan Rp ${deposit.reportedAmount.toInt()}',
-                      style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+        builder: (ctx, setDlg) {
+          final approvedExpSum = matchingPendingExpenses
+              .where((e) => e.id != null && approvedExpIds.contains(e.id))
+              .fold<double>(0.0, (s, e) => s + e.amount);
+          final baseExpected = session != null
+              ? session.remainingRecognizedToDeposit
+              : (deposit?.reportedAmount ?? 0.0);
+          final effectiveExpected =
+              (baseExpected - approvedExpSum).clamp(0.0, double.infinity);
+          final typedAmt = double.tryParse(
+                amtCtrl.text.replaceAll(RegExp(r'[^0-9]'), ''),
+              ) ??
+              0.0;
+          final evaluatesAgainstExpected =
+              session != null && (!session.isOpen || closeOpenSessionFirst);
+          final compareBaseline = evaluatesAgainstExpected
+              ? effectiveExpected
+              : (deposit?.reportedAmount ?? effectiveExpected);
+          final liveDiff = typedAmt - compareBaseline;
+          final canResolveInline =
+              (evaluatesAgainstExpected || deposit != null) && liveDiff.abs() > 0.01;
+          final isShortage = liveDiff < -0.01;
+
+          final inlineItems = <({String key, String label})>[
+            (
+              key: LiabilityDecision.pendingReview,
+              label: isShortage
+                  ? 'Periksa Nanti Dulu (Masuk Tab Selisih)'
+                  : 'Periksa Transaksi Lupa Input Dulu (Tab Selisih)',
+            ),
+            if (isShortage) ...[
+              (
+                key: '__PAID_NOW__',
+                label: 'Kasir Ganti Rugi — Lunas Dibayar Sekarang',
+              ),
+              (
+                key: LiabilityDecision.cashierLiability,
+                label: 'Kasir Ganti Rugi (Tagihkan / Bisa Cicil Nanti)',
+              ),
+              (
+                key: LiabilityDecision.storeAdjustment,
+                label: 'Dimaklumi / Ditanggung Toko',
+              ),
+              (
+                key: LiabilityDecision.dismissedSystemCause,
+                label: 'Salah Input / Masalah Sistem',
+              ),
+            ] else ...[
+              (
+                key: LiabilityDecision.surplusVerified,
+                label: 'Masukkan sebagai Kelebihan Kas Toko (Selesai)',
+              ),
+              (
+                key: LiabilityDecision.storeAdjustment,
+                label: 'Penyesuaian Toko Disetujui Admin',
+              ),
+            ],
+          ];
+          if (!inlineItems.any((e) => e.key == inlineChoice)) {
+            inlineChoice = LiabilityDecision.pendingReview;
+          }
+
+          return AlertDialog(
+            insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
+            title: Text(
+              deposit != null
+                  ? 'Verifikasi Setoran ${deposit.depositCode}'
+                  : 'Terima & Audit Setoran',
+            ),
+            content: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 440),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (deposit != null)
+                      Text(
+                        'Kasir ${deposit.cashierName} melaporkan ${CurrencyHelper.format(deposit.reportedAmount)}',
+                        style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                      )
+                    else if (session != null)
+                      Text(
+                        'Kasir: ${session.cashierName} (${session.sessionCode})',
+                        style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                      ),
+                    if (session != null)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 3),
+                        child: Text(
+                          'Tagihan diakui bersih: ${CurrencyHelper.format(effectiveExpected)}',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold,
+                            color: AppTheme.primaryGreen,
+                          ),
+                        ),
+                      ),
+                    if (session != null && session.isOpen && deposit == null) ...[
+                      const SizedBox(height: 4),
+                      SwitchListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text(
+                          'Sekaligus tutup sesi kasir ini',
+                          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                        ),
+                        value: closeOpenSessionFirst,
+                        onChanged: (v) => setDlg(() => closeOpenSessionFirst = v),
+                      ),
+                    ],
+                    if (matchingPendingExpenses.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      Material(
+                        color: Colors.orange.shade50,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(8),
+                          side: BorderSide(color: Colors.orange.shade300),
+                        ),
+                        clipBehavior: Clip.antiAlias,
+                        child: Padding(
+                          padding: const EdgeInsets.all(8),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                            Wrap(
+                              spacing: 8,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                Text(
+                                  'Ada ${matchingPendingExpenses.length} nota pengeluaran belum ACC:',
+                                  style: const TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.bold,
+                                    color: AppTheme.accentOrange,
+                                  ),
+                                ),
+                                TextButton(
+                                  style: TextButton.styleFrom(
+                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                    minimumSize: Size.zero,
+                                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                  ),
+                                  onPressed: () {
+                                    setDlg(() {
+                                      for (final e in matchingPendingExpenses) {
+                                        if (e.id != null) approvedExpIds.add(e.id!);
+                                      }
+                                    });
+                                  },
+                                  child: const Text('ACC Semua', style: TextStyle(fontSize: 11)),
+                                ),
+                              ],
+                            ),
+                            for (final exp in matchingPendingExpenses)
+                              CheckboxListTile(
+                                dense: true,
+                                contentPadding: EdgeInsets.zero,
+                                value: exp.id != null && approvedExpIds.contains(exp.id),
+                                title: Text(
+                                  '${exp.category} • ${CurrencyHelper.format(exp.amount)}',
+                                  style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600),
+                                ),
+                                subtitle: exp.note.isNotEmpty
+                                    ? Text(exp.note, style: const TextStyle(fontSize: 10.5))
+                                    : null,
+                                secondary: (exp.evidencePhotoPath.isNotEmpty ||
+                                        exp.evidencePhotoUuid.isNotEmpty)
+                                    ? IconButton(
+                                        icon: const Icon(Icons.photo_outlined, size: 17),
+                                        tooltip: 'Lihat Foto Nota',
+                                        onPressed: () => _showEvidencePreviewDialog(
+                                          ctx,
+                                          title: 'Bukti Pengeluaran • ${exp.cashierName}',
+                                          photoUuid: exp.evidencePhotoUuid,
+                                          filePath: exp.evidencePhotoPath,
+                                          hash: exp.evidenceHash,
+                                          allPhotos: evidencePhotos,
+                                        ),
+                                      )
+                                    : null,
+                                onChanged: exp.id == null
+                                    ? null
+                                    : (v) {
+                                        setDlg(() {
+                                          if (v == true) {
+                                            approvedExpIds.add(exp.id!);
+                                          } else {
+                                            approvedExpIds.remove(exp.id!);
+                                          }
+                                        });
+                                      },
+                              ),
+                          ],
+                        ),
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: amtCtrl,
+                      keyboardType: TextInputType.number,
+                      onChanged: (_) => setDlg(() => dialogErr = null),
+                      decoration: const InputDecoration(
+                        labelText: 'Nominal Uang Fisik Diterima Admin *',
+                        prefixText: 'Rp ',
+                      ),
                     ),
-                  const SizedBox(height: 8),
-                  TextField(
-                    controller: amtCtrl,
-                    keyboardType: TextInputType.number,
-                    decoration: const InputDecoration(
-                      labelText: 'Nominal Uang Fisik Diterima Admin *',
-                      prefixText: 'Rp ',
+                    if (evaluatesAgainstExpected || deposit != null) ...[
+                      const SizedBox(height: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                        decoration: BoxDecoration(
+                          color: liveDiff.abs() <= 0.01
+                              ? Colors.green.shade50
+                              : (isShortage ? Colors.red.shade50 : Colors.blue.shade50),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
+                            color: liveDiff.abs() <= 0.01
+                                ? Colors.green.shade300
+                                : (isShortage ? Colors.red.shade300 : Colors.blue.shade300),
+                          ),
+                        ),
+                        child: Text(
+                          liveDiff.abs() <= 0.01
+                              ? 'PAS (Rp 0) — Status langsung menjadi Selesai & Cocok.'
+                              : (isShortage
+                                  ? 'SELISIH KURANG ${CurrencyHelper.format(liveDiff.abs())}'
+                                  : 'SELISIH LEBIH +${CurrencyHelper.format(liveDiff)}'),
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold,
+                            color: liveDiff.abs() <= 0.01
+                                ? Colors.green.shade800
+                                : (isShortage ? Colors.red.shade800 : Colors.blue.shade800),
+                          ),
+                        ),
+                      ),
+                    ],
+                    if (canResolveInline) ...[
+                      const SizedBox(height: 10),
+                      DropdownButtonFormField<String>(
+                        key: const ValueKey('dropdown_inline_discrepancy_decision'),
+                        initialValue: inlineChoice,
+                        isExpanded: true,
+                        isDense: false,
+                        itemHeight: null,
+                        decoration: const InputDecoration(
+                          labelText: 'Tindakan Selisih Sekaligus',
+                          contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                        ),
+                        selectedItemBuilder: (_) => inlineItems
+                            .map((it) => Align(
+                                  alignment: AlignmentDirectional.centerStart,
+                                  child: Text(it.label, maxLines: 1, overflow: TextOverflow.ellipsis),
+                                ))
+                            .toList(),
+                        items: inlineItems
+                            .map((it) => DropdownMenuItem(
+                                  value: it.key,
+                                  child: Text(it.label, maxLines: 2, overflow: TextOverflow.ellipsis),
+                                ))
+                            .toList(),
+                        onChanged: (v) => setDlg(() {
+                          inlineChoice = v ?? LiabilityDecision.pendingReview;
+                          dialogErr = null;
+                        }),
+                      ),
+                    ],
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: noteCtrl,
+                      onChanged: (_) {
+                        if (dialogErr != null) setDlg(() => dialogErr = null);
+                      },
+                      decoration: InputDecoration(
+                        labelText: (canResolveInline &&
+                                (inlineChoice == LiabilityDecision.storeAdjustment ||
+                                    inlineChoice == LiabilityDecision.dismissedSystemCause ||
+                                    inlineChoice == LiabilityDecision.surplusVerified))
+                            ? 'Alasan / Catatan Pemeriksaan Admin (WAJIB) *'
+                            : 'Catatan Pemeriksaan Admin (Opsional)',
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 8),
-                  TextField(
-                    controller: noteCtrl,
-                    decoration: const InputDecoration(labelText: 'Catatan Pemeriksaan Admin'),
-                  ),
-                  const SizedBox(height: 10),
-                  OutlinedButton.icon(
-                    icon: const Icon(Icons.photo_camera_rounded),
-                    label: Text(pickedPhoto == null
-                        ? 'Foto Bukti Penerimaan Setoran (Kamera/Galeri)'
-                        : 'Foto Terlampir (${pickedPhoto!.sizeBytes ~/ 1024} KB)'),
-                    onPressed: () async {
-                      final p = await EvidencePhotoService.pickOrCapture(ctx, prefix: 'adm_dep');
-                      if (p != null && ctx.mounted) setDlg(() => pickedPhoto = p);
-                    },
-                  ),
-                ],
+                    if (dialogErr != null) ...[
+                      const SizedBox(height: 6),
+                      Text(
+                        dialogErr!,
+                        style: const TextStyle(fontSize: 12, color: AppTheme.accentRed),
+                      ),
+                    ],
+                    const SizedBox(height: 10),
+                    OutlinedButton.icon(
+                      icon: const Icon(Icons.photo_camera_rounded),
+                      label: Text(pickedPhoto == null
+                          ? 'Foto Bukti Penerimaan Setoran (Kamera/Galeri)'
+                          : 'Foto Terlampir (${pickedPhoto!.sizeBytes ~/ 1024} KB)'),
+                      onPressed: () async {
+                        final p = await EvidencePhotoService.pickOrCapture(ctx, prefix: 'adm_dep');
+                        if (p != null && ctx.mounted) setDlg(() => pickedPhoto = p);
+                      },
+                    ),
+                  ],
+                ),
               ),
             ),
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Batal')),
-            ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Konfirmasi Terima')),
-          ],
-        ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('Batal'),
+              ),
+              ElevatedButton(
+                onPressed: () {
+                  final needsReason = canResolveInline &&
+                      (inlineChoice == LiabilityDecision.storeAdjustment ||
+                          inlineChoice == LiabilityDecision.dismissedSystemCause ||
+                          inlineChoice == LiabilityDecision.surplusVerified);
+                  if (needsReason && noteCtrl.text.trim().isEmpty) {
+                    setDlg(() => dialogErr = 'Alasan / catatan pemeriksaan Admin wajib diisi.');
+                    return;
+                  }
+                  Navigator.pop(ctx, true);
+                },
+                child: const Text('Konfirmasi Terima'),
+              ),
+            ],
+          );
+        },
       ),
     );
     if (ok == true) {
@@ -781,29 +1120,55 @@ class _CashierDepositsSupervisionTabState
             sourceOrigin: 'admin',
             uploadedById: admin.id ?? 1,
             uploadedByName: admin.name,
-            accountabilitySessionId: deposit?.accountabilitySessionId ?? session?.id,
+            accountabilitySessionId: targetSessId,
             linkedType: EvidenceLinkType.deposit,
             linkedId: deposit?.depositCode ?? session?.sessionCode ?? '',
           ),
         );
       }
-      final res = await _dao.verifyDepositByAdmin(
-        depositId: deposit?.id,
-        accountabilitySessionId: session?.id,
-        verifiedAmount: verifiedAmt,
-        admin: admin,
-        adminNote: noteCtrl.text.trim(),
-        evidencePhotoUuid: pickedPhoto?.photoUuid ?? '',
-      );
-      if (mounted) {
-        _notifyStaffAccountabilityChange(
-          context,
-          action: 'deposit_verified',
-          cashierId: res.session.cashierId,
-          sessionId: res.session.id,
-        );
+
+      String? resolvedDecision;
+      var markPaidNow = false;
+      if (inlineChoice == '__PAID_NOW__') {
+        resolvedDecision = LiabilityDecision.cashierLiability;
+        markPaidNow = true;
+      } else if (inlineChoice != LiabilityDecision.pendingReview) {
+        resolvedDecision = inlineChoice;
       }
-      await widget.onRefresh();
+
+      try {
+        final res = await _dao.verifyDepositWithInlineAudit(
+          depositId: deposit?.id,
+          accountabilitySessionId: session?.id,
+          verifiedAmount: verifiedAmt,
+          admin: admin,
+          approvePendingExpenseIds: approvedExpIds.toList(),
+          closeOpenSessionFirst: closeOpenSessionFirst,
+          adminNote: noteCtrl.text.trim(),
+          evidencePhotoUuid: pickedPhoto?.photoUuid ?? '',
+          inlineDiscrepancyDecision: resolvedDecision,
+          inlineDiscrepancyNote: noteCtrl.text.trim(),
+          markShortagePaidNow: markPaidNow,
+        );
+        if (mounted) {
+          _notifyStaffAccountabilityChange(
+            context,
+            action: res.discrepancyCase != null ? 'discrepancy_decided' : 'deposit_verified',
+            cashierId: res.session.cashierId,
+            sessionId: res.session.id,
+          );
+        }
+        await widget.onRefresh();
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(e.toString().replaceFirst('Bad state: ', '')),
+              backgroundColor: AppTheme.accentRed,
+            ),
+          );
+        }
+      }
     }
     amtCtrl.dispose();
     noteCtrl.dispose();
@@ -862,7 +1227,15 @@ class _CashierDepositsSupervisionTabState
                       label: const Text('Terima Setoran Langsung'),
                       onPressed: () async {
                         Navigator.pop(ctx);
-                        await _showVerifyDepositDialog(actor, session: sess);
+                        final sessPendingExps = flows
+                            .where((f) => f.isOut && f.isPendingAdmin)
+                            .toList();
+                        await _showVerifyDepositDialog(
+                          actor,
+                          session: sess,
+                          sessionPendingExpenses: sessPendingExps,
+                          evidencePhotos: evidencePhotos,
+                        );
                       },
                     ),
                   ],

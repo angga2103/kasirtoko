@@ -4,6 +4,7 @@ import 'package:uuid/uuid.dart';
 import '../models/cash_flow.dart';
 import '../models/cash_register.dart';
 import '../models/cashier_accountability.dart';
+import '../models/shift.dart';
 import '../models/user.dart';
 import 'attendance_shift_dao.dart';
 import 'db_helper.dart';
@@ -703,8 +704,7 @@ class CashierAccountabilityDao {
       {
         'linked_type': linkedType,
         'linked_id': linkedId,
-        if (accountabilitySessionId != null)
-          'accountability_session_id': accountabilitySessionId,
+        'accountability_session_id': ?accountabilitySessionId,
       },
       where: 'photo_uuid = ?',
       whereArgs: [photoUuid.trim()],
@@ -893,7 +893,24 @@ class CashierAccountabilityDao {
     }
 
     final db = await _dbHelper.database;
-    return db.transaction((txn) async {
+    return db.transaction(
+      (txn) => _reviewPendingExpenseTxn(
+        txn,
+        cashFlowId: cashFlowId,
+        approve: approve,
+        admin: admin,
+        note: note,
+      ),
+    );
+  }
+
+  Future<CashFlowModel> _reviewPendingExpenseTxn(
+    Transaction txn, {
+    required int cashFlowId,
+    required bool approve,
+    required UserModel admin,
+    String note = '',
+  }) async {
       final rows = await txn.query('cash_flows', where: 'id = ?', whereArgs: [cashFlowId], limit: 1);
       if (rows.isEmpty) throw StateError('Data pengeluaran kas #$cashFlowId tidak ditemukan.');
       final cf = CashFlowModel.fromMap(rows.first);
@@ -958,7 +975,6 @@ class CashierAccountabilityDao {
 
       final refreshed = (await txn.query('cash_flows', where: 'id = ?', whereArgs: [cashFlowId], limit: 1)).first;
       return CashFlowModel.fromMap(refreshed);
-    });
   }
 
   Future<void> _reconcileInvestigationAfterApprovedExpenseTxn(
@@ -1226,7 +1242,37 @@ class CashierAccountabilityDao {
     }
 
     final db = await _dbHelper.database;
-    return db.transaction((txn) async {
+    return db.transaction(
+      (txn) => _closeSessionTxn(
+        txn,
+        accountabilitySessionId: accountabilitySessionId,
+        actorUserId: actorUserId,
+        actorName: actorName,
+        countedCash: countedCash,
+        reportedDepositAmount: reportedDepositAmount,
+        terminalId: terminalId,
+        storageLocation: storageLocation,
+        note: note,
+        evidencePhotoUuid: evidencePhotoUuid,
+        idempotencyKey: idempotencyKey,
+      ),
+    );
+  }
+
+  Future<({CashierAccountabilitySessionModel session, CashierDepositModel? closingDeposit, bool idempotentReplay, bool sharedShiftKeptOpen})>
+      _closeSessionTxn(
+    Transaction txn, {
+    required int accountabilitySessionId,
+    required int actorUserId,
+    required String actorName,
+    required double countedCash,
+    double? reportedDepositAmount,
+    String terminalId = 'ADMIN',
+    String storageLocation = '',
+    String note = '',
+    String evidencePhotoUuid = '',
+    String idempotencyKey = '',
+  }) async {
       final cleanIdem = idempotencyKey.trim();
       if (cleanIdem.isNotEmpty) {
         final dup = await txn.query(
@@ -1403,7 +1449,6 @@ class CashierAccountabilityDao {
         idempotentReplay: false,
         sharedShiftKeptOpen: sharedShiftKeptOpen,
       );
-    });
   }
 
   Future<void> _ensureInvestigationCaseTxn(
@@ -1489,7 +1534,33 @@ class CashierAccountabilityDao {
     if (verifiedAmount < 0) throw StateError('Nominal diterima Admin tidak boleh negatif.');
 
     final db = await _dbHelper.database;
-    return db.transaction((txn) async {
+    return db.transaction(
+      (txn) => _verifyDepositTxn(
+        txn,
+        depositId: depositId,
+        accountabilitySessionId: accountabilitySessionId,
+        verifiedAmount: verifiedAmount,
+        admin: admin,
+        adminNote: adminNote,
+        storageLocation: storageLocation,
+        evidencePhotoUuid: evidencePhotoUuid,
+        idempotencyKey: idempotencyKey,
+      ),
+    );
+  }
+
+  Future<({CashierDepositModel deposit, CashierAccountabilitySessionModel session, bool idempotentReplay})>
+      _verifyDepositTxn(
+    Transaction txn, {
+    int? depositId,
+    int? accountabilitySessionId,
+    required double verifiedAmount,
+    required UserModel admin,
+    String adminNote = '',
+    String storageLocation = '',
+    String evidencePhotoUuid = '',
+    String idempotencyKey = '',
+  }) async {
       final cleanIdem = idempotencyKey.trim();
       late CashierDepositModel targetDep;
 
@@ -1640,7 +1711,6 @@ class CashierAccountabilityDao {
         session: updatedSess,
         idempotentReplay: false,
       );
-    });
   }
 
   Future<void> _closeMatchingPendingReviewCaseTxn(
@@ -1706,7 +1776,32 @@ class CashierAccountabilityDao {
     }
 
     final db = await _dbHelper.database;
-    return db.transaction((txn) async {
+    return db.transaction(
+      (txn) => _investigateAndDecideDiscrepancyTxn(
+        txn,
+        discrepancyCaseId: discrepancyCaseId,
+        admin: admin,
+        causeCategory: causeCategory,
+        investigationNote: investigationNote,
+        decision: decision,
+        customLiabilityAmount: customLiabilityAmount,
+        adjustmentReason: adjustmentReason,
+        evidencePhotoUuid: evidencePhotoUuid,
+      ),
+    );
+  }
+
+  Future<CashierDiscrepancyCaseModel> _investigateAndDecideDiscrepancyTxn(
+    Transaction txn, {
+    required int discrepancyCaseId,
+    required UserModel admin,
+    required String causeCategory,
+    required String investigationNote,
+    required String decision, // LiabilityDecision
+    double? customLiabilityAmount,
+    String adjustmentReason = '',
+    String evidencePhotoUuid = '',
+  }) async {
       final rows = await txn.query('cashier_discrepancy_cases', where: 'id = ?', whereArgs: [discrepancyCaseId], limit: 1);
       if (rows.isEmpty) throw StateError('Kasus selisih #$discrepancyCaseId tidak ditemukan.');
       final dc = CashierDiscrepancyCaseModel.fromMap(rows.first);
@@ -1822,7 +1917,6 @@ class CashierAccountabilityDao {
 
       final refreshed = (await txn.query('cashier_discrepancy_cases', where: 'id = ?', whereArgs: [discrepancyCaseId], limit: 1)).first;
       return CashierDiscrepancyCaseModel.fromMap(refreshed);
-    });
   }
 
   /// Submits a staged or full shortage repayment. Must be confirmed by Admin before reducing remaining obligation.
@@ -1845,7 +1939,37 @@ class CashierAccountabilityDao {
     }
 
     final db = await _dbHelper.database;
-    return db.transaction((txn) async {
+    return db.transaction(
+      (txn) => _recordShortagePaymentTxn(
+        txn,
+        discrepancyCaseId: discrepancyCaseId,
+        amount: amount,
+        actorUserId: actorUserId,
+        actorName: actorName,
+        paymentMethod: paymentMethod,
+        autoConfirmByAdmin: autoConfirmByAdmin,
+        adminActor: adminActor,
+        note: note,
+        evidencePhotoUuid: evidencePhotoUuid,
+        idempotencyKey: idempotencyKey,
+      ),
+    );
+  }
+
+  Future<({CashierShortagePaymentModel payment, CashierDiscrepancyCaseModel discrepancyCase, bool idempotentReplay})>
+      _recordShortagePaymentTxn(
+    Transaction txn, {
+    required int discrepancyCaseId,
+    required double amount,
+    required int actorUserId,
+    required String actorName,
+    String paymentMethod = 'tunai',
+    bool autoConfirmByAdmin = false,
+    UserModel? adminActor,
+    String note = '',
+    String evidencePhotoUuid = '',
+    String idempotencyKey = '',
+  }) async {
       final cleanIdem = idempotencyKey.trim();
       if (cleanIdem.isNotEmpty) {
         final dup = await txn.query('cashier_shortage_payments', where: 'idempotency_key = ?', whereArgs: [cleanIdem], limit: 1);
@@ -1951,7 +2075,407 @@ class CashierAccountabilityDao {
         discrepancyCase: CashierDiscrepancyCaseModel.fromMap(refreshedCase),
         idempotentReplay: false,
       );
+  }
+
+  /// Atomic 1-step Admin flow: optionally approves pending cash expenses,
+  /// confirms physical deposit receipt, and (when discrepancy exists and chosen)
+  /// immediately resolves the discrepancy / marks shortage paid in one transaction.
+  Future<({
+    CashierDepositModel deposit,
+    CashierAccountabilitySessionModel session,
+    CashierDiscrepancyCaseModel? discrepancyCase,
+    CashierShortagePaymentModel? shortagePayment,
+    int approvedExpenseCount,
+    bool idempotentReplay,
+  })> verifyDepositWithInlineAudit({
+    int? depositId,
+    int? accountabilitySessionId,
+    required double verifiedAmount,
+    required UserModel admin,
+    List<int> approvePendingExpenseIds = const [],
+    bool closeOpenSessionFirst = false,
+    String adminNote = '',
+    String storageLocation = '',
+    String evidencePhotoUuid = '',
+    String idempotencyKey = '',
+    String? inlineDiscrepancyDecision,
+    String inlineCauseCategory = DiscrepancyCauseCategory.unknown,
+    String inlineDiscrepancyNote = '',
+    bool markShortagePaidNow = false,
+    String shortagePaymentMethod = 'tunai',
+  }) async {
+    _requireAdminOrOwner(admin, 'mengonfirmasi penerimaan & audit setoran');
+    if (verifiedAmount < 0) {
+      throw StateError('Nominal diterima Admin tidak boleh negatif.');
+    }
+    final resolvedInlineDecision =
+        (inlineDiscrepancyDecision != null &&
+                inlineDiscrepancyDecision != LiabilityDecision.pendingReview)
+            ? inlineDiscrepancyDecision
+            : null;
+    final resolvedInlineNote =
+        inlineDiscrepancyNote.trim().isNotEmpty ? inlineDiscrepancyNote.trim() : adminNote.trim();
+    if (resolvedInlineDecision != null) {
+      if (!LiabilityDecision.all.contains(resolvedInlineDecision)) {
+        throw StateError('Keputusan pemeriksaan selisih tidak valid.');
+      }
+      if ((resolvedInlineDecision == LiabilityDecision.storeAdjustment ||
+              resolvedInlineDecision == LiabilityDecision.dismissedSystemCause ||
+              resolvedInlineDecision == LiabilityDecision.surplusVerified) &&
+          resolvedInlineNote.isEmpty) {
+        throw StateError('Alasan / catatan pemeriksaan Admin wajib diisi.');
+      }
+    }
+
+    final db = await _dbHelper.database;
+    return db.transaction((txn) async {
+      var approvedCount = 0;
+      for (final expId in approvePendingExpenseIds) {
+        final existingRows = await txn.query(
+          'cash_flows',
+          columns: ['approval_status'],
+          where: 'id = ?',
+          whereArgs: [expId],
+          limit: 1,
+        );
+        if (existingRows.isNotEmpty &&
+            existingRows.first['approval_status'] == CashFlowApprovalStatus.pendingAdmin) {
+          await _reviewPendingExpenseTxn(
+            txn,
+            cashFlowId: expId,
+            approve: true,
+            admin: admin,
+            note: adminNote,
+          );
+          approvedCount++;
+        }
+      }
+
+      if (closeOpenSessionFirst && accountabilitySessionId != null) {
+        final sRows = await txn.query(
+          'cashier_accountability_sessions',
+          where: 'id = ?',
+          whereArgs: [accountabilitySessionId],
+          limit: 1,
+        );
+        if (sRows.isNotEmpty &&
+            (sRows.first['session_state'] ?? '').toString() == 'open') {
+          await _closeSessionTxn(
+            txn,
+            accountabilitySessionId: accountabilitySessionId,
+            actorUserId: admin.id ?? 1,
+            actorName: admin.name,
+            countedCash: verifiedAmount,
+            reportedDepositAmount: null,
+            storageLocation: storageLocation,
+            note: adminNote,
+            evidencePhotoUuid: evidencePhotoUuid,
+          );
+        }
+      }
+
+      final depRes = await _verifyDepositTxn(
+        txn,
+        depositId: depositId,
+        accountabilitySessionId: accountabilitySessionId,
+        verifiedAmount: verifiedAmount,
+        admin: admin,
+        adminNote: adminNote,
+        storageLocation: storageLocation,
+        evidencePhotoUuid: evidencePhotoUuid,
+        idempotencyKey: idempotencyKey,
+      );
+
+      CashierDiscrepancyCaseModel? resolvedCase;
+      CashierShortagePaymentModel? resolvedPay;
+
+      if (!depRes.idempotentReplay && resolvedInlineDecision != null) {
+        final pendingCaseRows = await txn.query(
+          'cashier_discrepancy_cases',
+          where: 'accountability_session_id = ? AND liability_decision = ?',
+          whereArgs: [depRes.session.id, LiabilityDecision.pendingReview],
+          orderBy: 'id DESC',
+          limit: 1,
+        );
+        if (pendingCaseRows.isNotEmpty) {
+          final caseId = (pendingCaseRows.first['id'] as num).toInt();
+          final reasonText = resolvedInlineNote.isNotEmpty
+              ? resolvedInlineNote
+              : 'Diputuskan langsung oleh ${admin.name} saat menerima setoran.';
+          resolvedCase = await _investigateAndDecideDiscrepancyTxn(
+            txn,
+            discrepancyCaseId: caseId,
+            admin: admin,
+            causeCategory: inlineCauseCategory,
+            investigationNote: reasonText,
+            decision: resolvedInlineDecision,
+            adjustmentReason:
+                (resolvedInlineDecision == LiabilityDecision.storeAdjustment ||
+                        resolvedInlineDecision == LiabilityDecision.dismissedSystemCause)
+                    ? reasonText
+                    : '',
+            evidencePhotoUuid: evidencePhotoUuid,
+          );
+          if (resolvedInlineDecision == LiabilityDecision.cashierLiability &&
+              markShortagePaidNow &&
+              resolvedCase.remainingObligation > 0.01) {
+            final payRes = await _recordShortagePaymentTxn(
+              txn,
+              discrepancyCaseId: resolvedCase.id!,
+              amount: resolvedCase.remainingObligation,
+              actorUserId: admin.id ?? 1,
+              actorName: admin.name,
+              paymentMethod: shortagePaymentMethod,
+              autoConfirmByAdmin: true,
+              adminActor: admin,
+              note: 'Dilunasi langsung saat pemeriksaan setoran: $reasonText',
+              evidencePhotoUuid: evidencePhotoUuid,
+            );
+            resolvedPay = payRes.payment;
+            resolvedCase = payRes.discrepancyCase;
+          }
+        }
+      }
+
+      final latestSess = await recalculateSessionTotalsTxn(txn, depRes.session.id!);
+      return (
+        deposit: depRes.deposit,
+        session: latestSess,
+        discrepancyCase: resolvedCase,
+        shortagePayment: resolvedPay,
+        approvedExpenseCount: approvedCount,
+        idempotentReplay: depRes.idempotentReplay,
+      );
     });
+  }
+
+  /// Atomic 1-step Closing flow: closes the drawer shift (when [shiftId] is provided)
+  /// AND atomically closes the cashier's personal accountability session (`KAS-...`),
+  /// optionally reporting deposit and (strictly for Owner/Admin) self-confirming settlement.
+  Future<({
+    ShiftModel? closedShift,
+    CashierAccountabilitySessionModel? closedSession,
+    CashierDepositModel? closingDeposit,
+    bool sharedShiftKeptOpen,
+    bool autoConfirmedDeposit,
+  })> closeShiftAndAccountabilityUnified({
+    int? shiftId,
+    required UserModel actor,
+    required double actualCashCount,
+    String note = '',
+    String closeReason = ShiftCloseReason.normal,
+    bool alsoCloseAccountability = true,
+    int? accountabilitySessionId,
+    double? reportedDepositAmount,
+    bool reportAllPhysicalAsDeposit = true,
+    bool ownerSelfConfirm = false,
+    bool approvePendingExpensesOnSelfConfirm = false,
+    String storageLocation = '',
+    String evidencePhotoUuid = '',
+  }) async {
+    if (actualCashCount < 0) {
+      throw StateError('Nominal hitung uang fisik tidak boleh negatif.');
+    }
+    if (reportedDepositAmount != null && reportedDepositAmount < 0) {
+      throw StateError('Nominal setoran tidak boleh negatif.');
+    }
+    if (ownerSelfConfirm) {
+      _requireAdminOrOwner(actor, 'mengesahkan setoran langsung masuk kas toko');
+    }
+
+    final db = await _dbHelper.database;
+    final res = await db.transaction((txn) async {
+      ShiftModel? closedShift;
+      int targetCashierId = actor.id ?? 1;
+
+      if (shiftId != null) {
+        final rows = await txn.query('shifts', where: 'id = ?', whereArgs: [shiftId], limit: 1);
+        if (rows.isEmpty) {
+          throw StateError('Shift tidak ditemukan.');
+        }
+        final preShift = ShiftModel.fromMap(rows.first);
+        if (!preShift.isOpen) {
+          throw StateError('Shift ini sudah ditutup dan tidak dapat diubah kembali.');
+        }
+        if (actor.id != preShift.cashierId &&
+            !actor.canManageOthersShifts &&
+            !actor.isOwnerOrAdmin) {
+          throw StateError('Anda tidak berwenang menutup shift milik kasir lain.');
+        }
+        targetCashierId = preShift.cashierId;
+      }
+
+      CashierAccountabilitySessionModel? targetSess;
+      if (alsoCloseAccountability) {
+        if (accountabilitySessionId != null) {
+          final r = await txn.query(
+            'cashier_accountability_sessions',
+            where: "id = ? AND session_state = 'open'",
+            whereArgs: [accountabilitySessionId],
+            limit: 1,
+          );
+          if (r.isNotEmpty) {
+            targetSess = CashierAccountabilitySessionModel.fromMap(r.first);
+          }
+        } else {
+          targetSess = await getOpenSessionForCashierTxn(txn, targetCashierId);
+        }
+
+        // Approve pending expenses BEFORE closing the drawer shift so shifts.total_cash_out
+        // and ShiftModel.expectedCash reflect approved expenses prior to difference validation.
+        if (targetSess != null &&
+            targetSess.isOpen &&
+            ownerSelfConfirm &&
+            approvePendingExpensesOnSelfConfirm) {
+          final pendingExps = await txn.query(
+            'cash_flows',
+            columns: ['id'],
+            where: "accountability_session_id = ? AND type = 'out' AND approval_status = 'pending_admin'",
+            whereArgs: [targetSess.id],
+          );
+          for (final row in pendingExps) {
+            await _reviewPendingExpenseTxn(
+              txn,
+              cashFlowId: (row['id'] as num).toInt(),
+              approve: true,
+              admin: actor,
+              note: note,
+            );
+          }
+        }
+      }
+
+      if (shiftId != null) {
+        final rows = await txn.query('shifts', where: 'id = ?', whereArgs: [shiftId], limit: 1);
+        final current = ShiftModel.fromMap(rows.first);
+
+        final liveDiff = actualCashCount - current.expectedCash;
+        if (liveDiff.abs() > 0.01 && note.trim().isEmpty) {
+          throw StateError(
+            'Terdapat selisih kas sebesar Rp ${liveDiff.toInt()}. Keterangan wajib diisi.',
+          );
+        }
+
+        final nowIso = DateTime.now().toIso8601String();
+        final closerId = actor.id ?? current.cashierId;
+        final closerName = actor.name.trim();
+        await txn.update(
+          'shifts',
+          {
+            'end_time': nowIso,
+            'actual_cash': actualCashCount,
+            'difference': liveDiff,
+            'status': 'closed',
+            'note': note.trim(),
+            'closed_by_user_id': closerId,
+            'closed_by_user_name': closerName,
+            'close_reason': closeReason,
+          },
+          where: "id = ? AND status = 'open'",
+          whereArgs: [shiftId],
+        );
+
+        if (closeReason == ShiftCloseReason.adminForceClose ||
+            actor.id != current.cashierId) {
+          await txn.insert('audit_logs', {
+            'timestamp': nowIso,
+            'user_id': actor.id ?? 0,
+            'user_name': closerName,
+            'user_role': actor.role,
+            'action_type': closeReason == ShiftCloseReason.adminForceClose
+                ? 'tutup_paksa_shift_admin'
+                : 'tutup_shift_oleh_admin',
+            'module': 'Kas & Shift',
+            'object_id': 'SHIFT-$shiftId',
+            'before_value': 'status=open, expected=${current.expectedCash.toInt()}',
+            'after_value':
+                'status=closed, actual=${actualCashCount.toInt()}, diff=${liveDiff.toInt()}, reason=$closeReason',
+            'details':
+                '$closerName menutup shift #${current.id} (${current.cashierName}): ${note.trim()}',
+          });
+        }
+
+        final updatedRows = await txn.query('shifts', where: 'id = ?', whereArgs: [shiftId], limit: 1);
+        closedShift = ShiftModel.fromMap(updatedRows.first);
+      }
+
+      CashierAccountabilitySessionModel? closedSess;
+      CashierDepositModel? closingDep;
+      var sharedShiftKeptOpen = false;
+      var autoConfirmed = false;
+
+      if (alsoCloseAccountability) {
+        if (targetSess != null && targetSess.isOpen) {
+          final double? effectiveDepAmt = reportedDepositAmount ??
+              (reportAllPhysicalAsDeposit ? actualCashCount : null);
+
+          final closeRes = await _closeSessionTxn(
+            txn,
+            accountabilitySessionId: targetSess.id!,
+            actorUserId: actor.id ?? targetCashierId,
+            actorName: actor.name,
+            countedCash: actualCashCount,
+            reportedDepositAmount: effectiveDepAmt,
+            terminalId: targetSess.terminalId,
+            storageLocation: storageLocation,
+            note: note,
+            evidencePhotoUuid: evidencePhotoUuid,
+          );
+          closedSess = closeRes.session;
+          closingDep = closeRes.closingDeposit;
+          sharedShiftKeptOpen = closeRes.sharedShiftKeptOpen;
+
+          if (ownerSelfConfirm) {
+            if (closingDep != null) {
+              final verRes = await _verifyDepositTxn(
+                txn,
+                depositId: closingDep.id,
+                verifiedAmount: closingDep.reportedAmount,
+                admin: actor,
+                adminNote: note.trim().isNotEmpty
+                    ? note.trim()
+                    : 'Disahkan masuk kas toko langsung saat tutup shift oleh ${actor.name}',
+                storageLocation: storageLocation,
+                evidencePhotoUuid: evidencePhotoUuid,
+              );
+              closingDep = verRes.deposit;
+              closedSess = verRes.session;
+              autoConfirmed = true;
+            } else if (closedSess.remainingRecognizedToDeposit > 0.01 || actualCashCount > 0) {
+              final verRes = await _verifyDepositTxn(
+                txn,
+                accountabilitySessionId: closedSess.id,
+                verifiedAmount: actualCashCount,
+                admin: actor,
+                adminNote: note.trim().isNotEmpty
+                    ? note.trim()
+                    : 'Disahkan masuk kas toko langsung saat tutup shift oleh ${actor.name}',
+                storageLocation: storageLocation,
+                evidencePhotoUuid: evidencePhotoUuid,
+              );
+              closingDep = verRes.deposit;
+              closedSess = verRes.session;
+              autoConfirmed = true;
+            } else if (closedSess.depositStatus == DepositStatus.accepted) {
+              autoConfirmed = true;
+            }
+          }
+        }
+      }
+
+      return (
+        closedShift: closedShift,
+        closedSession: closedSess,
+        closingDeposit: closingDep,
+        sharedShiftKeptOpen: sharedShiftKeptOpen,
+        autoConfirmedDeposit: autoConfirmed,
+      );
+    });
+
+    if (res.closedShift != null && shiftId != null) {
+      _dbHelper.onMultiDeviceEvent?.call('shift_changed', {'shift_id': shiftId, 'status': 'closed'});
+    }
+    return res;
   }
 
   Future<CashierShortagePaymentModel> confirmShortagePaymentByAdmin({
