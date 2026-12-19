@@ -277,4 +277,74 @@ class CashFlowProvider extends ChangeNotifier {
       'totalGrossProfit': stats['totalGrossProfit'],
     };
   }
+
+  /// Unified 1-step close: closes the active drawer shift (when [closeDrawerShift] is true)
+  /// AND atomically closes the cashier's personal accountability session (`KAS-...`),
+  /// optionally submitting deposit & (strictly for Owner/Admin) self-confirming settlement.
+  Future<Map<String, dynamic>> endShiftUnified({
+    required UserModel actor,
+    required double actualCashCount,
+    required String note,
+    bool closeDrawerShift = true,
+    String closeReason = ShiftCloseReason.normal,
+    bool alsoCloseAccountability = true,
+    int? accountabilitySessionId,
+    double? reportedDepositAmount,
+    bool reportAllPhysicalAsDeposit = true,
+    bool ownerSelfConfirm = false,
+    bool approvePendingExpensesOnSelfConfirm = false,
+    String storageLocation = '',
+    String evidencePhotoUuid = '',
+  }) async {
+    final targetShift = closeDrawerShift ? _currentShift : null;
+    ShiftModel? latestShift;
+    Map<String, dynamic> stats = const {'totalTransactions': 0, 'totalGrossProfit': 0.0};
+    if (targetShift != null && targetShift.id != null) {
+      latestShift = await DatabaseHelper.instance.getCurrentOpenShift(
+            cashierId: targetShift.cashierId,
+            terminalId: targetShift.terminalId,
+            cashRegisterId: targetShift.cashRegisterId,
+          ) ??
+          targetShift;
+      stats = await DatabaseHelper.instance.getShiftStats(latestShift);
+    }
+
+    final res = await _acctDao.closeShiftAndAccountabilityUnified(
+      shiftId: latestShift?.id,
+      actor: actor,
+      actualCashCount: actualCashCount,
+      note: note,
+      closeReason: closeReason,
+      alsoCloseAccountability: alsoCloseAccountability,
+      accountabilitySessionId: accountabilitySessionId ?? _activeAccountabilitySession?.id,
+      reportedDepositAmount: reportedDepositAmount,
+      reportAllPhysicalAsDeposit: reportAllPhysicalAsDeposit,
+      ownerSelfConfirm: ownerSelfConfirm,
+      approvePendingExpensesOnSelfConfirm: approvePendingExpensesOnSelfConfirm,
+      storageLocation: storageLocation,
+      evidencePhotoUuid: evidencePhotoUuid,
+    );
+
+    if (res.closedShift != null) {
+      _currentShift = null;
+    }
+    if (res.closedSession != null) {
+      _activeAccountabilitySession = null;
+    }
+    await checkOpenShift(
+      cashierId: actor.id,
+      terminalId: _currentShift?.terminalId ?? 'ADMIN',
+      cashRegisterId: _currentShift?.cashRegisterId,
+    );
+
+    return {
+      'shift': res.closedShift,
+      'closedSession': res.closedSession,
+      'closingDeposit': res.closingDeposit,
+      'sharedShiftKeptOpen': res.sharedShiftKeptOpen,
+      'autoConfirmedDeposit': res.autoConfirmedDeposit,
+      'totalTransactions': stats['totalTransactions'],
+      'totalGrossProfit': stats['totalGrossProfit'],
+    };
+  }
 }
